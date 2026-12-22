@@ -1,0 +1,13 @@
+[package]
+name = "sim_core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "土と地形の計算（CPU版、整数のみ、Bevy非依存）"
+
+[lints]
+workspace = true
+
+[dependencies]
+# 命令の記録（replays/*.ron）と保存のため。Bevyには依存しない
+serde = { version = "1", features = ["derive"] }

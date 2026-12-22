@@ -1,0 +1,16 @@
+[package]
+name = "sim_gpu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "土の計算のGPU版（wgpuとWGSLのみ）"
+
+[lints]
+workspace = true
+
+[dependencies]
+sim_core.workspace = true
+# Bevy 0.20 が使う wgpu と同じ版にそろえる
+wgpu = { version = "30", default-features = false, features = ["wgsl", "dx12", "vulkan"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"

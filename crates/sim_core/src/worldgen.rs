@@ -1,0 +1,789 @@
+//! 最初の地形を作る。どのPCでも同じになるよう、整数だけで計算する。
+//!
+//! 広い範囲（約4km四方、8m間隔）で山と谷を作って雨で削り、
+//! 遊ぶ範囲（512m四方）を取り出して、1m間隔でもう一度細かく削る。
+
+use crate::noise::*;
+use crate::soil::*;
+use crate::terrain::Terrain;
+use crate::units::*;
+use crate::world::{Config, World};
+
+/// 広い範囲の1辺の点の数と間隔（m）。
+pub const MACRO_N: usize = 512;
+pub const MACRO_STEP: i64 = 8;
+/// 広い範囲の左上が、遊ぶ範囲から見てどこにあるか（m）。
+pub const MACRO_ORIGIN: i64 = -1792;
+
+const MG: i64 = METER_G as i64;
+const MH: i64 = METER as i64;
+
+#[derive(Clone, Debug)]
+pub struct Road {
+    /// 中心線（g単位の x, z と、0.01mm の高さ）
+    pub points: Vec<[i64; 3]>,
+    pub half: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Site {
+    pub x: i32,
+    pub z: i32,
+    /// 向き（0〜255 で1周）
+    pub yaw: u8,
+    pub kind: u8,
+    /// 大きさ（128 = 標準）
+    pub scale: u8,
+}
+
+/// 木の種類
+pub mod tree {
+    pub const CEDAR: u8 = 0;
+    pub const CEDAR_TALL: u8 = 1;
+    pub const BROADLEAF: u8 = 2;
+    pub const BUSH: u8 = 3;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Paddy {
+    /// 中心と半分の大きさ（g単位）、向き、水面の高さ（0.01mm）
+    pub at: [i64; 2],
+    pub half: [i64; 2],
+    pub level: i64,
+}
+
+/// 地形のほかに、置くものの一覧。
+#[derive(Clone, Default)]
+pub struct Features {
+    pub macro_h: Vec<i32>,
+    pub roads: Vec<Road>,
+    /// 川の中心線（x, z, 水面の高さ）
+    pub river: Vec<[i64; 3]>,
+    pub river_half: i64,
+    pub trees: Vec<Site>,
+    pub houses: Vec<Site>,
+    pub paddies: Vec<Paddy>,
+    /// 工事の起点と終点（道の端）
+    pub start: [i64; 3],
+    pub goal: [i64; 3],
+    /// 重機置き場の中心
+    pub yard: [i64; 3],
+}
+
+fn isqrt64(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut x = 1i64 << ((64 - v.leading_zeros()).div_ceil(2));
+    loop {
+        let y = (x + v / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+/// 折れ線までの距離、いちばん近い点の高さ、始点からの割合の番号。
+fn polyline(q: [i64; 2], line: &[[i64; 3]]) -> (i64, i64) {
+    let mut best = (i64::MAX, 0);
+    for s in line.windows(2) {
+        let (a, b) = (s[0], s[1]);
+        let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = (dx * dx + dz * dz).max(1);
+        let t = (((q[0] - a[0]) * dx + (q[1] - a[1]) * dz) * 4096 / len2).clamp(0, 4096);
+        let (ex, ez) = (q[0] - a[0] - dx * t / 4096, q[1] - a[1] - dz * t / 4096);
+        let d = ex * ex + ez * ez;
+        if d < best.0 {
+            best = (d, a[2] + (b[2] - a[2]) * t / 4096);
+        }
+    }
+    (isqrt64(best.0), best.1)
+}
+
+/// 折れ線をなめらかな曲線に直す（中点どうしをつなぐ2次曲線）。
+fn smooth(points: &[[i64; 3]], steps: i64) -> Vec<[i64; 3]> {
+    let mut out = vec![points[0]];
+    for i in 1..points.len() - 1 {
+        let mid = |a: [i64; 3], b: [i64; 3]| [0, 1, 2].map(|k| (a[k] + b[k]) / 2);
+        let a = if i == 1 { points[0] } else { mid(points[i - 1], points[i]) };
+        let b = if i == points.len() - 2 { points[i + 1] } else { mid(points[i], points[i + 1]) };
+        let c = points[i];
+        for s in 1..=steps {
+            let t = s;
+            let u = steps - s;
+            out.push([0, 1, 2].map(|k| (a[k] * u * u + c[k] * 2 * u * t + b[k] * t * t) / (steps * steps)));
+        }
+    }
+    if points.len() == 2 {
+        out.push(points[1]);
+    }
+    out
+}
+
+fn mix(a: i64, b: i64, t: i64) -> i64 {
+    a + ((b - a) * t >> 16)
+}
+
+/// 雨粒で山肌を削る。高さは 0.01mm、`step` は格子の間隔（m）。
+fn erode(h: &mut [i64], n: usize, step: i64, drops: u32, life: u32, seed: u32, mask: &dyn Fn(usize) -> i64) {
+    let q = 256i64;
+    for d in 0..drops {
+        let r = hash3(d as i32, 0, 1, seed);
+        let r2 = hash3(d as i32, 1, 2, seed);
+        let lim = (n as i64 - 3) * q;
+        let mut x = q + (r as i64 * (lim - q) >> 32);
+        let mut z = q + (r2 as i64 * (lim - q) >> 32);
+        let (mut dx, mut dz) = (0i64, 0i64);
+        let (mut sed, mut water, mut speed) = (0i64, 256i64, 256i64);
+        for _ in 0..life {
+            let (ix, iz) = ((x / q) as usize, (z / q) as usize);
+            let (fx, fz) = (x % q, z % q);
+            let i = iz * n + ix;
+            let (h00, h10, h01, h11) = (h[i], h[i + 1], h[i + n], h[i + n + 1]);
+            let gx = ((h10 - h00) * (q - fz) + (h11 - h01) * fz) / q;
+            let gz = ((h01 - h00) * (q - fx) + (h11 - h10) * fx) / q;
+            let here = (h00 * (q - fx) * (q - fz) + h10 * fx * (q - fz) + h01 * (q - fx) * fz + h11 * fx * fz) / (q * q);
+            let gl = isqrt64((gx / 8).pow(2) + (gz / 8).pow(2)).max(1) * 8;
+            dx = (dx * 20 - gx * 256 / gl * 236) / 256;
+            dz = (dz * 20 - gz * 256 / gl * 236) / 256;
+            let l = isqrt64(dx * dx + dz * dz);
+            if l == 0 {
+                break;
+            }
+            dx = dx * q / l;
+            dz = dz * q / l;
+            x += dx;
+            z += dz;
+            if x < q || z < q || x >= lim || z >= lim {
+                break;
+            }
+            let (jx, jz) = ((x / q) as usize, (z / q) as usize);
+            let (kx, kz) = (x % q, z % q);
+            let j = jz * n + jx;
+            let next = (h[j] * (q - kx) * (q - kz) + h[j + 1] * kx * (q - kz) + h[j + n] * (q - kx) * kz + h[j + n + 1] * kx * kz) / (q * q);
+            let dh = next - here;
+            let cap = ((-dh).max(step * MH / 200) * speed / 256 * water / 256) * 3;
+            let put = |h: &mut [i64], v: i64| {
+                h[i] += v * (q - fx) * (q - fz) / (q * q);
+                h[i + 1] += v * fx * (q - fz) / (q * q);
+                h[i + n] += v * (q - fx) * fz / (q * q);
+                h[i + n + 1] += v * fx * fz / (q * q);
+            };
+            if sed > cap || dh > 0 {
+                let v = if dh > 0 { dh.min(sed) } else { (sed - cap) / 4 };
+                sed -= v;
+                put(h, v);
+            } else {
+                let v = ((cap - sed) / 4).min(-dh) * mask(i) >> 16;
+                sed += v;
+                // 削る場所は少し広げ、針のような溝を防ぐ
+                put(h, -v / 2);
+                for k in [i - 1, i + 2, i - n, i + 2 * n] {
+                    if k < h.len() {
+                        h[k] -= v / 8;
+                    }
+                }
+            }
+            speed = isqrt64((speed * speed - dh * 256 * 3 / (step * MH / 4)).max(64)).clamp(16, 1024);
+            water = water * 251 / 256;
+            if water < 8 {
+                break;
+            }
+        }
+    }
+}
+
+/// 3次Bスプラインの重み（合計 6*n^3）。
+fn bspline(k: i64, n: i64) -> [i64; 4] {
+    let (t, u) = (k, n - k);
+    [
+        u * u * u,
+        3 * t * t * t - 6 * t * t * n + 4 * n * n * n,
+        -3 * t * t * t + 3 * t * t * n + 3 * t * n * n + n * n * n,
+        t * t * t,
+    ]
+}
+
+/// 粗い格子から、なめらかに値を取る。`x`,`z` は細かい格子の番号、`n` は1マスの分割数。
+fn sample(src: &[i64], w: usize, x: i64, z: i64, n: i64) -> i64 {
+    let (ix, iz) = (x.div_euclid(n), z.div_euclid(n));
+    let (wx, wz) = (bspline(x.rem_euclid(n), n), bspline(z.rem_euclid(n), n));
+    let mut sum = 0i64;
+    for (j, b) in wz.iter().enumerate() {
+        let row = (iz + j as i64 - 1).clamp(0, w as i64 - 1) as usize * w;
+        let mut r = 0;
+        for (i, a) in wx.iter().enumerate() {
+            r += src[row + (ix + i as i64 - 1).clamp(0, w as i64 - 1) as usize] * a;
+        }
+        sum += r / (6 * n * n * n) * b;
+    }
+    sum / (6 * n * n * n)
+}
+
+/// m と 0.1m から点を作る。
+const fn p(x: i64, z: i64, h_dm: i64) -> [i64; 3] {
+    [x * MG, z * MG, h_dm * MH / 10]
+}
+
+fn west_axis(z: i64, seed: u32) -> i64 {
+    // 遊ぶ範囲ではほぼまっすぐ、離れるほど曲がる
+    let far = (z - 256 * MG).abs().min(1400 * MG);
+    72 * MG + (gnoise(z, 0, 620 * MG, seed ^ 0x11) * (far / 5) >> 16) + (gnoise(z, 9, 160 * MG, seed ^ 0x12) * (14 * MG) >> 16)
+}
+
+/// 谷底なら、その高さ（0.01mm）を返す。谷底は川が作った平らな土地で、山の侵食の基準になる。
+fn valley_floor(x: i64, z: i64, seed: u32) -> Option<i64> {
+    let base = 48 * MH - (z - 256 * MG) * 11 / 1000 * MH / MG;
+    let edge = fbm(x, z, 90 * MG, 3, seed ^ 0x22) * (16 * MG) / ONE;
+    let west = (x - west_axis(z, seed)).abs();
+    if west + edge < mix(112 * MG, 60 * MG, smoothstep(300 * MG, 900 * MG, (z - 256 * MG).abs())) {
+        return Some(base + (west - 40 * MG).max(0) * 12 / 1000 * MH / MG);
+    }
+    // 東の谷（集落）。南で本流に合流する
+    let east = [p(405, 90, 0), p(398, 250, 0), p(374, 420, 0), p(330, 700, 0), p(190, 1050, 0), p(60, 1250, 0)];
+    let (de, _) = polyline([x, z], &east);
+    let width = mix(104 * MG, 30 * MG, smoothstep(330 * MG, 640 * MG, z));
+    let width = mix(width, 24 * MG, smoothstep(190 * MG, 70 * MG, z));
+    let lift = smoothstep(1100 * MG, 300 * MG, z) * (2 * MH) >> 16;
+    (de + edge < width).then(|| base + lift + de * 22 / 1000 * MH / MG)
+}
+
+/// 行ごとに分けて並列に計算する。結果は順番どおりに並ぶ。
+fn rows<T: Send + Clone + Default>(w: usize, h: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    let mut out = vec![T::default(); w * h];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::Mutex::new(out.chunks_mut(w).enumerate());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let Some((j, row)) = next.lock().unwrap().next() else { break };
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = f(i, j);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// 隆起と川の侵食をくり返して、尾根と谷を作る（ストリームパワー則、陰解法）。
+fn carve_mountains(h: &mut [i64], fixed: &[bool], uplift: &[i64], talus: &[i64], n: usize, step: i64, times: usize) {
+    use std::cmp::Reverse;
+    let nb: [(isize, i64); 8] = {
+        let w = n as isize;
+        let d = step * 1448 / 1024;
+        [(1, step), (-1, step), (w, step), (-w, step), (w + 1, d), (w - 1, d), (-w + 1, d), (-w - 1, d)]
+    };
+    let edge = |i: usize| i % n == 0 || i % n == n - 1 || i < n || i >= n * (n - 1);
+    for _ in 0..times {
+        // くぼ地を埋めながら、低い方から順番を付ける
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut seen = vec![false; n * n];
+        for i in 0..n * n {
+            if fixed[i] || edge(i) {
+                seen[i] = true;
+                heap.push(Reverse((h[i], i)));
+            }
+        }
+        let mut order = Vec::with_capacity(n * n);
+        while let Some(Reverse((_, i))) = heap.pop() {
+            order.push(i);
+            if edge(i) {
+                continue;
+            }
+            for (o, _) in nb {
+                let j = (i as isize + o) as usize;
+                if !seen[j] {
+                    seen[j] = true;
+                    h[j] = h[j].max(h[i] + 40);
+                    heap.push(Reverse((h[j], j)));
+                }
+            }
+        }
+        // いちばん急な下り先
+        let recv: Vec<(u32, i64)> = (0..n * n)
+            .map(|i| {
+                if fixed[i] || edge(i) {
+                    return (i as u32, 0);
+                }
+                let mut best = (i as u32, 0, 0);
+                for (o, d) in nb {
+                    let j = (i as isize + o) as usize;
+                    let s = (h[i] - h[j]) * 64 / d;
+                    if s > best.2 {
+                        best = (j as u32, d, s);
+                    }
+                }
+                (best.0, best.1)
+            })
+            .collect();
+        let mut area = vec![step * step; n * n];
+        for &i in order.iter().rev() {
+            let r = recv[i].0 as usize;
+            if r != i {
+                area[r] += area[i];
+            }
+        }
+        for &i in &order {
+            let (r, d) = recv[i];
+            if r as usize == i {
+                continue;
+            }
+            let f = isqrt64(area[i]) * 6554 / d;
+            let v = ((h[i] + uplift[i]) * ONE + f * h[r as usize]) / (ONE + f);
+            h[i] = v.min(h[r as usize] + d * talus[i]);
+        }
+    }
+}
+
+/// 広い範囲の山と谷。粗い格子から始めて、だんだん細かくする。
+fn mountains(seed: u32) -> Vec<i64> {
+    let mut n = MACRO_N / 4;
+    let mut step = MACRO_STEP * 4;
+    let mut h: Vec<i64> = Vec::new();
+    for (level, times) in [(0, 70), (1, 26), (2, 12)] {
+        let at = |i: usize, j: usize| ((i as i64 * step + MACRO_ORIGIN) * MG, (j as i64 * step + MACRO_ORIGIN) * MG);
+        let floor = rows(n, n, |i, j| {
+            let (x, z) = at(i, j);
+            valley_floor(x, z, seed)
+        });
+        let prev = std::mem::take(&mut h);
+        h = rows(n, n, |i, j| {
+            let (x, z) = at(i, j);
+            if let Some(f) = floor[j * n + i] {
+                return f;
+            }
+            let noise = fbm(x, z, 300 * MG, 5, seed ^ 0x33);
+            if level == 0 { 90 * MH + noise * (40 * MH) / ONE } else { sample(&prev, n / 2, i as i64, j as i64, 2) + noise * (2 * MH) / ONE }
+        });
+        let up = rows(n, n, |i, j| {
+            let (x, z) = at(i, j);
+            (8 * MH + fbm(x, z, 900 * MG, 3, seed ^ 0x34) * (6 * MH) / ONE).max(3 * MH)
+        });
+        let talus = rows(n, n, |i, j| {
+            let (x, z) = at(i, j);
+            let near = (x - 240 * MG).abs() < 80 * MG && (z - 256 * MG).abs() < 330 * MG;
+            MH * if near { 98 } else { 78 } / 100 + fbm(x, z, 200 * MG, 3, seed ^ 0x35) * (MH * 22 / 100) / ONE
+        });
+        let fixed: Vec<bool> = floor.iter().map(|f| f.is_some()).collect();
+        carve_mountains(&mut h, &fixed, &up, &talus, n, step, times);
+        if level < 2 {
+            n *= 2;
+            step /= 2;
+        }
+    }
+    // 侵食の計算は格子の向きに沿った平らな面を残すので、ならしてから細かい凹凸を足し、雨で削る
+    let world = |i: usize| (i as i64 * MACRO_STEP + MACRO_ORIGIN) * MG;
+    let mut h = rows(n, n, |i, j| {
+        let (x, z) = (world(i), world(j));
+        if let Some(f) = valley_floor(x, z, seed) {
+            return f;
+        }
+        let (mut s, mut w, mut near) = (0, 0, ONE);
+        for (dj, a) in [(-1i64, 1i64), (0, 2), (1, 1)] {
+            for (di, b) in [(-1i64, 1i64), (0, 2), (1, 1)] {
+                let (u, v) = ((i as i64 + di).clamp(0, n as i64 - 1), (j as i64 + dj).clamp(0, n as i64 - 1));
+                s += h[(v * n as i64 + u) as usize] * a * b;
+                w += a * b;
+                if valley_floor(world(u as usize), world(v as usize), seed).is_some() {
+                    near = ONE / 4;
+                }
+            }
+        }
+        let rough = fbm(x, z, 110 * MG, 4, seed ^ 0x36) * (17 * MH) / ONE + (ridged(x, z, 70 * MG, 3, seed ^ 0x37) - ONE / 2) * (15 * MH) / ONE;
+        s / w + (rough * near >> 16)
+    });
+    let slopes: Vec<i64> = rows(n, n, |i, j| if valley_floor(world(i), world(j), seed).is_some() { 0 } else { 40_000 });
+    erode(&mut h, n, MACRO_STEP, 150_000, 40, seed ^ 0x43, &|i| slopes[i]);
+    h
+}
+
+/// 世界と、そこに置くものを作る。
+pub fn generate(cfg: Config) -> (World, Features) {
+    let seed = cfg.seed;
+    let size = cfg.size as usize;
+    let meters = size as i64 / 4;
+
+    // 1. 広い範囲
+    let mac = mountains(seed);
+
+    // 2. 遊ぶ範囲を1m間隔で取り出す
+    let n = meters as usize + 5;
+    let cells = rows(n, n, |i, j| {
+        let (x, z) = (i as i64 - 2, j as i64 - 2);
+        let base = sample(&mac, MACRO_N, x - MACRO_ORIGIN, z - MACRO_ORIGIN, MACRO_STEP);
+        let (gx, gz) = (x * MG, z * MG);
+        let e = sample(&mac, MACRO_N, x + 6 - MACRO_ORIGIN, z - MACRO_ORIGIN, MACRO_STEP) - base;
+        let s = sample(&mac, MACRO_N, x - MACRO_ORIGIN, z + 6 - MACRO_ORIGIN, MACRO_STEP) - base;
+        let slope = (isqrt64(e * e / 64 + s * s / 64) * 8 / 6).min(2 * MH);
+        let rough = smoothstep(MH / 12, MH * 6 / 10, slope);
+        let rock = ridged(gx, gz, 34 * MG, 4, seed ^ 0x52);
+        let v = fbm(gx, gz, 30 * MG, 4, seed ^ 0x51) * (4 * MH) / ONE + (rock - ONE / 2) * (5 * MH) / ONE;
+        (base + (v * rough >> 16) + fbm(gx, gz, 40 * MG, 3, seed ^ 0x53) * (MH / 3) / ONE, rough)
+    });
+    let (mut fine, hard): (Vec<i64>, Vec<i64>) = cells.into_iter().unzip();
+    erode(&mut fine, n, 1, 90_000, 60, seed ^ 0x42, &|i| hard[i] / 2);
+
+    let feat = features(cfg, mac.iter().map(|v| *v as i32).collect(), &fine, n);
+    let (t, feat) = build(cfg, &fine, n, feat);
+    let mut w = World::from_terrain(cfg, t);
+    for r in &feat.roads {
+        lay_existing_road(&mut w, r);
+    }
+    // 置いた直後に崩れる場所がなくなるまで落ち着かせる
+    w.terrain.active.fill(true);
+    let mut s = crate::flow::FlowScratch::default();
+    for _ in 0..1200 {
+        if crate::flow::step(&mut w.terrain, &mut s) == 0 {
+            break;
+        }
+    }
+    w.terrain.active.fill(false);
+    w.terrain.touched.fill(false);
+    w.terrain.dirty.fill(true);
+    let feat = plant(&w, feat, seed);
+    (w, feat)
+}
+
+fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -> Features {
+    let mut f = Features { macro_h, river_half: 6 * MG, ..Default::default() };
+    if cfg.size < 2048 {
+        return f; // 小さい地形はテスト用。道も集落も置かない
+    }
+    let seed = cfg.seed;
+    // 地面の高さ（0.01mm）。周りをならした値を使う
+    let ground = |x: i64, z: i64| {
+        let mut s = 0;
+        for (dx, dz) in [(0, 0), (6, 0), (-6, 0), (0, 6), (0, -6)] {
+            s += sample(fine, n, (x + dx).clamp(0, 511) + 2, (z + dz).clamp(0, 511) + 2, 1);
+        }
+        s / 5
+    };
+    let on = |x: i64, z: i64, up: i64| [x * MG, z * MG, ground(x, z) + up * MH / 10];
+    // 川は西の谷の中を曲がりながら南へ。水面は必ず下っていく
+    let mut river: Vec<[i64; 3]> = (-1..=9)
+        .map(|k| {
+            let z = k * 64;
+            let x = west_axis(z * MG, seed) / MG - 16 + (gnoise(z * MG, 3, 150 * MG, seed ^ 0x61) * 30 >> 16);
+            on(x, z, -26)
+        })
+        .collect();
+    for k in 1..river.len() {
+        river[k][2] = river[k][2].min(river[k - 1][2] - MH / 5);
+    }
+    f.river = smooth(&river, 10);
+    // 本道（谷沿い）
+    let main: Vec<_> = (-1..=9).map(|k| on(126 + (gnoise(k * 64 * MG, 5, 170 * MG, seed ^ 0x62) * 20 >> 16), k * 64, 7)).collect();
+    f.roads.push(Road { points: smooth(&main, 10), half: 11 * MG / 4 });
+    // 工事が止まったままの分岐
+    let mid = f.roads[0].points.iter().min_by_key(|q| (q[1] - 236 * MG).abs()).copied().unwrap();
+    let (mx, mh) = (mid[0] / MG, mid[2]);
+    let mut end = on(165, 252, 10);
+    end[2] = end[2].max(mh);
+    f.roads.push(Road { points: smooth(&[mid, [(mx + 6) * MG, 250 * MG, mh], [150 * MG, 252 * MG, (mh + end[2]) / 2], end], 10), half: 11 * MG / 4 });
+    f.start = end;
+    f.yard = [199 * MG, 252 * MG, end[2] + 16 * MH / 10];
+    // 集落の道
+    let goal = on(314, 258, 5);
+    f.roads.push(Road {
+        points: smooth(&[goal, on(340, 252, 5), on(374, 256, 5), on(397, 282, 5), on(400, 330, 5), on(392, 390, 5), on(378, 450, 5), on(366, 520, 5)], 10),
+        half: 9 * MG / 4,
+    });
+    let fork = f.roads[2].points[18];
+    f.roads.push(Road { points: smooth(&[fork, on(398, 236, 6), on(418, 212, 6), on(424, 176, 6)], 10), half: 7 * MG / 4 });
+    f.goal = goal;
+
+    let house = |x: i64, z: i64, yaw: i64, kind: u8| Site { x: (x * MG) as i32, z: (z * MG) as i32, yaw: yaw as u8, kind, scale: 128 };
+    f.houses = vec![
+        house(352, 232, 4, 0), house(376, 233, 250, 1), house(396, 212, 30, 0), house(419, 250, 40, 2),
+        house(421, 279, 62, 1), house(418, 312, 66, 0), house(446, 262, 50, 1), house(441, 232, 34, 2),
+        house(443, 298, 70, 0), house(415, 350, 60, 2), house(408, 384, 58, 1), house(440, 334, 72, 0),
+        house(402, 184, 20, 1), house(446, 196, 60, 0),
+    ];
+    // 田は畦を共有してならび、南へ一段ずつ下がる
+    for row in 0..6i64 {
+        for col in 0..2i64 {
+            let (x, z) = (332 + col * 27 + row, 290 + row * 23);
+            let level = (ground(332 + row, z) + ground(359 + row, z)) / 2 + (col * 2 - 1) * MH * 15 / 100;
+            f.paddies.push(Paddy { at: [x * MG, z * MG], half: [25 * MG / 2, 21 * MG / 2], level });
+        }
+    }
+    f
+}
+
+/// 折れ線と、それを囲む長方形。遠いマスの計算を省く。
+struct Line<'a> {
+    pts: &'a [[i64; 3]],
+    lo: [i64; 2],
+    hi: [i64; 2],
+}
+impl<'a> Line<'a> {
+    fn new(pts: &'a [[i64; 3]], pad: i64) -> Self {
+        let f = |k: usize| (pts.iter().map(|q| q[k]).min().unwrap_or(0) - pad, pts.iter().map(|q| q[k]).max().unwrap_or(0) + pad);
+        let ((x0, x1), (z0, z1)) = (f(0), f(1));
+        Self { pts, lo: [x0, z0], hi: [x1, z1] }
+    }
+    /// 距離と高さ。遠ければ None。
+    fn near(&self, q: [i64; 2]) -> Option<(i64, i64)> {
+        (q[0] >= self.lo[0] && q[0] <= self.hi[0] && q[1] >= self.lo[1] && q[1] <= self.hi[1]).then(|| polyline(q, self.pts))
+    }
+}
+
+/// 細かい格子（25cm）を作り、道、川、田、宅地をならす。
+fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, Features) {
+    let seed = cfg.seed;
+    let size = cfg.size as usize;
+    let mut t = Terrain::new(size);
+    let full = !feat.roads.is_empty();
+    // 宅地は周りの高さに合わせる
+    let sites: Vec<([i64; 2], i64, i64)> = feat
+        .houses
+        .iter()
+        .map(|h| {
+            let (x, z) = (h.x as i64 / 256, h.z as i64 / 256);
+            ([h.x as i64, h.z as i64], sample(fine, n, x + 8, z + 8, 4) + MH / 4, 8 * MG)
+        })
+        .collect();
+    // 尾根のすそを流れる沢。道の端と重機置き場のあいだを切っている
+    let depth = |x: i64, z: i64, d: i64| {
+        let g = sample(fine, n, x.clamp(0, 511) + 2, z.clamp(0, 511) + 2, 1);
+        [x * MG, z * MG, g - d * MH / 10]
+    };
+    let gully = if full {
+        let mut g = vec![depth(192, 96, 6), depth(186, 150, 26), depth(178, 205, 42), depth(175, 250, 48), depth(173, 300, 48), depth(166, 370, 46), depth(158, 440, 44), depth(152, 520, 44)];
+        g[3][2] = feat.start[2] - 52 * MH / 10;
+        for k in 1..g.len() {
+            g[k][2] = g[k][2].min(g[k - 1][2] - MH / 4);
+        }
+        smooth(&g, 8)
+    } else {
+        vec![[-1000 * MG, 0, 0], [-1000 * MG, MG, 0]]
+    };
+    let river_pts = if full { feat.river.clone() } else { gully.clone() };
+    let gully_l = Line::new(&gully, 24 * MG);
+    let river_l = Line::new(&river_pts, 24 * MG);
+    let roads: Vec<(Line, i64)> = feat.roads.iter().map(|r| (Line::new(&r.points, r.half + 9 * MG), r.half)).collect();
+
+    let cells = rows(size, size, |x, z| {
+        let (x, z) = (x as i64, z as i64);
+        let (gx, gz) = (x * 256, z * 256);
+        let at = [gx, gz];
+        let mut h = sample(fine, n, x + 8, z + 8, 4);
+        // 傾き（1mあたり）
+        let ex = sample(fine, n, x + 12, z + 8, 4) - h;
+        let ez = sample(fine, n, x + 8, z + 12, 4) - h;
+        let slope = isqrt64(ex * ex / 16 + ez * ez / 16) * 4;
+        let rough = smoothstep(MH / 6, MH, slope);
+        h += fbm(gx, gz, 3 * MG, 3, seed ^ 0x71) * ((MH / 40) + (rough * (MH / 3) >> 16)) / ONE;
+
+        let patch = gnoise(gx, gz, 11 * MG, seed ^ 0x72);
+        let mut soil = mix(MH * 13 / 10, MH * 3 / 10, smoothstep(MH / 4, MH, slope)) + patch * (MH / 4) / ONE;
+        // 急な場所は岩がむき出し
+        soil = soil * (ONE - smoothstep(MH * 100 / 100, MH * 130 / 100, slope + patch * (MH / 4) / ONE)) >> 16;
+        let mut kind = Kind::Forest;
+        let mut moist = 90 + patch * 40 / ONE;
+
+        if full {
+            // 谷底と集落は草地。縁はでこぼこにする
+            let wob = fbm(gx, gz, 60 * MG, 3, seed ^ 0x74) * (22 * MG) / ONE;
+            let west = gx + wob < 200 * MG && gx + wob > 14 * MG;
+            let east = gx + wob > 304 * MG && gx + wob < 462 * MG && gz + wob > 172 * MG;
+            if slope < MH * 32 / 100 && (west || east) {
+                kind = Kind::Grass;
+            }
+            // 沢
+            if let Some((d, lv)) = gully_l.near(at) {
+                if d < 18 * MG {
+                    let cut = lv + (d - MG).max(0) * MH * 60 / (100 * MG) + patch * (MH / 5) / ONE;
+                    if cut < h {
+                        let old = h;
+                        h = mix(cut, h, smoothstep(12 * MG, 18 * MG, d));
+                        soil = (soil - (old - h) / 2).max(MH / 5);
+                        moist = 230 - (d * 90 / (16 * MG));
+                        if d < 2 * MG + patch * MG / ONE {
+                            kind = Kind::River;
+                        }
+                    }
+                }
+            }
+            // 川
+            if let Some((d, water)) = river_l.near(at) {
+                let hw = feat.river_half;
+                if d < hw + 16 * MG {
+                    let bed = water - MH * 9 / 10 + (d * d / hw) * (MH * 9 / 10) / hw + fbm(gx, gz, 4 * MG, 2, seed ^ 0x73) * (MH / 4) / ONE;
+                    let bank = water + (d - hw) * MH * 38 / (100 * MG) + patch * (MH / 3) / ONE;
+                    let target = if d < hw { bed } else { bank.max(bed) };
+                    h = mix(target.min(h.max(bed)), h, smoothstep(hw + 6 * MG, hw + 16 * MG, d));
+                    if d < hw + 3 * MG + patch * 2 * MG / ONE {
+                        kind = Kind::River;
+                        soil = MH / 2;
+                        moist = 255 - (d - hw).max(0) * 60 / (3 * MG);
+                    }
+                }
+            }
+            // 宅地
+            for (c, lv, r) in &sites {
+                let d = (gx - c[0]).abs().max((gz - c[1]).abs());
+                if d < r + 6 * MG {
+                    h = mix(*lv, h, smoothstep(*r, r + 6 * MG, d));
+                    soil = soil.max(MH / 2);
+                    kind = if d < *r + patch * 2 * MG / ONE { Kind::Dirt } else { Kind::Grass };
+                }
+            }
+            // 田
+            let mut best: Option<(i64, i64)> = None;
+            for q in &feat.paddies {
+                let d = ((gx - q.at[0]).abs() - q.half[0]).max((gz - q.at[1]).abs() - q.half[1]);
+                if d < 7 * MG && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q.level));
+                }
+            }
+            if let Some((d, level)) = best {
+                // 畦を残して、中を一段下げる
+                let ridge = level + MH * 24 / 100;
+                let v = mix(level - MH * 14 / 100, ridge, smoothstep(-MG * 3 / 4, 0, d));
+                h = mix(v, h, smoothstep(MG, 7 * MG, d));
+                soil = soil.max(MH * 8 / 10);
+                kind = if d < -MG / 2 { Kind::Clay } else { Kind::Grass };
+                moist = if d < 0 { 255 } else { 140 };
+            }
+            // 重機置き場
+            let y = feat.yard;
+            let d = ((gx - y[0]).abs() - 13 * MG).max((gz - y[1]).abs() - 17 * MG);
+            if d < 9 * MG && gx > y[0] - 15 * MG {
+                h = mix(y[2] + patch * (MH / 40) / ONE, h, smoothstep(0, 9 * MG, d));
+                if d < MG + patch * MG / ONE {
+                    kind = Kind::Gravel;
+                    soil = MH * 4 / 10;
+                    moist = 60;
+                }
+            }
+            // 道。沢の上には架けず、手前で終わる
+            for (line, half) in &roads {
+                let Some((d, lv)) = line.near(at) else { continue };
+                if d < half + 9 * MG {
+                    let over = gully_l.near(at).map_or(20 * MG, |g| (g.0 - 5 * MG).max(0));
+                    let cover = smoothstep(0, 4 * MG, over);
+                    let v = mix(lv, h, smoothstep(half + 3 * MG / 4, half + 9 * MG, d));
+                    h = mix(h, v, cover);
+                    if d < half + 3 * MG / 4 && cover == ONE {
+                        kind = Kind::Gravel;
+                        soil = soil.max(MH / 3);
+                        moist = 50;
+                    }
+                }
+            }
+        }
+        let soil = soil.clamp(0, 4 * MH);
+        (
+            (h - soil) as i32,
+            soil as u32,
+            pack(kind as u8, moist.clamp(0, 255) as u8, if kind == Kind::Gravel { 200 } else { 60 }, 0),
+        )
+    });
+    for (i, (b, s, m)) in cells.into_iter().enumerate() {
+        t.bedrock[i] = b;
+        t.soil[i] = s;
+        t.meta[i] = m;
+    }
+    drop(roads);
+    for e in [&mut feat.start, &mut feat.goal, &mut feat.yard] {
+        if full {
+            let i = t.idx((e[0] / 256) as i32, (e[1] / 256) as i32);
+            e[2] = t.height(i) as i64;
+        }
+    }
+    (t, feat)
+}
+
+/// 最初からある道を舗装する。遊ぶ人の舗装と同じ記録を残す。
+fn lay_existing_road(w: &mut World, r: &Road) {
+    let half = [r.half as u16, (MG * 6 / 10) as u16];
+    for s in r.points.windows(2) {
+        let (dx, dz) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
+        let len = isqrt64(dx * dx + dz * dz).max(1);
+        let dir = [(dx * 1024 / len) as i16, (dz * 1024 / len) as i16];
+        let steps = (len / MG).max(1);
+        for k in 0..=steps {
+            let at = [s[0][0] + dx * k / steps, s[0][1] + dz * k / steps];
+            let y = s[0][2] + (s[1][2] - s[0][2]) * k / steps;
+            let grade = ((s[1][2] - s[0][2]) * 1024 / MH * MG / len) as i16;
+            w.pave_initial([at[0] as i32, h_to_g(y as i32), at[1] as i32], dir, half, grade);
+        }
+    }
+}
+
+/// 木を植える。
+fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
+    if feat.roads.is_empty() {
+        return feat;
+    }
+    let size = w.terrain.size as i32;
+    let step = 11; // 約2.75m間隔
+    for gz in 1..size / step - 1 {
+        for gx in 1..size / step - 1 {
+            let r = hash3(gx, gz, 0, seed ^ 0x81);
+            let x = gx * step + (r & 7) as i32 - 3;
+            let z = gz * step + (r >> 3 & 7) as i32 - 3;
+            let i = w.terrain.idx(x, z);
+            let kind = w.terrain.kind(i);
+            let grass = kind == Kind::Grass;
+            if kind != Kind::Forest && !grass {
+                continue;
+            }
+            if w.terrain.soil[i] < 12_000 {
+                continue;
+            }
+            let at = [x as i64 * 256, z as i64 * 256];
+            if feat.roads.iter().any(|q| polyline(at, &q.points).0 < q.half + 5 * MG / 2) {
+                continue;
+            }
+            if feat.houses.iter().any(|h| (h.x as i64 - at[0]).abs().max((h.z as i64 - at[1]).abs()) < 11 * MG) {
+                continue;
+            }
+            // 工事の範囲は、見通しのために少し間引いてある
+            let clear = (at[0] - feat.yard[0]).abs() < 20 * MG && (at[1] - feat.yard[1]).abs() < 22 * MG;
+            if clear {
+                continue;
+            }
+            let wood = fbm(at[0], at[1], 70 * MG, 3, seed ^ 0x82);
+            let roll = (r >> 8 & 255) as i64;
+            let site = |k: u8| Site { x: at[0] as i32, z: at[1] as i32, yaw: (r >> 16) as u8, kind: k, scale: 100 + (r >> 24 & 63) as u8 };
+            if grass {
+                if roll < 9 {
+                    feat.trees.push(site(if roll < 4 { tree::BROADLEAF } else { tree::BUSH }));
+                }
+            } else if wood > -ONE / 6 {
+                // 植林された杉
+                if roll < 232 {
+                    feat.trees.push(site(if r >> 5 & 3 == 0 { tree::CEDAR_TALL } else { tree::CEDAR }));
+                }
+            } else if roll < 150 {
+                feat.trees.push(site(if roll < 86 { tree::BROADLEAF } else { tree::BUSH }));
+            } else if roll < 172 {
+                feat.trees.push(site(tree::CEDAR));
+            }
+        }
+    }
+    feat
+}
+
+/// 遊ぶ範囲の外の高さ（0.01mm）。遠景の描画に使う。座標は m。
+pub fn macro_at(macro_h: &[i32], x: f32, z: f32) -> f32 {
+    let f = |v: f32| ((v - MACRO_ORIGIN as f32) / MACRO_STEP as f32).clamp(0.0, MACRO_N as f32 - 1.001);
+    let (u, v) = (f(x), f(z));
+    let (i, j) = (u as usize, v as usize);
+    let (a, b) = (u - i as f32, v - j as f32);
+    let g = |i: usize, j: usize| macro_h[j * MACRO_N + i] as f32;
+    (g(i, j) * (1.0 - a) + g(i + 1, j) * a) * (1.0 - b) + (g(i, j + 1) * (1.0 - a) + g(i + 1, j + 1) * a) * b
+}
+
+impl World {
+    fn pave_initial(&mut self, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16) {
+        let before = self.ledger;
+        self.pave_rect((255, 255), at, dir, half, grade);
+        self.ledger = before; // 最初からある道は帳簿に入れない
+        self.feedback.clear();
+    }
+}

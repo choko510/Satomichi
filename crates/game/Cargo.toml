@@ -1,0 +1,16 @@
+[package]
+name = "game"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "里道 -SATOMICHI- 本体（Bevy）"
+
+[lints]
+workspace = true
+
+[dependencies]
+sim_core.workspace = true
+# 公式の土台。DESIGN.md 4章により 0.20 系に固定
+bevy = { version = "=0.20.1", features = ["experimental_pbr_pcss", "bluenoise_texture", "bevy_dev_tools", "ktx2", "wav"] }
+# シェーダーへ渡す構造体の変換。Bevy 本体も使っている版
+bytemuck = { version = "1", features = ["derive"] }

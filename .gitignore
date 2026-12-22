@@ -1,0 +1,8 @@
+/target
+/reference
+/shots/work
+/saves
+/bench
+*.blend1
+/assets_src
+__pycache__/
