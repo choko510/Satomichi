@@ -11,6 +11,10 @@ use sim_core::{Config, EditKind, METER, METER_G, SimEvent, TerrainEdit, World, w
 pub struct Sim {
     pub world: World,
     pub feat: Features,
+    /// 最初の地形。保存データを読むときの土台にする
+    pub base: std::sync::Arc<sim_core::Terrain>,
+    /// 工事を始める前の世界（最初からやり直すため）
+    pub fresh: Option<Vec<u8>>,
     queue: Vec<TerrainEdit>,
     seq: u16,
     /// 記録中の命令
@@ -81,6 +85,8 @@ impl Replay {
 impl Sim {
     pub fn new(world: World, feat: Features) -> Self {
         let mut s = Self {
+            base: std::sync::Arc::new(world.terrain.clone()),
+            fresh: None,
             world,
             feat,
             queue: Vec::new(),
@@ -156,6 +162,11 @@ impl Sim {
         let r = (p.y * METER as f32) as i32;
         let g = |i: i32, j: i32| self.world.ground(x as i32 + i, z as i32 + j, r) as f32 / METER as f32;
         (g(0, 0) * (1.0 - a) + g(1, 0) * a) * (1.0 - b) + (g(0, 1) * (1.0 - a) + g(1, 1) * a) * b
+    }
+
+    /// 工事を始める前の、地表の高さ（m）。
+    pub fn base_height(&self, x: f32, z: f32) -> f32 {
+        self.base.height_clamped((x * 4.0) as i32, (z * 4.0) as i32) as f32 / METER as f32
     }
 
     /// 地表の高さ（m）。坑内は見ない。

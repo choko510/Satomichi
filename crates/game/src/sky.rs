@@ -43,7 +43,7 @@ pub struct Sky {
 }
 impl Default for Sky {
     fn default() -> Self {
-        Self { hour: 8.4, speed: 0.0, mist: 0.35, rain: 0.0, ev: 0.0, instant: false }
+        Self { hour: 13.6, speed: 0.0, mist: 0.35, rain: 0.0, ev: 0.0, instant: false }
     }
 }
 

@@ -1,6 +1,7 @@
 //! 工事現場に置くもの。作業灯と、自動で伸びるコンベア。
 
 use crate::machines::{Kind, Machines};
+use crate::mission::{Mission, Stage};
 use crate::player::Placed;
 use crate::props::Models;
 use crate::sim::{Sim, from_g};
@@ -88,7 +89,11 @@ pub struct Belt {
 }
 const PITCH: f32 = 3.0;
 
-fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>) {
+fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>, mission: Res<Mission>) {
+    // 貫通したら、もう伸ばさない
+    if mission.stage > Stage::Through && !belt.path.is_empty() {
+        return;
+    }
     let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger) else { return };
     let tail = m.pose.at().transform_point(Vec3::new(0.0, 0.0, 4.3));
     let tail = tail.with_y(sim.ground(tail + Vec3::Y * 1.0));
@@ -116,55 +121,68 @@ fn belt(
     sim: Res<Sim>,
     models: Res<Models>,
     time: Res<Time>,
+    mut at: Query<&mut Transform>,
+    mission: Res<Mission>,
 ) {
     let belt = &mut *belt;
-    let outlet = sim.world.conveyor.outlet;
+    // 舗装が始まれば、残りの土を流し終えたところで片付ける
+    let gone = mission.stage >= Stage::Pave && sim.world.conveyor.queue == 0;
+    let outlet = sim.world.conveyor.outlet.filter(|_| !gone);
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);
     belt.phase = (belt.phase + time.delta_secs() * 2.2 * belt.lift).rem_euclid(3000.0);
-    if belt.drawn.0 != belt.path || belt.drawn.1 != outlet {
-        belt.drawn = (belt.path.clone(), outlet);
-        for e in belt.parts.drain(..) {
-            commands.entity(e).despawn();
-        }
-        belt.line.clear();
-        if let (Some(o), false) = (outlet, belt.path.is_empty()) {
-            let end = from_g(o);
-            // 道の右端に寄せて置く
-            let mut line: Vec<Vec3> = Vec::new();
-            for (i, p) in belt.path.iter().enumerate() {
-                let a = belt.path[i.saturating_sub(1)];
-                let b = belt.path[(i + 1).min(belt.path.len() - 1)];
-                let d = (b - a).with_y(0.0).normalize_or_zero();
-                let q = *p + d.cross(Vec3::Y) * 2.35;
-                line.push(q.with_y(sim.ground(q + Vec3::Y * 1.2) + 1.0));
-            }
-            line.insert(0, end);
-            // 出口までの長い区間も、3m ずつに分ける
-            for w in line.windows(2) {
-                let n = (w[0].distance(w[1]) / PITCH).ceil().max(1.0);
-                for k in 0..n as usize {
-                    let a = w[0].lerp(w[1], k as f32 / n);
-                    let b = w[0].lerp(w[1], (k + 1) as f32 / n);
-                    if a.distance(b) < 0.05 {
-                        continue;
-                    }
-                    let mut t = Transform::from_translation((a + b) / 2.0).looking_to(a - b, Vec3::Y);
-                    t.scale.z = a.distance(b) / PITCH;
-                    t.translation -= t.up() * 1.0;
-                    belt.parts.push(models.spawn(&mut commands, "conveyor", t));
-                    belt.parts.push(models.spawn(&mut commands, "conveyor_belt", t));
-                }
-            }
-            if let Some(next) = line.get(1) {
-                let d = (end - *next).with_y(0.0).normalize_or(Vec3::NEG_Z);
-                let mut t = Transform::from_translation(end).looking_to(d, Vec3::Y);
-                t.translation -= Vec3::Y * 1.0;
-                belt.parts.push(models.spawn(&mut commands, "conveyor_head", t));
-            }
-            belt.line = line;
-        }
+    if belt.drawn.0 == belt.path && belt.drawn.1 == outlet {
+        return;
     }
+    belt.drawn = (belt.path.clone(), outlet);
+    belt.line.clear();
+    // 置くものの名前と位置。数が同じなら、作り直さずに動かす
+    let mut want: Vec<(&str, Transform)> = Vec::new();
+    if let (Some(o), false) = (outlet, belt.path.is_empty()) {
+        let end = from_g(o);
+        // 道の右端に寄せて置く
+        let mut line = vec![end];
+        for (i, p) in belt.path.iter().enumerate() {
+            let a = belt.path[i.saturating_sub(1)];
+            let b = belt.path[(i + 1).min(belt.path.len() - 1)];
+            let d = (b - a).with_y(0.0).normalize_or_zero();
+            let q = *p + d.cross(Vec3::Y) * 2.35;
+            line.push(q.with_y(sim.ground(q + Vec3::Y * 1.2) + 1.0));
+        }
+        // 出口までの長い区間も、およそ 3m ずつに分ける
+        for w in line.windows(2) {
+            let n = (w[0].distance(w[1]) / PITCH).round().max(1.0);
+            for k in 0..n as usize {
+                let a = w[0].lerp(w[1], k as f32 / n);
+                let b = w[0].lerp(w[1], (k + 1) as f32 / n);
+                if a.distance(b) < 0.05 {
+                    continue;
+                }
+                let mut t = Transform::from_translation((a + b) / 2.0).looking_to(a - b, Vec3::Y);
+                t.scale.z = a.distance(b) / PITCH;
+                t.translation -= t.up() * 1.0;
+                want.push(("conveyor", t));
+                want.push(("conveyor_belt", t));
+            }
+        }
+        if let Some(next) = line.get(1) {
+            let d = (end - *next).with_y(0.0).normalize_or(Vec3::NEG_Z);
+            want.push(("conveyor_head", Transform::from_translation(end - Vec3::Y).looking_to(d, Vec3::Y)));
+        }
+        belt.line = line;
+    }
+    if want.len() == belt.parts.len() {
+        for ((_, t), e) in want.iter().zip(&belt.parts) {
+            if let Ok(mut q) = at.get_mut(*e) {
+                q.set_if_neq(*t);
+            }
+        }
+        return;
+    }
+    for e in belt.parts.drain(..) {
+        commands.entity(e).despawn();
+    }
+    belt.parts = want.into_iter().map(|(n, t)| models.spawn(&mut commands, n, t)).collect();
 }
 
 /// ベルトの上を流れる土の位置を求めるための、道の長さと進み。

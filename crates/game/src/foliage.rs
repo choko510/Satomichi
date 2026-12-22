@@ -357,6 +357,18 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, 
 }
 
 /// 根元の土が大きく動いた木を倒す。
+impl Forest {
+    /// 倒れた木を、すべて元に戻す（読み込みのとき）。
+    pub fn revive(&mut self) {
+        for c in &mut self.chunks {
+            c.dirty |= c.trees.iter().any(|t| !t.alive);
+            for t in &mut c.trees {
+                t.alive = true;
+            }
+        }
+    }
+}
+
 fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<ResMut<Forest>>, names: Query<&Transform>) {
     let (Some(mut sim), Some(mut f)) = (sim, forest) else { return };
     if sim.changed_for_trees.is_empty() {

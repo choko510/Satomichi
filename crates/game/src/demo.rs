@@ -117,11 +117,14 @@ pub fn settle(sim: &mut Sim, max: u32) {
 pub fn finished(world: World, feat: sim_core::worldgen::Features, fresh: bool) -> Sim {
     let path = std::path::Path::new("shots/work/demo.sav");
     let base = world.terrain.clone();
+    let first = base.clone();
     if !fresh && let Ok(b) = std::fs::read(path) {
         match World::load(&b, base) {
             Ok(mut w) => {
                 w.terrain.dirty.fill(true);
-                return Sim::new(w, feat);
+                let mut s = Sim::new(w, feat);
+                s.base = first.into();
+                return s;
             }
             Err(e) => warn!("見本を読めないので作り直します: {e}"),
         }

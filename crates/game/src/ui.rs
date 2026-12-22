@@ -1,0 +1,881 @@
+//! 画面の文字とメニュー。墨色の下地に生成りの文字、差し色は重機と同じ朱色。
+
+use crate::Args;
+use crate::audio::Sound;
+use crate::machines::{Kind, Machines};
+use crate::mission::{Mission, Stage, markers};
+use crate::player::{Local, Notice, Players, Tool};
+use crate::save::{Everything, dir, slot};
+use crate::sim::Sim;
+use crate::sky::{MainCamera, Sky};
+use bevy::{
+    picking::hover::Hovered,
+    prelude::*,
+    ui::Pressed,
+    ui_widgets::{Activate, Button},
+    window::{MonitorSelection, PrimaryWindow, WindowMode},
+};
+use serde::{Deserialize, Serialize};
+use sim_core::{CollapseMode, world::BUCKET_CAP};
+
+const INK: Color = Color::srgba(0.055, 0.06, 0.058, 0.78);
+const PAPER: Color = Color::srgb(0.93, 0.915, 0.875);
+const DIM: Color = Color::srgba(0.93, 0.915, 0.875, 0.62);
+const SHU: Color = Color::srgb(0.90, 0.34, 0.17);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Loading,
+    Title,
+    Play,
+    Pause,
+    Settings,
+    Help,
+}
+
+#[derive(Resource)]
+pub struct Ui {
+    pub page: Page,
+    back: Page,
+    shown: Option<Page>,
+    pub hidden: bool,
+}
+
+#[derive(Resource, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub volume: f32,
+    pub sensitivity: f32,
+    pub fov: f32,
+    pub collapse: CollapseMode,
+    pub fullscreen: bool,
+    pub hints: bool,
+    pub quality: u8,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1 }
+    }
+}
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(dir().join("settings.ron")).ok().and_then(|s| ron::from_str(&s).ok()).unwrap_or_default()
+    }
+    fn save(&self) {
+        let _ = std::fs::create_dir_all(dir());
+        if let Ok(s) = ron::to_string(self) {
+            let _ = std::fs::write(dir().join("settings.ron"), s);
+        }
+    }
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Continue,
+    Start,
+    Resume,
+    Save,
+    Load,
+    Restart,
+    Recall,
+    Go(Page),
+    Back,
+    Title,
+    Quit,
+    Set(Item, i32),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    Volume,
+    Sensitivity,
+    Fov,
+    Collapse,
+    Full,
+    Hints,
+    Quality,
+    Hour,
+    Mist,
+}
+
+#[derive(Component)]
+struct Menu;
+#[derive(Component)]
+struct Hud;
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum Label {
+    StageNo,
+    StageTitle,
+    StageDetail,
+    Hints,
+    Name,
+    Gauge,
+    Prompt,
+    Toast,
+    Distance,
+}
+#[derive(Component)]
+struct Bar;
+#[derive(Component)]
+struct BarFill;
+#[derive(Component)]
+struct Marker;
+#[derive(Component)]
+struct Dot;
+#[derive(Component)]
+struct MachinePanel;
+#[derive(Component)]
+struct PromptBox;
+#[derive(Component)]
+struct ToastBox;
+#[derive(Component)]
+struct HintsBox;
+
+#[derive(Resource)]
+struct Fonts {
+    body: Handle<Font>,
+    bold: Handle<Font>,
+}
+
+pub struct UiPlugin;
+impl Plugin for UiPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Ui { page: Page::Loading, back: Page::Title, shown: None, hidden: false })
+            .insert_resource(Settings::load())
+            .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| {
+                c.insert_resource(Fonts {
+                    body: a.load("fonts/ZenKakuGothicNew-Medium.ttf"),
+                    bold: a.load("fonts/ZenKakuGothicNew-Bold.ttf"),
+                });
+            })
+            .add_systems(Update, (scale, keys, pages, apply_settings, looks, title_view).chain())
+            .add_systems(Update, (hud, marker, toast).run_if(resource_exists::<Sim>).after(pages))
+            .add_observer(pressed);
+    }
+}
+
+fn scale(windows: Query<&Window, With<PrimaryWindow>>, mut s: ResMut<UiScale>) {
+    let Some(w) = windows.iter().next() else { return };
+    let v = (w.height() / 1080.0).clamp(0.5, 3.0);
+    if (s.0 - v).abs() > 0.001 {
+        s.0 = v;
+    }
+}
+
+fn keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut ui: ResMut<Ui>,
+    mut set: ResMut<Settings>,
+    mut all: Option<Everything>,
+    mut say: MessageWriter<Notice>,
+    local: Res<Local>,
+) {
+    if local.auto {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        ui.page = match ui.page {
+            Page::Play => Page::Pause,
+            Page::Pause => Page::Play,
+            Page::Settings | Page::Help => ui.back,
+            p => p,
+        };
+    }
+    // ほかの窓に移ったら、止めて待つ
+    if ui.page == Page::Play && windows.iter().any(|w| !w.focused) {
+        ui.page = Page::Pause;
+    }
+    if keys.just_pressed(KeyCode::F11) {
+        set.fullscreen = !set.fullscreen;
+    }
+    if ui.page == Page::Play {
+        if keys.just_pressed(KeyCode::KeyH) {
+            set.hints = !set.hints;
+        }
+        if keys.just_pressed(KeyCode::F10) {
+            ui.hidden = !ui.hidden;
+        }
+        if keys.just_pressed(KeyCode::F5)
+            && let Some(a) = &mut all
+        {
+            say.write(Notice(match a.save() {
+                Ok(()) => "保存しました".into(),
+                Err(e) => format!("保存できません：{e}"),
+            }));
+        }
+    }
+}
+
+fn pressed(
+    ev: On<Activate>,
+    acts: Query<&Act>,
+    mut ui: ResMut<Ui>,
+    mut set: ResMut<Settings>,
+    mut all: Everything,
+    sound: Res<Sound>,
+    mut say: MessageWriter<Notice>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(act) = acts.get(ev.entity) else { return };
+    sound.click();
+    match *act {
+        Act::Resume => ui.page = Page::Play,
+        Act::Start => {
+            all.restart();
+            ui.page = Page::Play;
+        }
+        Act::Restart => {
+            all.restart();
+            ui.page = Page::Play;
+            say.write(Notice("最初からやり直します".into()));
+        }
+        Act::Continue | Act::Load => match all.load() {
+            Ok(()) => ui.page = Page::Play,
+            Err(e) => {
+                say.write(Notice(format!("読み込めません：{e}")));
+            }
+        },
+        Act::Save => {
+            say.write(Notice(match all.save() {
+                Ok(()) => "保存しました".into(),
+                Err(e) => format!("保存できません：{e}"),
+            }));
+            ui.page = Page::Play;
+        }
+        Act::Recall => {
+            // 埋まったり落ちたりした重機を、置き場へ戻す
+            let park = crate::machines::park(&all.sim);
+            for (m, p) in all.machines.0.iter_mut().zip(park.0) {
+                if m.driver.is_none() {
+                    m.place(p.pose.pos, p.pose.yaw);
+                }
+            }
+            say.write(Notice("重機を置き場へ戻しました".into()));
+            ui.page = Page::Play;
+        }
+        Act::Go(p) => {
+            ui.back = ui.page;
+            ui.page = p;
+        }
+        Act::Back => ui.page = ui.back,
+        Act::Title => {
+            let _ = all.save();
+            ui.page = Page::Title;
+        }
+        Act::Quit => {
+            if ui.page == Page::Pause {
+                let _ = all.save();
+            }
+            exit.write(AppExit::Success);
+        }
+        Act::Set(item, d) => {
+            let step = |v: f32, s: f32, lo: f32, hi: f32| ((v + s * d as f32).clamp(lo, hi) * 100.0).round() / 100.0;
+            match item {
+                Item::Volume => set.volume = step(set.volume, 0.1, 0.0, 1.0),
+                Item::Sensitivity => set.sensitivity = step(set.sensitivity, 0.1, 0.2, 3.0),
+                Item::Fov => set.fov = step(set.fov, 4.0, 50.0, 98.0),
+                Item::Collapse => {
+                    let l = [CollapseMode::Sandbox, CollapseMode::Standard, CollapseMode::Craftsman];
+                    let k = l.iter().position(|c| *c == set.collapse).unwrap_or(1) as i32;
+                    set.collapse = l[(k + d).clamp(0, 2) as usize];
+                }
+                Item::Full => set.fullscreen = d > 0,
+                Item::Hints => set.hints = d > 0,
+                Item::Quality => set.quality = (set.quality as i32 + d).clamp(0, 2) as u8,
+                Item::Hour => {
+                    all.sky.speed = 0.0;
+                    all.sky.hour = (all.sky.hour + d as f32 * 0.5).rem_euclid(24.0);
+                }
+                Item::Mist => all.sky.mist = step(all.sky.mist, 0.1, 0.0, 1.0),
+            }
+            set.save();
+            ui.shown = None;
+        }
+    }
+}
+
+fn text(f: &Handle<Font>, size: f32, color: Color, s: impl Into<String>) -> impl Bundle {
+    (Text::new(s), TextFont { font: f.clone().into(), font_size: FontSize::Px(size), ..default() }, TextColor(color))
+}
+
+fn pages(
+    mut commands: Commands,
+    mut ui: ResMut<Ui>,
+    fonts: Res<Fonts>,
+    set: Res<Settings>,
+    sky: Res<Sky>,
+    mission: Res<Mission>,
+    old: Query<Entity, With<Menu>>,
+    huds: Query<Entity, With<Hud>>,
+    mut local: ResMut<Local>,
+    mut sim: Option<ResMut<Sim>>,
+) {
+    let playing = ui.page == Page::Play;
+    if !local.auto {
+        if local.captured != playing {
+            local.captured = playing;
+        }
+        // 題字の画面では止めない。山の土は動いていてよい
+        let stop = !matches!(ui.page, Page::Play | Page::Title);
+        if let Some(s) = &mut sim
+            && s.paused != stop
+        {
+            s.paused = stop;
+        }
+    }
+    if ui.shown == Some(ui.page) {
+        return;
+    }
+    ui.shown = Some(ui.page);
+    for e in &old {
+        commands.entity(e).despawn();
+    }
+    if playing != !huds.is_empty() {
+        for e in &huds {
+            commands.entity(e).despawn();
+        }
+        if playing {
+            spawn_hud(&mut commands, &fonts);
+        }
+    }
+    if playing {
+        return;
+    }
+    let (b, h) = (fonts.body.clone(), fonts.bold.clone());
+    let shade = |a: f32| BackgroundGradient::from(LinearGradient::to_right(vec![
+        ColorStop::percent(Color::srgba(0.03, 0.035, 0.035, a), 0.0),
+        ColorStop::percent(Color::srgba(0.03, 0.035, 0.035, a * 0.75), 34.0),
+        ColorStop::percent(Color::srgba(0.03, 0.035, 0.035, 0.0), 78.0),
+    ]));
+    let root = commands
+        .spawn((
+            Menu,
+            Node {
+                width: percent(100),
+                height: percent(100),
+                position_type: PositionType::Absolute,
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                padding: UiRect::left(px(150)),
+                row_gap: px(6),
+                ..default()
+            },
+            shade(if ui.page == Page::Loading { 1.0 } else { 0.82 }),
+            GlobalZIndex(10),
+        ))
+        .id();
+    if ui.page == Page::Loading {
+        commands.entity(root).insert(BackgroundColor(Color::srgb(0.03, 0.035, 0.035)));
+    }
+    commands.entity(root).with_children(|p| {
+        let head = |p: &mut ChildSpawnerCommands, s: &str| {
+            p.spawn((text(&h, 40.0, PAPER, s), Node { margin: UiRect::bottom(px(22)), ..default() }));
+        };
+        let button = |p: &mut ChildSpawnerCommands, s: &str, act: Act| {
+            p.spawn((
+                Button,
+                Hovered::default(),
+                act,
+                Node {
+                    width: px(330),
+                    padding: UiRect::axes(px(20), px(11)),
+                    border: UiRect::left(px(4)),
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BorderColor::all(Color::NONE),
+                BackgroundColor(Color::NONE),
+                children![text(&b, 24.0, PAPER, s)],
+            ));
+        };
+        match ui.page {
+            Page::Loading => {
+                p.spawn(text(&h, 84.0, PAPER, "里道"));
+                p.spawn(text(&b, 22.0, DIM, "山を作っています"));
+            }
+            Page::Title => {
+                p.spawn(text(&h, 128.0, PAPER, "里道"));
+                p.spawn((text(&b, 24.0, DIM, "山を貫き、里へ道を通す"), Node { margin: UiRect::bottom(px(46)), ..default() }));
+                if slot().exists() {
+                    button(p, "つづきから", Act::Continue);
+                }
+                button(p, "新しく始める", Act::Start);
+                button(p, "設定", Act::Go(Page::Settings));
+                button(p, "操作のしかた", Act::Go(Page::Help));
+                button(p, "終わる", Act::Quit);
+            }
+            Page::Pause => {
+                head(p, "一休み");
+                button(p, "続ける", Act::Resume);
+                button(p, "保存する", Act::Save);
+                if slot().exists() {
+                    button(p, "前の保存に戻る", Act::Load);
+                }
+                button(p, "重機を置き場へ戻す", Act::Recall);
+                button(p, "設定", Act::Go(Page::Settings));
+                button(p, "操作のしかた", Act::Go(Page::Help));
+                button(p, "最初からやり直す", Act::Restart);
+                button(p, "保存して題字へ", Act::Title);
+                button(p, "保存して終わる", Act::Quit);
+                let min = mission.ticks / 3600;
+                p.spawn((text(&b, 17.0, DIM, format!("この道にかけた時間　{min}分")), Node { margin: UiRect::top(px(26)), ..default() }));
+            }
+            Page::Settings => {
+                head(p, "設定");
+                let h2 = |v: f32| format!("{}時{:02}分", v as u32, (v.fract() * 60.0) as u32);
+                let rows = [
+                    ("音量", format!("{:.0}", set.volume * 100.0), Item::Volume),
+                    ("視点の速さ", format!("{:.1}", set.sensitivity), Item::Sensitivity),
+                    ("視野の広さ", format!("{:.0}度", set.fov), Item::Fov),
+                    ("画質", ["軽い", "標準", "高い"][set.quality as usize].into(), Item::Quality),
+                    ("全画面", if set.fullscreen { "入" } else { "切" }.into(), Item::Full),
+                    ("操作の案内", if set.hints { "入" } else { "切" }.into(), Item::Hints),
+                    (
+                        "崩落",
+                        match set.collapse {
+                            CollapseMode::Sandbox => "なし",
+                            CollapseMode::Standard => "標準",
+                            CollapseMode::Craftsman => "職人（厳しい）",
+                        }
+                        .into(),
+                        Item::Collapse,
+                    ),
+                    ("時刻", h2(sky.hour), Item::Hour),
+                    ("霧", format!("{:.0}", sky.mist * 100.0), Item::Mist),
+                ];
+                for (name, value, item) in rows {
+                    p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|r| {
+                        r.spawn((text(&b, 22.0, DIM, name), Node { width: px(210), ..default() }));
+                        let small = |r: &mut ChildSpawnerCommands, s: &str, d: i32| {
+                            r.spawn((
+                                Button,
+                                Hovered::default(),
+                                Act::Set(item, d),
+                                Node {
+                                    width: px(46),
+                                    height: px(42),
+                                    border: UiRect::left(px(4)),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                BorderColor::all(Color::NONE),
+                                BackgroundColor(Color::NONE),
+                                children![text(&h, 26.0, PAPER, s)],
+                            ));
+                        };
+                        small(r, "−", -1);
+                        r.spawn((
+                            text(&b, 22.0, PAPER, value),
+                            Node { width: px(190), ..default() },
+                            TextLayout::justify(Justify::Center),
+                        ));
+                        small(r, "＋", 1);
+                    });
+                }
+                p.spawn(Node { height: px(20), ..default() });
+                button(p, "戻る", Act::Back);
+            }
+            Page::Help => {
+                head(p, "操作のしかた");
+                for (k, v) in [
+                    ("W A S D", "歩く、重機を走らせる"),
+                    ("マウス", "見る、工具を向ける"),
+                    ("左ボタン", "掘る、刃を下ろす、舗装する"),
+                    ("右ボタン", "掘削機は吹き付け、ショベルは土をあける"),
+                    ("ホイール", "掘る大きさ、床の勾配、刃の高さ"),
+                    ("Shift", "速く動く。ブルドーザーはホイールで勾配"),
+                    ("E", "重機に乗る、降りる"),
+                    ("B", "ベルトの出口を、盛土と捨て場で切り替える"),
+                    ("V", "運転席と外からの視点を切り替える"),
+                    ("L", "灯り"),
+                    ("R", "ブルドーザーの自動ならしの入と切"),
+                    ("1 2 3 4", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口"),
+                    ("F5 / H / F10 / F11", "保存 / 案内 / 画面の文字 / 全画面"),
+                ] {
+                    p.spawn(Node { align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                        r.spawn((text(&h, 21.0, PAPER, k), Node { width: px(250), ..default() }));
+                        r.spawn(text(&b, 21.0, DIM, v));
+                    });
+                }
+                p.spawn(Node { height: px(20), ..default() });
+                button(p, "戻る", Act::Back);
+            }
+            Page::Play => {}
+        }
+    });
+}
+
+fn looks(mut q: Query<(&Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor), With<Act>>) {
+    for (h, p, mut b, mut e) in &mut q {
+        let (bg, edge) = if p {
+            (SHU.with_alpha(0.55), SHU)
+        } else if h.get() {
+            (Color::srgba(0.93, 0.915, 0.875, 0.10), SHU)
+        } else {
+            (Color::NONE, Color::NONE)
+        };
+        b.set_if_neq(BackgroundColor(bg));
+        let want = BorderColor { left: edge, ..BorderColor::all(Color::NONE) };
+        e.set_if_neq(want);
+    }
+}
+
+fn apply_settings(
+    set: Res<Settings>,
+    mut local: ResMut<Local>,
+    mut sound: ResMut<Sound>,
+    mut sim: Option<ResMut<Sim>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut last: bevy::prelude::Local<Option<bool>>,
+) {
+    if let Some(s) = &mut sim
+        && s.record.is_none()
+        && s.replay.is_none()
+        && s.world.cfg.collapse != set.collapse
+        && !local.auto
+    {
+        s.world.cfg.collapse = set.collapse;
+    }
+    if !set.is_changed() || local.auto {
+        return;
+    }
+    local.sensitivity = set.sensitivity;
+    local.fov = set.fov;
+    sound.volume = set.volume;
+    if *last != Some(set.fullscreen) {
+        *last = Some(set.fullscreen);
+        for mut w in &mut windows {
+            w.mode = if set.fullscreen { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed };
+        }
+    }
+}
+
+/// 題字の後ろで、谷をゆっくり見渡す。
+fn title_view(ui: Res<Ui>, sim: Option<Res<Sim>>, time: Res<Time>, local: Res<Local>, mut cams: Query<&mut Transform, With<MainCamera>>) {
+    if !matches!(ui.page, Page::Title | Page::Loading) && !(ui.back == Page::Title && ui.page != Page::Play && ui.page != Page::Pause) {
+        return;
+    }
+    let Some(sim) = sim.filter(|_| !local.auto) else { return };
+    let t = time.elapsed_secs() * 0.012;
+    let eye = Vec3::new(286.0 + t.sin() * 14.0, 0.0, 372.0);
+    let eye = eye.with_y(sim.surface(eye.x, eye.z).max(56.0) + 24.0);
+    for mut c in &mut cams {
+        *c = Transform::from_translation(eye).looking_at(Vec3::new(352.0 + t.sin() * 40.0, 56.0, 262.0), Vec3::Y);
+    }
+}
+
+fn spawn_hud(commands: &mut Commands, f: &Fonts) {
+    let (b, h) = (&f.body, &f.bold);
+    let panel = |n: Node| (n, BackgroundColor(INK));
+    commands
+        .spawn((
+            Hud,
+            Node { width: percent(100), height: percent(100), position_type: PositionType::Absolute, ..default() },
+        ))
+        .with_children(|p| {
+            // 依頼
+            p.spawn(panel(Node {
+                position_type: PositionType::Absolute,
+                left: px(32),
+                top: px(30),
+                width: px(430),
+                padding: UiRect::axes(px(20), px(15)),
+                border: UiRect::left(px(4)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3),
+                ..default()
+            }))
+            .insert(BorderColor { left: SHU, ..BorderColor::all(Color::NONE) })
+            .with_children(|q| {
+                q.spawn((Label::StageNo, text(b, 15.0, DIM, "")));
+                q.spawn((Label::StageTitle, text(h, 27.0, PAPER, "")));
+                q.spawn((Label::StageDetail, text(b, 17.0, DIM, "")));
+                q.spawn((
+                    Bar,
+                    Node { width: percent(100), height: px(4), margin: UiRect::top(px(9)), ..default() },
+                    BackgroundColor(Color::srgba(0.93, 0.915, 0.875, 0.18)),
+                    children![(BarFill, Node { width: percent(0), height: percent(100), ..default() }, BackgroundColor(SHU))],
+                ));
+            });
+            // 重機や道具
+            p.spawn(panel(Node {
+                position_type: PositionType::Absolute,
+                left: px(32),
+                bottom: px(30),
+                min_width: px(250),
+                padding: UiRect::axes(px(20), px(13)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                ..default()
+            }))
+            .insert(MachinePanel)
+            .with_children(|q| {
+                q.spawn((Label::Name, text(h, 24.0, PAPER, "")));
+                q.spawn((Label::Gauge, text(b, 18.0, DIM, "")));
+            });
+            // 操作の案内
+            p.spawn(panel(Node {
+                position_type: PositionType::Absolute,
+                right: px(32),
+                bottom: px(30),
+                padding: UiRect::axes(px(18), px(12)),
+                ..default()
+            }))
+            .insert(HintsBox)
+            .with_children(|q| {
+                q.spawn((Label::Hints, text(b, 17.0, DIM, "")));
+            });
+            // 真ん中の点
+            p.spawn((
+                Dot,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: percent(50),
+                    top: percent(50),
+                    width: px(5),
+                    height: px(5),
+                    margin: UiRect { left: px(-2.5), top: px(-2.5), ..default() },
+                    border_radius: BorderRadius::MAX,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 0.98, 0.94, 0.75)),
+            ));
+            let center = |bottom: f32| Node {
+                position_type: PositionType::Absolute,
+                width: percent(100),
+                bottom: percent(bottom),
+                justify_content: JustifyContent::Center,
+                ..default()
+            };
+            p.spawn((PromptBox, center(33.0))).with_children(|q| {
+                q.spawn(panel(Node { padding: UiRect::axes(px(20), px(9)), ..default() })).with_children(|r| {
+                    r.spawn((Label::Prompt, text(b, 21.0, PAPER, "")));
+                });
+            });
+            p.spawn((ToastBox, center(19.0))).with_children(|q| {
+                q.spawn(panel(Node { padding: UiRect::axes(px(26), px(12)), ..default() })).with_children(|r| {
+                    r.spawn((Label::Toast, text(h, 23.0, PAPER, "")));
+                });
+            });
+            p.spawn((
+                Marker,
+                Node {
+                    position_type: PositionType::Absolute,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    width: px(120),
+                    row_gap: px(6),
+                    ..default()
+                },
+            ))
+            .with_children(|q| {
+                q.spawn((
+                    Node { width: px(12), height: px(12), border: UiRect::all(px(2)), ..default() },
+                    UiTransform::from_rotation(Rot2::degrees(45.0)),
+                    BackgroundColor(SHU),
+                    BorderColor::all(PAPER),
+                ));
+                q.spawn((Label::Distance, text(h, 17.0, PAPER, ""), TextShadow::default()));
+            });
+        });
+}
+
+/// 今、向かうべきところ。
+fn target(sim: &Sim, m: &Mission, eye: Vec3) -> Option<(Vec3, &'static str)> {
+    let (a, b) = markers(sim);
+    match m.stage {
+        Stage::Portal => Some((a + Vec3::Y * 2.5, "坑口")),
+        Stage::Through => {
+            // 掘っている側から見て、遠いほうの口
+            let far = if eye.distance(a) < eye.distance(b) || eye.x < (a.x + b.x) / 2.0 { b } else { b };
+            Some((far + Vec3::Y * 2.5, "集落の側"))
+        }
+        Stage::Shape => m.gap.map(|g| (g + Vec3::Y * 1.0, "ここから先へ進めない")),
+        Stage::Pave => m.gap.map(|g| (g + Vec3::Y * 1.0, "舗装の先端")),
+        _ => None,
+    }
+}
+
+fn marker(
+    ui: Res<Ui>,
+    sim: Res<Sim>,
+    m: Res<Mission>,
+    cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    scale: Res<UiScale>,
+    mut marks: Query<(&mut Node, &mut Visibility), With<Marker>>,
+    mut labels: Query<(&Label, &mut Text)>,
+) {
+    let Some((cam, t)) = cams.iter().next() else { return };
+    let eye = t.translation();
+    let goal = target(&sim, &m, eye).filter(|_| ui.page == Page::Play && !ui.hidden);
+    for (mut n, mut v) in &mut marks {
+        let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p / scale.0);
+        match at {
+            Some(p) => {
+                n.left = px(p.x - 60.0);
+                n.top = px(p.y - 9.0);
+                v.set_if_neq(Visibility::Inherited);
+            }
+            None => {
+                v.set_if_neq(Visibility::Hidden);
+            }
+        }
+    }
+    if let Some((g, name)) = goal {
+        for (l, mut s) in &mut labels {
+            if *l == Label::Distance {
+                let new = format!("{name} {:.0}m", g.distance(eye));
+                if s.0 != new {
+                    s.0 = new;
+                }
+            }
+        }
+    }
+}
+
+type Boxes<'w, 's, T, X> = Query<'w, 's, &'static mut Visibility, (With<T>, X)>;
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn hud(
+    ui: Res<Ui>,
+    set: Res<Settings>,
+    sim: Res<Sim>,
+    m: Res<Mission>,
+    machines: Res<Machines>,
+    players: Res<Players>,
+    local: Res<Local>,
+    placed: Res<crate::player::Placed>,
+    mut labels: Query<(&Label, &mut Text)>,
+    mut fill: Query<&mut Node, With<BarFill>>,
+    mut huds: Boxes<Hud, Without<PromptBox>>,
+    mut prompts: Boxes<PromptBox, (Without<Hud>, Without<HintsBox>, Without<Dot>)>,
+    mut hints: Boxes<HintsBox, (Without<Hud>, Without<PromptBox>, Without<Dot>)>,
+    mut dots: Boxes<Dot, (Without<Hud>, Without<PromptBox>, Without<HintsBox>)>,
+) {
+    let show = |b: bool| if b { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut huds {
+        v.set_if_neq(show(!ui.hidden));
+    }
+    let Some(p) = players.0.iter().find(|p| p.id == local.id) else { return };
+    let on = p.on.and_then(|i| machines.0.get(i).map(|m| (i, m)));
+    let (name, gauge, keys) = match on {
+        Some((_, m)) => {
+            let slope = |g: f32| format!("{}{:.0}%", if g >= 0.004 { "上り " } else if g <= -0.004 { "下り " } else { "" }, g.abs() * 100.0);
+            let gauge = match m.kind {
+                Kind::Digger => {
+                    let q = sim.world.conveyor.queue as f32 / 1.6e6;
+                    let belt = format!("ベルトの出口　{}　{q:.0} m³", crate::player::Placed::NAMES[placed.outlet]);
+                    format!("床の勾配　{}\n{belt}", slope(m.grade))
+                }
+                Kind::Shovel => {
+                    let have = sim.world.buckets.get(&(p.id, p.on.unwrap_or(0) as u8)).copied().unwrap_or(0);
+                    format!("バケット　{:.0}%", have as f32 / BUCKET_CAP as f32 * 100.0)
+                }
+                Kind::Dozer => format!(
+                    "刃の高さ　{:+.2} m\n勾配　{}{}",
+                    m.cut_y - m.pose.pos.y,
+                    slope(m.grade),
+                    if m.auto_level { "　自動" } else { "" }
+                ),
+                Kind::Paver => format!("勾配　{}\n舗装の幅　{:.1} m", slope(m.grade), crate::machines::PAVE_HALF * 2.0),
+            };
+            let keys = match m.kind {
+                Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　L 灯り　V 視点　E 降りる",
+                Kind::Shovel => "左 すくう　右 あける　V 視点　E 降りる",
+                Kind::Dozer => "左 刃を下ろす　ホイール 高さ　Shift+ホイール 勾配　R 自動　E 降りる",
+                Kind::Paver => "左を押したまま前へ 舗装　V 視点　E 降りる",
+            };
+            (m.kind.name().to_string(), gauge, keys)
+        }
+        None => {
+            let g = match p.tool {
+                Tool::Drill | Tool::Spray => format!("大きさ　{:.1} m", p.radius * 2.0),
+                Tool::Lamp => "指したところに置く、片づける".into(),
+                Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
+            };
+            let k = match p.tool {
+                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　E 乗る　H 案内を消す",
+                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜4 道具",
+                Tool::Lamp => "左 置く　1〜4 道具",
+                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜4 道具",
+            };
+            (p.tool.name().to_string(), g, k)
+        }
+    };
+    let prompt = match (p.near, on) {
+        (Some(i), None) => format!("E　{}に乗る", machines.0[i].kind.name()),
+        _ => String::new(),
+    };
+    for mut v in &mut prompts {
+        v.set_if_neq(show(!prompt.is_empty()));
+    }
+    for mut v in &mut hints {
+        v.set_if_neq(show(set.hints));
+    }
+    for mut v in &mut dots {
+        v.set_if_neq(show(on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel))));
+    }
+    // 進み具合
+    let (a, b) = markers(&sim);
+    let part = match m.stage {
+        Stage::Portal => 0.0,
+        Stage::Through => {
+            let d = &machines.0[0];
+            let tip = d.pose.pos + d.forward() * 5.0;
+            ((tip - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0)
+        }
+        Stage::Shape | Stage::Pave => m.gap.map_or(0.0, |g| {
+            let (s, e) = (crate::sim::feature_point(sim.feat.start), crate::sim::feature_point(sim.feat.goal));
+            ((g - s).dot(e - s) / (e - s).length_squared()).clamp(0.0, 1.0)
+        }),
+        _ => 1.0,
+    };
+    for mut n in &mut fill {
+        let w = percent(part * 100.0);
+        if n.width != w {
+            n.width = w;
+        }
+    }
+    for (l, mut t) in &mut labels {
+        let new = match l {
+            Label::StageNo => format!("峠の道　{} / {}", (m.stage as usize + 1).min(6), Stage::ALL.len()),
+            Label::StageTitle => m.stage.title().into(),
+            Label::StageDetail => m.stage.detail().into(),
+            Label::Hints => keys.into(),
+            Label::Name => name.clone(),
+            Label::Gauge => gauge.clone(),
+            Label::Prompt => prompt.clone(),
+            Label::Toast | Label::Distance => continue,
+        };
+        if t.0 != new {
+            t.0 = new;
+        }
+    }
+}
+
+fn toast(
+    time: Res<Time<Real>>,
+    mut notes: MessageReader<Notice>,
+    mut labels: Query<(&Label, &mut Text)>,
+    mut boxes: Query<&mut Visibility, With<ToastBox>>,
+    mut now: bevy::prelude::Local<(String, f32)>,
+) {
+    for Notice(s) in notes.read() {
+        *now = (s.clone(), 3.2);
+    }
+    now.1 -= time.delta_secs();
+    for mut v in &mut boxes {
+        v.set_if_neq(if now.1 > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    for (l, mut t) in &mut labels {
+        if *l == Label::Toast && t.0 != now.0 {
+            t.0 = now.0.clone();
+        }
+    }
+}
+
+/// 起動したときの最初の画面を決める。
+pub fn first_page(args: &Args) -> Page {
+    if args.play || args.load { Page::Play } else { Page::Title }
+}

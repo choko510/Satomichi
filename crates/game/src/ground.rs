@@ -42,7 +42,7 @@ impl Plugin for GroundPlugin {
             .init_resource::<Uploads>()
             .init_resource::<GroundLook>()
             .add_systems(Update, update_params)
-            .add_systems(PostUpdate, (upload_dirty, select_patches).chain().before(crate::voxels::update_voxels));
+            .add_systems(PostUpdate, (upload_dirty, select_patches).chain().before(crate::voxels::update_voxels).run_if(resource_exists::<Sim>));
         let r = app.sub_app_mut(RenderApp);
         r.init_resource::<Uploads>()
             .add_systems(ExtractSchedule, extract_uploads)

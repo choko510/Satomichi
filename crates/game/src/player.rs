@@ -160,6 +160,53 @@ impl Default for Local {
 pub struct Placed {
     /// 作業灯の位置と向き
     pub lamps: Vec<(Vec3, f32)>,
+    /// ベルトの出口。0 = 盛土、1 = 捨て場
+    pub outlets: [Vec3; 2],
+    /// 盛土の出口が首を振る向き
+    pub swing: Vec3,
+    pub outlet: usize,
+    /// 沢が埋まったと知らせたか
+    #[serde(default)]
+    pub told: bool,
+}
+impl Placed {
+    pub const NAMES: [&'static str; 2] = ["盛土", "捨て場"];
+    /// 起点のそばの、いちばん低いところ（沢）と、その横の広い斜面を選んでおく。
+    pub fn new(sim: &Sim) -> Self {
+        let a = crate::sim::feature_point(sim.feat.start);
+        let mut low = (f32::MAX, a);
+        for i in 4..24 {
+            let p = a + Vec3::X * i as f32;
+            let y = sim.base_height(p.x, p.z);
+            if y < low.0 {
+                low = (y, p);
+            }
+        }
+        let fill = low.1.with_y(low.1.y + 4.2);
+        let dump = low.1 + Vec3::Z * 27.0;
+        let dump = dump.with_y(sim.base_height(dump.x, dump.z) + 7.0);
+        Self { outlets: [fill, dump], swing: Vec3::X, ..default() }
+    }
+    /// 盛土の出口が首を振る幅の半分（m）
+    const REACH: f32 = 7.5;
+    /// 刻み `tick` での出口。盛土の側は、道に沿ってゆっくり往復する。
+    pub fn outlet_at(&self, tick: u32) -> Vec3 {
+        let at = self.outlets[self.outlet];
+        if self.outlet == 1 {
+            return at;
+        }
+        // 24秒で1往復。0.5m ずつ動かす
+        let u = (tick % 1440) as f32 / 720.0;
+        let s = if u < 1.0 { u * 2.0 - 1.0 } else { 3.0 - u * 2.0 };
+        at + self.swing * (s * Self::REACH * 2.0).round() * 0.5
+    }
+    fn filled(&self, sim: &Sim) -> bool {
+        let at = self.outlets[0];
+        [-1.0, -0.5, 0.0, 0.5, 1.0].iter().all(|k| {
+            let p = at + self.swing * *k * Self::REACH;
+            sim.surface(p.x, p.z) > at.y - 1.7
+        })
+    }
 }
 pub const MAX_LAMPS: usize = 40;
 
@@ -192,6 +239,7 @@ fn read_input(
     mut players: ResMut<Players>,
     mut machines: ResMut<Machines>,
     sim: Res<Sim>,
+    mut placed: ResMut<Placed>,
     mut notice: MessageWriter<Notice>,
 ) {
     if local.auto {
@@ -229,6 +277,10 @@ fn read_input(
             Some(_) => {}
             None => p.lamp_on = !p.lamp_on,
         }
+    }
+    if keys.just_pressed(KeyCode::KeyB) {
+        placed.outlet ^= 1;
+        notice.write(Notice(format!("ベルトの出口：{}", Placed::NAMES[placed.outlet])));
     }
     if let Some(m) = machine {
         if keys.just_pressed(KeyCode::KeyV) {
@@ -425,13 +477,19 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
                 }
                 Tool::Outlet if i.pressed => {
                     if i.hit && far < 45.0 {
-                        sim.push(p.id, 200, EditKind::Outlet { at: to_g(i.aim + Vec3::Y * 3.0) });
-                        notice.write(Notice("ベルトの出口を動かしました".into()));
+                        let k = placed.outlet;
+                        placed.outlets[k] = i.aim + Vec3::Y * [4.2, 7.0][k];
+                        if k == 0 {
+                            placed.swing = i.look.with_y(0.0).normalize_or(Vec3::X);
+                            placed.told = false;
+                        }
+                        notice.write(Notice(format!("{}の出口を動かしました", Placed::NAMES[k])));
                     }
                 }
                 _ => {}
             }
         }
+        let _ = &sim;
         p.working += (busy as u8 as f32 - p.working) * 0.2;
     }
 }
@@ -441,8 +499,23 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
 pub struct Site(pub sim_core::SimEvent);
 
 /// 計算を1刻み進め、1回だけ効く入力を消す。
-fn tick(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut out: MessageWriter<Site>) {
+fn tick(
+    mut sim: ResMut<Sim>,
+    mut players: ResMut<Players>,
+    mut placed: ResMut<Placed>,
+    mut out: MessageWriter<Site>,
+    mut notice: MessageWriter<Notice>,
+) {
     if !sim.paused && !sim.replay_done() {
+        // 選んだ出口と、計算の中の出口を合わせる
+        let at = placed.outlet_at(sim.world.tick);
+        if at != Vec3::ZERO && sim.world.conveyor.outlet != Some(to_g(at)) {
+            sim.push(players.0.first().map_or(0, |p| p.id), 200, EditKind::Outlet { at: to_g(at) });
+        }
+        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick % 60 == 0 && placed.filled(&sim) {
+            placed.told = true;
+            notice.write(Notice("沢が埋まりました。B で、ベルトの出口を捨て場へ".into()));
+        }
         sim.step();
     }
     for e in sim.events.drain(..) {

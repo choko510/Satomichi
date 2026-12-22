@@ -22,7 +22,7 @@ impl Plugin for VoxelPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VoxelView>().add_systems(
             PostUpdate,
-            update_voxels.before(bevy::camera::visibility::VisibilitySystems::CalculateBounds),
+            update_voxels.run_if(resource_exists::<Sim>).before(bevy::camera::visibility::VisibilitySystems::CalculateBounds),
         );
     }
 }

@@ -1,0 +1,531 @@
+//! 音はすべてその場で合成する。録音素材を使わないので、規約の心配がない。
+//!
+//! 1本の音の流れの中で、エンジン、掘削、水、風、虫、足音、崩落、合図をまぜる。
+//! ゲーム側は [`Desk`] のつまみを毎フレーム書くだけ。
+
+use crate::cavelight::CaveLight;
+use crate::machines::{Kind, Machines};
+use crate::player::{Local, Notice, Players, Site};
+use crate::sim::Sim;
+use crate::sky::{MainCamera, Sky};
+use bevy::{
+    audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source, Volume},
+    prelude::*,
+};
+use sim_core::SimEvent;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering::Relaxed},
+};
+use std::time::Duration;
+
+const RATE: f32 = 44_100.0;
+
+/// つまみの番号。
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum K {
+    Engine,
+    Rpm,
+    Load,
+    Drum,
+    Spray,
+    Drill,
+    Belt,
+    Water,
+    Wind,
+    Cicada,
+    Dusk,
+    Cave,
+    Master,
+    Muffle,
+    // ここから下は「回数」。増えるたびに1回鳴る
+    Step,
+    Crack,
+    Fall,
+    Chime,
+    Win,
+    Click,
+    Horn,
+    Count,
+}
+#[derive(Clone)]
+pub struct Desk(Arc<[AtomicU32; K::Count as usize]>);
+impl Desk {
+    fn set(&self, k: K, v: f32) {
+        self.0[k as usize].store(v.to_bits(), Relaxed);
+    }
+    fn get(&self, k: K) -> f32 {
+        f32::from_bits(self.0[k as usize].load(Relaxed))
+    }
+    fn hit(&self, k: K) {
+        self.set(k, self.get(k) + 1.0);
+    }
+}
+
+#[derive(Asset, TypePath)]
+struct Mix(Desk);
+#[derive(Resource)]
+pub struct Sound {
+    desk: Desk,
+    pub volume: f32,
+}
+impl Sound {
+    pub fn click(&self) {
+        self.desk.hit(K::Click);
+    }
+}
+
+impl Decodable for Mix {
+    type Decoder = Synth;
+    fn decoder(&self) -> Synth {
+        Synth::new(self.0.clone())
+    }
+}
+
+/// 状態変数フィルター。
+#[derive(Clone, Copy, Default)]
+struct Svf(f32, f32);
+impl Svf {
+    /// (低音, 帯域, 高音)
+    fn run(&mut self, x: f32, hz: f32, q: f32) -> (f32, f32, f32) {
+        let f = 2.0 * (std::f32::consts::PI * hz.min(9000.0) / RATE).sin();
+        let hi = x - self.0 - q * self.1;
+        self.1 += f * hi;
+        self.0 += f * self.1;
+        (self.0, self.1, hi)
+    }
+}
+
+/// はじいた弦の音（箏に近い）。
+struct Pluck {
+    buf: Vec<f32>,
+    i: usize,
+    left: u32,
+}
+impl Pluck {
+    fn new(hz: f32, gain: f32, rng: &mut u32) -> Self {
+        let n = (RATE / hz) as usize;
+        let mut last = 0.0;
+        let buf = (0..n)
+            .map(|_| {
+                last = last * 0.4 + noise(rng) * 0.6;
+                last * gain
+            })
+            .collect();
+        Self { buf, i: 0, left: (RATE * 4.0) as u32 }
+    }
+    fn next(&mut self) -> f32 {
+        let j = (self.i + 1) % self.buf.len();
+        let v = self.buf[self.i];
+        self.buf[self.i] = (v * 0.52 + self.buf[j] * 0.48) * 0.9968;
+        self.i = j;
+        self.left = self.left.saturating_sub(1);
+        v
+    }
+}
+
+fn noise(r: &mut u32) -> f32 {
+    *r ^= *r << 13;
+    *r ^= *r >> 17;
+    *r ^= *r << 5;
+    (*r as i32) as f32 / 2_147_483_648.0
+}
+
+pub struct Synth {
+    desk: Desk,
+    /// なめらかに追わせた、つまみの値
+    k: [f32; K::Count as usize],
+    seen: [f32; K::Count as usize],
+    n: u64,
+    rng: u32,
+    phase: f32,
+    f: [Svf; 14],
+    /// 減っていく音の強さ：足音、ひび、崩落、クリック、警笛、石
+    env: [f32; 6],
+    stone: f32,
+    plucks: Vec<Pluck>,
+    queue: Vec<(u64, f32, f32)>,
+    comb: [(Vec<f32>, usize, f32); 4],
+    right: f32,
+    side: bool,
+    held: f32,
+    bird: f32,
+    bird_wait: f32,
+    higurashi: f32,
+}
+
+impl Synth {
+    fn new(desk: Desk) -> Self {
+        Self {
+            desk,
+            k: [0.0; K::Count as usize],
+            seen: [f32::NAN; K::Count as usize],
+            n: 0,
+            rng: 0x1234_5677,
+            phase: 0.0,
+            f: [Svf::default(); 14],
+            env: [0.0; 6],
+            stone: 900.0,
+            plucks: vec![],
+            queue: vec![],
+            comb: [1687, 2053, 2617, 3121].map(|n| (vec![0.0; n], 0, 0.0)),
+            right: 0.0,
+            side: false,
+            held: 0.0,
+            bird: -1.0,
+            bird_wait: 6.0,
+            higurashi: 0.0,
+        }
+    }
+    fn control(&mut self) {
+        for i in 0..K::Count as usize {
+            let v = f32::from_bits(self.desk.0[i].load(Relaxed));
+            if i < K::Step as usize {
+                self.k[i] += (v - self.k[i]) * 0.02;
+            } else if self.seen[i].is_nan() {
+                self.seen[i] = v;
+            } else if v != self.seen[i] {
+                self.seen[i] = v;
+                self.fire(i);
+            }
+        }
+        let n = self.n;
+        let due: Vec<_> = self.queue.extract_if(.., |q| q.0 <= n).collect();
+        for (_, hz, g) in due {
+            let p = Pluck::new(hz, g, &mut self.rng);
+            self.plucks.push(p);
+        }
+        self.plucks.retain(|p| p.left > 0);
+        let dt = 64.0 / RATE;
+        if self.bird >= 0.0 {
+            self.bird += dt;
+            if self.bird > 1.75 {
+                self.bird = -1.0;
+                self.bird_wait = 9.0 + noise(&mut self.rng).abs() * 22.0;
+            }
+        } else {
+            self.bird_wait -= dt;
+            if self.bird_wait < 0.0 {
+                self.bird = 0.0;
+            }
+        }
+        self.higurashi = (self.higurashi + dt / 6.5).fract();
+    }
+    fn fire(&mut self, i: usize) {
+        let later = |s: f32| self.n + (s * RATE) as u64;
+        match i {
+            i if i == K::Step as usize => self.env[0] = 1.0,
+            i if i == K::Crack as usize => self.env[1] = 1.0,
+            i if i == K::Fall as usize => self.env[2] = 1.0,
+            i if i == K::Click as usize => self.env[3] = 1.0,
+            i if i == K::Horn as usize => self.env[4] = 1.0,
+            i if i == K::Chime as usize => {
+                let q = [(later(0.0), 587.3, 0.3), (later(0.13), 880.0, 0.3)];
+                self.queue.extend(q);
+            }
+            i if i == K::Win as usize => {
+                // 陽音階（レ、ミ、ソ、ラ、シ）をゆっくり上がって戻る
+                let notes = [293.7, 392.0, 440.0, 587.3, 659.3, 880.0, 784.0, 587.3, 440.0, 493.9, 587.3, 293.7];
+                let q: Vec<_> = notes.iter().enumerate().map(|(k, hz)| (later(k as f32 * 0.34), *hz, 0.42)).collect();
+                self.queue.extend(q);
+                self.queue.extend([(later(0.0), 146.8, 0.4), (later(2.72), 196.0, 0.4), (later(3.74), 146.8, 0.5)]);
+            }
+            _ => {}
+        }
+    }
+    fn frame(&mut self) -> (f32, f32) {
+        if self.n % 64 == 0 {
+            self.control();
+        }
+        self.n += 1;
+        let t = self.n as f32 / RATE;
+        let k = self.k;
+        let v = |i: K| k[i as usize];
+        let w = noise(&mut self.rng);
+        let w2 = noise(&mut self.rng);
+        let tau = std::f32::consts::TAU;
+        let mut near = 0.0; // 坑内で響く、近くの音
+        let mut far = 0.0;
+
+        // ディーゼルエンジン。爆発のたびに小さく鳴る音を重ねる
+        if v(K::Engine) > 0.002 {
+            let hz = 24.0 + v(K::Rpm) * 34.0 - v(K::Load) * 5.0;
+            self.phase = (self.phase + hz / RATE).fract();
+            let p = self.phase;
+            let puff = (-p * 7.0).exp();
+            let body = (tau * p).sin() + 0.6 * (tau * p * 2.0).sin() + 0.35 * (tau * p * 3.0 + 0.4).sin() + 0.2 * (tau * p * 6.0).sin();
+            let raw = body * 0.34 + (w * 0.8 + 0.3) * puff * (0.5 + v(K::Load));
+            let (lo, ..) = self.f[0].run(raw.tanh(), 260.0 + 700.0 * v(K::Rpm) + 500.0 * v(K::Load), 0.9);
+            let whine = (tau * t * (610.0 + 900.0 * v(K::Rpm))).sin() * 0.012 * v(K::Rpm);
+            near += (lo * 0.62 + whine) * v(K::Engine);
+        }
+        // ドラムが岩を削る音
+        if v(K::Drum) > 0.002 {
+            let load = v(K::Load);
+            let teeth = 0.55 + 0.45 * (tau * t * 31.0).sin() * (tau * t * 7.3).sin();
+            let (_, low, _) = self.f[1].run(w, 190.0 + 60.0 * (tau * t * 2.1).sin(), 0.5);
+            let (_, mid, _) = self.f[2].run(w2, 950.0 + 250.0 * (tau * t * 5.7).sin(), 0.7);
+            near += (low * 0.9 + mid * 0.4) * teeth * v(K::Drum) * (0.12 + load * 1.1);
+        }
+        if v(K::Drill) > 0.002 {
+            let p = (t * 27.0).fract();
+            let (_, b, _) = self.f[3].run(w * (-p * 9.0).exp(), 1500.0, 0.35);
+            let (_, c, _) = self.f[4].run(if p < 0.02 { 1.0 } else { 0.0 }, 340.0, 0.2);
+            near += (b * 0.8 + c * 0.7) * v(K::Drill);
+        }
+        if v(K::Spray) > 0.002 {
+            let (_, b, h) = self.f[5].run(w, 3200.0, 0.8);
+            near += (b * 0.25 + h * 0.10) * v(K::Spray) * (0.8 + 0.2 * (tau * t * 17.0).sin());
+        }
+        if v(K::Belt) > 0.002 {
+            let (_, b, _) = self.f[6].run(w, 420.0, 0.6);
+            let tick = (-(t * 6.4).fract() * 60.0).exp();
+            near += (b * 0.1 + tick * w * 0.10) * v(K::Belt);
+        }
+        // 足音
+        if self.env[0] > 0.001 {
+            let (_, b, _) = self.f[7].run(w * self.env[0], 700.0, 0.7);
+            near += b * 0.5;
+            self.env[0] *= 0.9993;
+        }
+        // ひびと小石
+        if self.env[1] > 0.001 {
+            if w2 > 0.9993 {
+                self.env[5] = 1.0;
+                self.stone = 500.0 + (w + 1.0) * 1400.0;
+            }
+            self.env[1] *= 0.99997;
+        }
+        if self.env[5] > 0.001 {
+            let (_, b, _) = self.f[8].run(w * self.env[5], self.stone, 0.12);
+            near += b * 0.8;
+            self.env[5] *= 0.996;
+        }
+        // 崩落の地鳴り
+        if self.env[2] > 0.0005 {
+            let (lo, b, _) = self.f[9].run(w, 90.0 + 260.0 * self.env[2], 0.6);
+            near += (lo * 2.6 + b * 0.7) * self.env[2].sqrt();
+            self.env[2] *= 0.99997;
+            self.env[1] = self.env[1].max(self.env[2] * 0.9);
+        }
+        // 水と風
+        let (wl, wb, _) = self.f[10].run(w2, 900.0 + 300.0 * (tau * t * 0.31).sin(), 1.1);
+        far += (wb * 0.5 + wl * 0.15) * v(K::Water);
+        let gust = 0.6 + 0.4 * (tau * t * 0.071).sin() * (tau * t * 0.113).cos();
+        let (wd, ..) = self.f[11].run(w, 330.0 + 260.0 * gust, 1.2);
+        far += wd * v(K::Wind) * gust * 0.5;
+        // 昼の蝉。うなりのある高い声が、遠くで寄せては返す
+        if v(K::Cicada) > 0.002 {
+            let swell = (0.5 + 0.5 * (tau * t / 7.7).sin()) * (0.6 + 0.4 * (tau * t / 3.1).sin());
+            let am = 0.6 + 0.4 * (tau * t * 37.0).sin();
+            let (_, b, _) = self.f[12].run(w, 4300.0 + 250.0 * swell, 0.06);
+            far += b * am * swell * 0.05 * v(K::Cicada);
+        }
+        // 夕方のひぐらし。カナカナと下がりながら速くなる
+        if v(K::Dusk) > 0.002 {
+            for (off, pan) in [(0.0, 1.0), (0.43, 0.55)] {
+                let u = (self.higurashi + off).fract();
+                if u < 0.62 {
+                    let s = u / 0.62;
+                    let beat = ((s * 4.0 + s * s * 1.5) * 6.0).fract();
+                    let env = (beat * 12.0).min(1.0) * (-beat * 3.2).exp() * (s * 5.0).min(1.0) * (1.0 - s);
+                    far += (tau * t * (4050.0 - 130.0 * s - 90.0 * off)).sin() * env * 0.035 * pan * v(K::Dusk);
+                }
+            }
+        }
+        // うぐいす
+        if self.bird >= 0.0 && v(K::Cicada) > 0.02 {
+            let b = self.bird + (self.n % 64) as f32 / RATE;
+            let (hz, a) = if b < 0.95 {
+                (1310.0, (b * 1.6).min(1.0) * (1.0 - ((b - 0.8) * 7.0).clamp(0.0, 1.0)))
+            } else if b < 1.12 {
+                (1900.0 + (b - 0.95) * 5200.0, 1.0)
+            } else if b < 1.3 {
+                (3100.0 - (b - 1.12) * 5000.0, 0.9)
+            } else {
+                (1700.0 + (b - 1.3) * 600.0, (1.0 - (b - 1.3) / 0.3).clamp(0.0, 1.0))
+            };
+            self.right = (self.right + hz / RATE).fract();
+            far += (tau * self.right).sin() * a * 0.022 * v(K::Cicada);
+        }
+        // 坑内の響き
+        let cave = v(K::Cave);
+        let mut wet = [0.0f32; 2];
+        for (i, (buf, at, lp)) in self.comb.iter_mut().enumerate() {
+            let o = buf[*at];
+            *lp += (o - *lp) * 0.32;
+            buf[*at] = near * 0.22 + *lp * (0.62 + cave * 0.22);
+            *at = (*at + 1) % buf.len();
+            wet[i & 1] += o;
+        }
+        let far = far * (1.0 - cave * 0.93);
+        let mut ui = 0.0;
+        for p in &mut self.plucks {
+            ui += p.next();
+        }
+        if self.env[3] > 0.001 {
+            ui += (tau * t * 1250.0).sin() * self.env[3] * 0.10;
+            self.env[3] *= 0.9965;
+        }
+        if self.env[4] > 0.001 {
+            ui += ((tau * t * 415.0).sin() + (tau * t * 523.0).sin()).tanh() * 0.10 * (self.env[4] * 6.0).min(1.0);
+            self.env[4] *= 0.99992;
+        }
+        let m = v(K::Master);
+        let muffle = v(K::Muffle);
+        let (soft, ..) = self.f[13].run(near + far, 900.0 + (1.0 - muffle) * 8000.0, 1.0);
+        let dry = (near + far) * (1.0 - muffle) + soft * muffle;
+        let out = |x: f32| ((dry * 0.8 + x * (0.15 + cave * 0.75) + ui) * m).tanh();
+        (out(wet[0]), out(wet[1]))
+    }
+}
+
+impl Iterator for Synth {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        // 左右を交互に返す
+        self.side = !self.side;
+        if self.side {
+            let (l, r) = self.frame();
+            self.held = r;
+            Some(l)
+        } else {
+            Some(self.held)
+        }
+    }
+}
+impl Source for Synth {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).expect("2")
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE as u32).expect("44100")
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+pub struct SoundPlugin;
+impl Plugin for SoundPlugin {
+    fn build(&self, app: &mut App) {
+        let desk = Desk(Arc::new(std::array::from_fn(|_| AtomicU32::new(0f32.to_bits()))));
+        app.add_audio_source::<Mix>()
+            .insert_resource(Sound { desk, volume: 0.7 })
+            .add_systems(Startup, |mut c: Commands, s: Res<Sound>, mut a: ResMut<Assets<Mix>>| {
+                c.spawn((
+                    AudioPlayer(a.add(Mix(s.desk.clone()))),
+                    PlaybackSettings { volume: Volume::Linear(0.8), ..PlaybackSettings::LOOP },
+                ));
+            })
+            .add_systems(Update, listen);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn listen(
+    s: Res<Sound>,
+    sim: Option<Res<Sim>>,
+    machines: Res<Machines>,
+    players: Res<Players>,
+    local: Res<Local>,
+    cave: Res<CaveLight>,
+    sky: Res<Sky>,
+    mission: Res<crate::mission::Mission>,
+    cams: Query<&Transform, With<MainCamera>>,
+    mut events: MessageReader<Site>,
+    mut notes: MessageReader<Notice>,
+    mut walked: Local2,
+) {
+    let d = &s.desk;
+    let (Some(sim), Some(eye)) = (sim, cams.iter().next().map(|t| t.translation)) else {
+        d.set(K::Master, s.volume);
+        return;
+    };
+    let quiet = if sim.paused { 0.35 } else { 1.0 };
+    d.set(K::Master, s.volume * quiet);
+    let me = players.0.iter().find(|p| p.id == local.id);
+    let on = me.and_then(|p| p.on);
+    let inside = on.and_then(|i| machines.0.get(i)).is_some_and(|m| me.is_some_and(|p| !p.outside[m.kind as usize]));
+    // いちばんよく聞こえる重機
+    let mut top = (0.0f32, None);
+    for m in &machines.0 {
+        if m.driver.is_some() {
+            let g = 1.0 / (1.0 + (m.pose.pos.distance(eye) / 7.0).powi(2));
+            if g > top.0 {
+                top = (g, Some(m));
+            }
+        }
+    }
+    let (g, m) = top;
+    d.set(K::Engine, g);
+    let closed = inside && m.is_some_and(|m| matches!(m.kind, Kind::Shovel | Kind::Dozer));
+    d.set(K::Muffle, if closed { 0.75 } else { 0.0 });
+    if let Some(m) = m {
+        d.set(K::Rpm, (m.speed.abs() / 4.0 + m.working * 0.55).min(1.0));
+        d.set(K::Load, m.load);
+        let grind = match m.kind {
+            Kind::Digger => 1.0,
+            Kind::Shovel => 0.45,
+            Kind::Dozer => 0.5,
+            Kind::Paver => 0.2,
+        };
+        d.set(K::Drum, m.working * g * grind);
+        d.set(K::Spray, if m.spraying.is_some() { g } else { 0.0 });
+    } else {
+        for k in [K::Load, K::Drum, K::Spray] {
+            d.set(k, 0.0);
+        }
+    }
+    if let Some(p) = me.filter(|p| p.on.is_none()) {
+        d.set(K::Drill, if p.tool == crate::player::Tool::Drill { p.working } else { 0.0 });
+        if p.spraying.is_some() {
+            d.set(K::Spray, 0.7);
+        }
+        if (p.walked / 0.78).floor() != (walked.0 / 0.78).floor() {
+            d.hit(K::Step);
+        }
+        walked.0 = p.walked;
+    } else {
+        d.set(K::Drill, 0.0);
+    }
+    let belt = sim.world.conveyor.outlet.map_or(0.0, |_| if sim.world.conveyor.queue > 0 { 0.6 } else { 0.0 });
+    d.set(K::Belt, belt);
+    // 川までの距離
+    let q = |v: i64| v as f32 / 1024.0;
+    let river = sim
+        .feat
+        .river
+        .iter()
+        .step_by(3)
+        .map(|r| Vec3::new(q(r[0]), r[2] as f32 / 1e5, q(r[1])).distance(eye))
+        .fold(400.0f32, f32::min);
+    d.set(K::Water, 0.55 / (1.0 + (river / 16.0).powi(2)) + 0.02);
+    let day = crate::cavelight::smooth(-0.02, 0.2, crate::sky::sun_direction(sky.hour).y);
+    d.set(K::Wind, 0.10 + sky.rain * 0.3);
+    d.set(K::Cicada, day * (1.0 - sky.rain));
+    d.set(K::Dusk, if (4.3..6.2).contains(&sky.hour) || (16.8..19.6).contains(&sky.hour) { 1.0 } else { 0.0 });
+    d.set(K::Cave, 1.0 - crate::cavelight::smooth(0.15, 0.9, cave.sample(eye).w));
+    for Site(e) in events.read() {
+        match e {
+            SimEvent::Warn { .. } => d.hit(K::Crack),
+            SimEvent::Collapse { .. } => d.hit(K::Fall),
+            SimEvent::Opened { .. } => {}
+        }
+    }
+    if mission.stage as usize != walked.1 {
+        if mission.stage as usize > walked.1 {
+            d.hit(if mission.stage == crate::mission::Stage::Done { K::Win } else { K::Chime });
+            if mission.stage == crate::mission::Stage::Bus {
+                d.hit(K::Horn);
+            }
+        }
+        walked.1 = mission.stage as usize;
+    }
+    notes.clear();
+}
+type Local2<'s> = bevy::prelude::Local<'s, (f32, usize)>;

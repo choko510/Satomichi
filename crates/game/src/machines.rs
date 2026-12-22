@@ -221,6 +221,32 @@ impl Machine {
     pub fn screed(&self) -> Vec3 {
         self.pose.at().transform_point(Vec3::new(0.0, 0.0, 2.1))
     }
+    /// 調べもの用：動けない理由。
+    pub fn why(&self, sim: &Sim) -> String {
+        let b = self.kind.body();
+        let t = self.pose.at();
+        let mut s = format!("{:?} 向き{:.2} 傾き{:.2},{:.2}", self.pose.pos, self.pose.yaw, self.pose.pitch, self.pose.roll);
+        for y in [1.05, (b.z + 1.0) / 2.0, b.z] {
+            for x in [-b.x, 0.0, b.x] {
+                for z in [-b.y, -b.y * 0.4, b.y * 0.4, b.y] {
+                    if sim.world.solid(to_g(t.transform_point(Vec3::new(x, y, z)))) {
+                        s += &format!(" 当たり({x:.1},{y:.1},{z:.1})");
+                    }
+                }
+            }
+        }
+        for (x, z) in [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)] {
+            if let Some(h) = sim.solids.iter().find(|h| h.hits(t.transform_point(Vec3::new(x, 1.0, z)), 0.15)) {
+                s += &format!(" 物({x:.1},{z:.1}){h:?}");
+            }
+        }
+        let f = self.forward();
+        for k in [-1.0, 1.0] {
+            let q = self.pose.pos + f * (self.track[1] + self.track[2]) + f.cross(Vec3::Y) * k * self.track[0] / 2.0;
+            s += &format!(" 前{:+.2}", sim.ground(q + Vec3::Y * 0.8) - self.pose.pos.y);
+        }
+        s
+    }
     fn blocked(&self, sim: &Sim, p: &Pose) -> bool {
         let b = self.kind.body();
         let t = Transform::from_translation(p.pos).with_rotation(p.rot());
@@ -315,9 +341,24 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
         // 回るだけ、進むだけ、を順に試す
         let turn = Pose { pos: m.pose.pos, ..next };
         let go = Pose { yaw: m.pose.yaw, ..next };
+        // 壁に触れたら、少し横へずれて滑る
+        let slide = |p: &Pose| {
+            let f = Quat::from_rotation_y(p.yaw) * Vec3::NEG_Z;
+            let r = f.cross(Vec3::Y);
+            [r, -r, f + r, f - r, -f + r, -f - r, f, -f]
+                .into_iter()
+                .map(|d| Pose { pos: p.pos + d.normalize() * 0.035, ..*p })
+                .find(|q| !bad(sim, q))
+        };
         if m.turn != 0.0 && !bad(sim, &turn) {
             next = turn;
             m.speed *= 0.5;
+        } else if let Some(q) = slide(&next) {
+            next = q;
+            m.speed *= 0.97;
+        } else if let Some(q) = Some(&turn).filter(|_| m.turn != 0.0).and_then(slide) {
+            next = q;
+            m.speed *= 0.7;
         } else if m.speed != 0.0 && !bad(sim, &go) {
             next = go;
         } else {
