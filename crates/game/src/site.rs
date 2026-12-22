@@ -16,8 +16,9 @@ impl Plugin for SitePlugin {
     }
 }
 
+/// 作業灯（`Placed::lamps` の番号）
 #[derive(Component)]
-struct WorkLamp;
+struct WorkLamp(usize);
 /// 歩いている人のヘッドランプ（プレイヤー番号）
 #[derive(Component)]
 struct HeadLamp(u8);
@@ -96,22 +97,43 @@ fn near_shadows(
 }
 
 /// 置いた作業灯の一覧と、画面の作業灯を合わせる。
+/// 足元の土が動いたら、灯りも一緒に下がり、坂では傾く。
 fn lamps(
     mut commands: Commands,
-    placed: Res<Placed>,
+    mut placed: ResMut<Placed>,
     models: Res<Models>,
-    old: Query<Entity, With<WorkLamp>>,
+    sim: Res<Sim>,
+    time: Res<Time>,
+    mut old: Query<(Entity, &WorkLamp, &mut Transform)>,
 ) {
-    if !placed.is_changed() && !models.is_added() {
-        return;
+    let tilt = |p: Vec3| {
+        let h = |dx: f32, dz: f32| sim.ground(p + Vec3::new(dx, 0.7, dz));
+        let n = Vec3::new(h(-0.5, 0.0) - h(0.5, 0.0), 1.0, h(0.0, -0.5) - h(0.0, 0.5)).normalize();
+        // 三脚で水平に直せる分をのぞく。急な坂でも倒れるほどには傾けない
+        Quat::from_rotation_arc(Vec3::Y, Vec3::Y.lerp(n, 0.45).normalize())
+    };
+    let k = 1.0 - (-time.delta_secs() * 9.0).exp();
+    for i in 0..placed.lamps.len() {
+        let p = placed.lamps[i].0;
+        let d = sim.ground(p + Vec3::Y * 0.7) - p.y;
+        if d.abs() > 0.004 {
+            placed.lamps[i].0.y += d * k;
+        }
     }
-    for e in &old {
-        commands.entity(e).despawn();
+    let mut have = 0;
+    for (e, l, mut t) in &mut old {
+        match placed.lamps.get(l.0) {
+            Some((p, yaw)) => {
+                have += 1;
+                t.set_if_neq(Transform::from_translation(*p).with_rotation(tilt(*p) * Quat::from_rotation_y(*yaw)));
+            }
+            None => commands.entity(e).despawn(),
+        }
     }
     let head = models.point("worklight", "lamp_0").translation;
-    for (p, yaw) in &placed.lamps {
-        let e = models.spawn(&mut commands, "worklight", Transform::from_translation(*p).with_rotation(Quat::from_rotation_y(*yaw)));
-        commands.entity(e).insert(WorkLamp).with_child((
+    for (i, (p, yaw)) in placed.lamps.iter().enumerate().skip(have) {
+        let e = models.spawn(&mut commands, "worklight", Transform::from_translation(*p).with_rotation(tilt(*p) * Quat::from_rotation_y(*yaw)));
+        commands.entity(e).insert(WorkLamp(i)).with_child((
             Beam(1),
             SpotLight {
                 intensity: 420_000.0,
@@ -136,8 +158,12 @@ fn lamps(
 pub struct Belt {
     pub path: Vec<Vec3>,
     /// 描いたときの道と出口
-    drawn: (Vec<Vec3>, Option<[i32; 3]>),
-    parts: Vec<Entity>,
+    drawn: (Vec<Vec3>, Option<Vec3>),
+    parts: Vec<(&'static str, Entity)>,
+    /// 描いている出口の位置。計算の出口をなめらかに追う
+    head: Option<Vec3>,
+    /// 前に地面の高さを見てからの時間
+    since: f32,
     /// 出口から掘削機までの、ベルト上面の折れ線
     line: Vec<Vec3>,
     phase: f32,
@@ -187,15 +213,22 @@ fn belt(
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);
     belt.phase = (belt.phase + time.delta_secs() * 2.2 * belt.lift).rem_euclid(3000.0);
-    if belt.drawn.0 == belt.path && belt.drawn.1 == outlet {
+    // 出口が動いたときは、ベルトがゆっくり伸びて見えるように追う。遠くへ付け替えたときは、すぐに移す
+    let to = outlet.map(from_g);
+    belt.head = match (belt.head, to) {
+        (Some(h), Some(t)) if h.distance(t) < 3.0 => Some(h + (t - h).clamp_length_max(time.delta_secs() * 0.6)),
+        _ => to,
+    };
+    belt.since += time.delta_secs();
+    if belt.drawn.0 == belt.path && belt.drawn.1 == belt.head && belt.since < 0.4 {
         return;
     }
-    belt.drawn = (belt.path.clone(), outlet);
+    belt.since = 0.0;
+    belt.drawn = (belt.path.clone(), belt.head);
     belt.line.clear();
-    // 置くものの名前と位置。数が同じなら、作り直さずに動かす
-    let mut want: Vec<(&str, Transform)> = Vec::new();
-    if let (Some(o), false) = (outlet, belt.path.is_empty()) {
-        let end = from_g(o);
+    // 置くものの名前と位置。同じ並びなら、作り直さずに動かす
+    let mut want: Vec<(&'static str, Transform)> = Vec::new();
+    if let (Some(end), false) = (belt.head, belt.path.is_empty()) {
         // 道の右端に寄せて置く
         let mut line = vec![end];
         for (i, p) in belt.path.iter().enumerate() {
@@ -219,6 +252,21 @@ fn belt(
                 t.translation -= t.up() * 1.0;
                 want.push(("conveyor", t));
                 want.push(("conveyor_belt", t));
+                // 脚は地面まで届かせる。高いところは、組んだ支柱になる
+                let ground = sim.ground(b.with_y(b.y + 0.2));
+                let h = b.y - 0.22 - ground;
+                if h > 0.12 {
+                    let f = (a - b).with_y(0.0).normalize_or(Vec3::NEG_Z);
+                    let base = Transform::from_translation(b.with_y(ground)).looking_to(f, Vec3::Y);
+                    want.push(("conveyor_foot", base));
+                    let n = (h / 1.6).ceil().max(1.0);
+                    for i in 0..n as usize {
+                        let mut t = base;
+                        t.translation.y += h / n * i as f32;
+                        t.scale.y = h / n;
+                        want.push((if h > 1.6 { "conveyor_tower" } else { "conveyor_leg" }, t));
+                    }
+                }
             }
         }
         if let Some(next) = line.get(1) {
@@ -227,18 +275,18 @@ fn belt(
         }
         belt.line = line;
     }
-    if want.len() == belt.parts.len() {
-        for ((_, t), e) in want.iter().zip(&belt.parts) {
+    if want.iter().map(|w| w.0).eq(belt.parts.iter().map(|p| p.0)) {
+        for ((_, t), (_, e)) in want.iter().zip(&belt.parts) {
             if let Ok(mut q) = at.get_mut(*e) {
                 q.set_if_neq(*t);
             }
         }
         return;
     }
-    for e in belt.parts.drain(..) {
+    for (_, e) in belt.parts.drain(..) {
         commands.entity(e).despawn();
     }
-    belt.parts = want.into_iter().map(|(n, t)| models.spawn(&mut commands, n, t)).collect();
+    belt.parts = want.into_iter().map(|(n, t)| (n, models.spawn(&mut commands, n, t))).collect();
 }
 
 /// ベルトの上を流れる土の位置を求めるための、道の長さと進み。
@@ -250,6 +298,10 @@ impl Belt {
     /// 動き始めてから流れた距離（m）
     pub fn travel(&self) -> f32 {
         self.phase
+    }
+    /// 描いている出口の位置
+    pub fn end(&self) -> Option<Vec3> {
+        self.line.first().copied()
     }
     /// 出口の向き
     pub fn end_dir(&self) -> Vec3 {

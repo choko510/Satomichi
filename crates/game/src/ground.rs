@@ -454,10 +454,19 @@ fn upload_dirty(
     patches: Option<ResMut<Patches>>,
     mut mask: ResMut<HoleMask>,
     mut up: ResMut<Uploads>,
+    mut epoch: Local<u32>,
 ) {
     let (Some(mats), Some(mut patches)) = (mats, patches) else { return };
     let tiles = patches.tiles;
     let sim = &mut *sim;
+    if *epoch != sim.epoch {
+        // 世界が入れ替わった。前の坑口の穴をふさぐ
+        *epoch = sim.epoch;
+        patches.holes.clear();
+        mask.0.clear();
+        let n = tiles as u32;
+        up.push(&mats.holes, [0; 3], [n, n, 1], n, vec![0; tiles * tiles]);
+    }
     if sim.world.terrain.dirty.iter().any(|d| *d) {
         for tz in 0..tiles {
             for tx in 0..tiles {
@@ -466,7 +475,6 @@ fn upload_dirty(
                     continue;
                 }
                 sim.dirty_tiles_for_voxels.push([tx as i16, tz as i16]);
-                sim.changed_for_trees.push([tx as i16, tz as i16]);
                 let mut h = Vec::with_capacity(TILE * TILE * 4);
                 let mut c = Vec::with_capacity(TILE * TILE * 4);
                 for z in 0..TILE {
@@ -496,6 +504,7 @@ fn select_patches(
     mats: Option<Res<GroundMaterials>>,
     patches: Option<ResMut<Patches>>,
     cameras: Query<&Transform, With<crate::sky::MainCamera>>,
+    mut boxes: Query<&mut Aabb>,
 ) {
     let (Some(mats), Some(mut p)) = (mats, patches) else { return };
     let Some(eye) = cameras.iter().next().map(|t| t.translation) else { return };
@@ -540,7 +549,11 @@ fn select_patches(
         let aabb = Aabb::from_min_max(Vec3::new(0.0, r[0] - size * 0.05, 0.0), Vec3::new(1.0, r[1], 1.0));
         match p.shown.get(&k) {
             Some((e, _)) => {
-                commands.entity(*e).insert(aabb);
+                if let Ok(mut b) = boxes.get_mut(*e)
+                    && (b.center != aabb.center || b.half_extents != aabb.half_extents)
+                {
+                    *b = aabb;
+                }
             }
             None => {
                 let e = commands

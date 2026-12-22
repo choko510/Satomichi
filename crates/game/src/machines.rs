@@ -12,6 +12,9 @@ use sim_core::{EditKind, Shape, Sink};
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+/// 走ったときに土を締める強さ（機種ごと）。排土板の重機は接地面が広く、沈みにくい
+const PACK: [u8; 4] = [12, 12, 6, 0];
+
 /// 計算の刻み（秒）。
 pub const DT: f32 = 1.0 / 60.0;
 
@@ -401,6 +404,24 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
             m.speed *= 0.3;
         }
     }
+    // 立ち木は押し倒しながら進む。手応えの分だけ遅くなる
+    if m.speed.abs() > 0.3 {
+        let b = m.kind.body();
+        let f = m.forward() * m.speed.signum();
+        let hit: Vec<u32> = sim
+            .trees
+            .near(next.pos.xz(), b.y)
+            .filter(|(_, t)| {
+                let d = Quat::from_rotation_y(-next.yaw) * (Vec3::new(t.at.x, 0.0, t.at.y) - next.pos).with_y(0.0);
+                d.x.abs() < b.x + t.r && d.z.abs() < b.y + t.r
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in hit {
+            sim.trees.push_over(i, f.xz());
+            m.speed *= 0.35;
+        }
+    }
     // 足まわり：左右3点ずつの地面から、傾きと高さを決める
     let f = Quat::from_rotation_y(next.yaw) * Vec3::NEG_Z;
     let r = f.cross(Vec3::Y);
@@ -440,7 +461,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
                 sim.push(
                     m.driver.unwrap_or(255),
                     me as u8,
-                    EditKind::Compact { at: [at[0], at[2]], dir: dir2_g(Vec2::new(f.x, f.z)), half: [len_g(0.32), len_g(h)], amount: 12 },
+                    EditKind::Compact { at: [at[0], at[2]], dir: dir2_g(Vec2::new(f.x, f.z)), half: [len_g(0.32), len_g(h)], amount: PACK[m.kind as usize] },
                 );
             }
         }
@@ -455,8 +476,16 @@ fn aim_angles(m: &Machine, pivot: Vec3, at: Vec3) -> (f32, f32) {
 
 fn digger(sim: &mut Sim, m: &mut Machine, input: &Input, who: u8, id: u8) {
     let pivot = DIGGER_TURRET + DIGGER_BOOM;
-    // 見ている方向の、腕が届く距離の点へドラムを向ける
-    let at = input.eye + input.look * (BOOM + 2.2);
+    // 見ている方向の、腕が届く距離の点へドラムを向ける。外から見るときは、画面の真ん中にある壁へ向ける
+    let o = m.pose.at().transform_point(pivot);
+    let ahead = (input.aim - o).dot(m.forward());
+    let at = if input.eye.distance(o) < 3.0 {
+        input.eye + input.look * (BOOM + 2.2)
+    } else if input.hit && ahead > 1.5 && ahead < 16.0 {
+        input.aim
+    } else {
+        o + input.look * (BOOM + 2.2)
+    };
     let (yaw, pitch) = aim_angles(m, pivot, at);
     let rate = DT * if m.load > 0.05 { 1.5 } else { 2.2 };
     m.j.a[0] = approach(m.j.a[0], yaw.clamp(-1.0, 1.0), rate);
@@ -496,7 +525,6 @@ fn digger(sim: &mut Sim, m: &mut Machine, input: &Input, who: u8, id: u8) {
         }
     }
     if input.secondary {
-        let o = m.pose.at().transform_point(pivot);
         let d = (c - o).normalize();
         if let Some(p) = ray(sim, c, d, 9.0) {
             m.spraying = Some(p);

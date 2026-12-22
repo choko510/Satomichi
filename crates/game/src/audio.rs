@@ -87,9 +87,9 @@ impl Decodable for Mix {
 #[derive(Clone, Copy, Default)]
 struct Svf(f32, f32);
 impl Svf {
-    /// (低音, 帯域, 高音)
+    /// (低音, 帯域, 高音)。f² + 2fq < 4 でないと発散するので、高いほうは余裕をもって止める
     fn run(&mut self, x: f32, hz: f32, q: f32) -> (f32, f32, f32) {
-        let f = 2.0 * (std::f32::consts::PI * hz.min(9000.0) / RATE).sin();
+        let f = 2.0 * (std::f32::consts::PI * hz.min(7000.0) / RATE).sin();
         let hi = x - self.0 - q * self.1;
         self.1 += f * hi;
         self.0 += f * self.1;
@@ -153,6 +153,8 @@ pub struct Synth {
     bird: f32,
     bird_wait: f32,
     higurashi: f32,
+    /// 高さの変わる音の、波の位置（0〜1）：エンジンの高音、ひぐらし2匹
+    turn: [f32; 3],
 }
 
 impl Synth {
@@ -176,6 +178,7 @@ impl Synth {
             bird: -1.0,
             bird_wait: 6.0,
             higurashi: 0.0,
+            turn: [0.0; 3],
         }
     }
     fn control(&mut self) {
@@ -239,12 +242,15 @@ impl Synth {
             self.control();
         }
         self.n += 1;
-        let t = self.n as f32 / RATE;
+        // 時間をそのまま f32 で掛けると、数分で波の位置が粗くなって音が濁る。1周の中の位置だけを使う
+        let time = self.n as f64 / RATE as f64;
+        let at = |hz: f64| (time * hz).fract() as f32;
         let k = self.k;
         let v = |i: K| k[i as usize];
         let w = noise(&mut self.rng);
         let w2 = noise(&mut self.rng);
         let tau = std::f32::consts::TAU;
+        let osc = |hz: f64| (tau * at(hz)).sin();
         let mut near = 0.0; // 坑内で響く、近くの音
         let mut far = 0.0;
 
@@ -257,30 +263,31 @@ impl Synth {
             let body = (tau * p).sin() + 0.6 * (tau * p * 2.0).sin() + 0.35 * (tau * p * 3.0 + 0.4).sin() + 0.2 * (tau * p * 6.0).sin();
             let raw = body * 0.34 + (w * 0.8 + 0.3) * puff * (0.5 + v(K::Load));
             let (lo, ..) = self.f[0].run(raw.tanh(), 260.0 + 700.0 * v(K::Rpm) + 500.0 * v(K::Load), 0.9);
-            let whine = (tau * t * (610.0 + 900.0 * v(K::Rpm))).sin() * 0.012 * v(K::Rpm);
+            self.turn[0] = (self.turn[0] + (610.0 + 900.0 * v(K::Rpm)) / RATE).fract();
+            let whine = (tau * self.turn[0]).sin() * 0.012 * v(K::Rpm);
             near += (lo * 0.62 + whine) * v(K::Engine);
         }
         // ドラムが岩を削る音
         if v(K::Drum) > 0.002 {
             let load = v(K::Load);
-            let teeth = 0.55 + 0.45 * (tau * t * 31.0).sin() * (tau * t * 7.3).sin();
-            let (_, low, _) = self.f[1].run(w, 190.0 + 60.0 * (tau * t * 2.1).sin(), 0.5);
-            let (_, mid, _) = self.f[2].run(w2, 950.0 + 250.0 * (tau * t * 5.7).sin(), 0.7);
+            let teeth = 0.55 + 0.45 * osc(31.0) * osc(7.3);
+            let (_, low, _) = self.f[1].run(w, 190.0 + 60.0 * osc(2.1), 0.5);
+            let (_, mid, _) = self.f[2].run(w2, 950.0 + 250.0 * osc(5.7), 0.7);
             near += (low * 0.9 + mid * 0.4) * teeth * v(K::Drum) * (0.12 + load * 1.1);
         }
         if v(K::Drill) > 0.002 {
-            let p = (t * 27.0).fract();
+            let p = at(27.0);
             let (_, b, _) = self.f[3].run(w * (-p * 9.0).exp(), 1500.0, 0.35);
             let (_, c, _) = self.f[4].run(if p < 0.02 { 1.0 } else { 0.0 }, 340.0, 0.2);
             near += (b * 0.8 + c * 0.7) * v(K::Drill);
         }
         if v(K::Spray) > 0.002 {
             let (_, b, h) = self.f[5].run(w, 3200.0, 0.8);
-            near += (b * 0.25 + h * 0.10) * v(K::Spray) * (0.8 + 0.2 * (tau * t * 17.0).sin());
+            near += (b * 0.25 + h * 0.10) * v(K::Spray) * (0.8 + 0.2 * osc(17.0));
         }
         if v(K::Belt) > 0.002 {
             let (_, b, _) = self.f[6].run(w, 420.0, 0.6);
-            let tick = (-(t * 6.4).fract() * 60.0).exp();
+            let tick = (-at(6.4) * 60.0).exp();
             near += (b * 0.1 + tick * w * 0.10) * v(K::Belt);
         }
         // 足音
@@ -310,27 +317,29 @@ impl Synth {
             self.env[1] = self.env[1].max(self.env[2] * 0.9);
         }
         // 水と風
-        let (wl, wb, _) = self.f[10].run(w2, 900.0 + 300.0 * (tau * t * 0.31).sin(), 1.1);
+        let (wl, wb, _) = self.f[10].run(w2, 900.0 + 300.0 * osc(0.31), 1.1);
         far += (wb * 0.5 + wl * 0.15) * v(K::Water);
-        let gust = 0.6 + 0.4 * (tau * t * 0.071).sin() * (tau * t * 0.113).cos();
+        let gust = 0.6 + 0.4 * osc(0.071) * osc(0.113);
         let (wd, ..) = self.f[11].run(w, 330.0 + 260.0 * gust, 1.2);
         far += wd * v(K::Wind) * gust * 0.5;
         // 昼の蝉。うなりのある高い声が、遠くで寄せては返す
         if v(K::Cicada) > 0.002 {
-            let swell = (0.5 + 0.5 * (tau * t / 7.7).sin()) * (0.6 + 0.4 * (tau * t / 3.1).sin());
-            let am = 0.6 + 0.4 * (tau * t * 37.0).sin();
+            let swell = (0.5 + 0.5 * osc(1.0 / 7.7)) * (0.6 + 0.4 * osc(1.0 / 3.1));
+            let am = 0.6 + 0.4 * osc(37.0);
             let (_, b, _) = self.f[12].run(w, 4300.0 + 250.0 * swell, 0.06);
             far += b * am * swell * 0.05 * v(K::Cicada);
         }
         // 夕方のひぐらし。カナカナと下がりながら速くなる
         if v(K::Dusk) > 0.002 {
-            for (off, pan) in [(0.0, 1.0), (0.43, 0.55)] {
+            for (k, (off, pan)) in [(0.0, 1.0), (0.43, 0.55)].into_iter().enumerate() {
                 let u = (self.higurashi + off).fract();
                 if u < 0.62 {
                     let s = u / 0.62;
                     let beat = ((s * 4.0 + s * s * 1.5) * 6.0).fract();
                     let env = (beat * 12.0).min(1.0) * (-beat * 3.2).exp() * (s * 5.0).min(1.0) * (1.0 - s);
-                    far += (tau * t * (4050.0 - 130.0 * s - 90.0 * off)).sin() * env * 0.035 * pan * v(K::Dusk);
+                    let w = &mut self.turn[1 + k];
+                    *w = (*w + (4050.0 - 130.0 * s - 90.0 * off) / RATE).fract();
+                    far += (tau * *w).sin() * env * 0.035 * pan * v(K::Dusk);
                 }
             }
         }
@@ -365,11 +374,11 @@ impl Synth {
             ui += p.next();
         }
         if self.env[3] > 0.001 {
-            ui += (tau * t * 1250.0).sin() * self.env[3] * 0.10;
+            ui += osc(1250.0) * self.env[3] * 0.10;
             self.env[3] *= 0.9965;
         }
         if self.env[4] > 0.001 {
-            ui += ((tau * t * 415.0).sin() + (tau * t * 523.0).sin()).tanh() * 0.10 * (self.env[4] * 6.0).min(1.0);
+            ui += (osc(415.0) + osc(523.0)).tanh() * 0.10 * (self.env[4] * 6.0).min(1.0);
             self.env[4] *= 0.99992;
         }
         let m = v(K::Master);

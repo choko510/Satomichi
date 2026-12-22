@@ -61,7 +61,10 @@ pub struct BotPlugin;
 impl Plugin for BotPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, begin.run_if(resource_added::<Sim>))
-            .add_systems(FixedPreUpdate, act.run_if(resource_exists::<Bot>))
+            .add_systems(FixedPreUpdate, act.run_if(resource_exists::<Bot>).run_if(|w: Res<crate::warm::Warm>, mut on: Local<bool>| {
+                *on |= w.ready;
+                *on
+            }))
             .add_systems(Update, finish.run_if(resource_exists::<Bot>));
     }
 }

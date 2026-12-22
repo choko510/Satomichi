@@ -23,10 +23,13 @@ pub struct Sim {
     pub replay: Option<(Replay, usize)>,
     pub events: Vec<SimEvent>,
     pub dirty_tiles_for_voxels: Vec<[i16; 2]>,
-    pub changed_for_trees: Vec<[i16; 2]>,
     /// 直前の計算にかかった時間（ミリ秒）
     pub step_ms: f32,
     pub paused: bool,
+    /// 世界を入れ替えた回数。読み込みややり直しのあと、前の世界の表示を片づける合図
+    pub epoch: u32,
+    /// 立ち木。幹に当たるかを、画面がなくても調べられるようにここに持つ
+    pub trees: Trees,
     /// 建物など、通り抜けられない箱
     pub solids: Vec<Solid>,
 }
@@ -42,6 +45,90 @@ impl Solid {
     pub fn hits(&self, p: Vec3, r: f32) -> bool {
         let q = Quat::from_rotation_y(-self.yaw) * (p - self.at);
         q.x.abs() < self.half.x + r && q.z.abs() < self.half.z + r && q.y.abs() < self.half.y
+    }
+}
+
+/// 立ち木の一覧と、倒れたかどうか。
+#[derive(Default)]
+pub struct Trees {
+    list: Vec<Trunk>,
+    /// 計算のタイル（8m四方）ごとの、木の番号
+    tiles: Vec<Vec<u32>>,
+    /// 新しく倒れた木と、倒れる向き。描画が読む
+    pub felled: Vec<(u32, Vec2)>,
+}
+#[derive(Clone, Copy)]
+pub struct Trunk {
+    pub at: Vec2,
+    /// 幹の半径（m）。低木は 0
+    pub r: f32,
+    /// もとの地表（0.01mm）
+    base: i32,
+    pub up: bool,
+}
+impl Trees {
+    fn new(sites: &[sim_core::worldgen::Site], base: &sim_core::Terrain) -> Self {
+        use sim_core::worldgen::tree;
+        let n = base.tiles();
+        let mut t = Self { tiles: vec![Vec::new(); n * n], ..default() };
+        for s in sites {
+            let (x, z) = (s.x.div_euclid(sim_core::G), s.z.div_euclid(sim_core::G));
+            let k = s.scale as f32 / 128.0;
+            let r = if s.kind == tree::BUSH { 0.0 } else { tree::HEIGHT[s.kind as usize] as f32 * 0.014 * k };
+            let tile = (z as usize / sim_core::TILE).min(n - 1) * n + (x as usize / sim_core::TILE).min(n - 1);
+            t.tiles[tile].push(t.list.len() as u32);
+            let at = Vec2::new(s.x as f32, s.z as f32) / METER_G as f32;
+            t.list.push(Trunk { at, r, base: base.height_clamped(x, z), up: true });
+        }
+        t
+    }
+    pub fn get(&self, i: usize) -> &Trunk {
+        &self.list[i]
+    }
+    /// 根元の土が大きく動いた木を倒す。`all` なら、すべて調べ直して静かに合わせる。
+    fn refresh(&mut self, t: &sim_core::Terrain, all: bool) {
+        if all {
+            self.felled.clear();
+        }
+        for (k, ids) in self.tiles.iter().enumerate() {
+            if !all && !t.active[k] {
+                continue;
+            }
+            for i in ids {
+                let q = &mut self.list[*i as usize];
+                if !all && !q.up {
+                    continue;
+                }
+                let h = |dx: f32, dz: f32| t.height_clamped(((q.at.x + dx) * 4.0) as i32, ((q.at.y + dz) * 4.0) as i32);
+                let d = h(0.0, 0.0) - q.base;
+                let up = (-METER * 45 / 100..METER * 16 / 10).contains(&d);
+                if !all && !up {
+                    // 低いほうへ倒れる
+                    let down = Vec2::new((h(-1.0, 0.0) - h(1.0, 0.0)) as f32, (h(0.0, -1.0) - h(0.0, 1.0)) as f32);
+                    self.felled.push((*i, down.normalize_or(Vec2::X)));
+                }
+                q.up = up;
+            }
+        }
+    }
+    /// 点 `p` のまわり `r` m に幹がある、立っている木。
+    pub fn near(&self, p: Vec2, r: f32) -> impl Iterator<Item = (u32, &Trunk)> {
+        let n = (self.tiles.len() as f32).sqrt() as i32;
+        let c = |v: f32| ((v / 8.0).floor() as i32).clamp(0, n - 1);
+        let (x0, x1, z0, z1) = (c(p.x - r), c(p.x + r), c(p.y - r), c(p.y + r));
+        (z0..=z1)
+            .flat_map(move |z| (x0..=x1).map(move |x| (z * n + x) as usize))
+            .flat_map(|k| self.tiles.get(k).into_iter().flatten())
+            .map(|i| (*i, &self.list[*i as usize]))
+            .filter(move |(_, t)| t.up && t.r > 0.0 && t.at.distance_squared(p) < (r + t.r).powi(2))
+    }
+    /// 重機が押し倒す。
+    pub fn push_over(&mut self, i: u32, dir: Vec2) {
+        let t = &mut self.list[i as usize];
+        if t.up {
+            t.up = false;
+            self.felled.push((i, dir));
+        }
     }
 }
 
@@ -99,9 +186,10 @@ impl Sim {
             replay: None,
             events: Vec::new(),
             dirty_tiles_for_voxels: Vec::new(),
-            changed_for_trees: Vec::new(),
             step_ms: 0.0,
             paused: false,
+            epoch: 0,
+            trees: Trees::default(),
             solids: Vec::new(),
         };
         s.solids = s
@@ -118,7 +206,22 @@ impl Sim {
                 }
             })
             .collect();
+        s.trees = Trees::new(&s.feat.trees, &s.base);
+        s.trees.refresh(&s.world.terrain, true);
         s
+    }
+
+    /// 世界を入れ替える。前の世界に向けて積んだ命令や、描き直しの予定は捨てる。
+    pub fn swap(&mut self, w: World) {
+        self.world = w;
+        self.world.terrain.dirty.fill(true);
+        self.world.voxels.dirty = self.world.voxels.blocks.keys().copied().collect();
+        self.queue.clear();
+        self.events.clear();
+        self.dirty_tiles_for_voxels.clear();
+        self.seq = 0;
+        self.trees.refresh(&self.world.terrain, true);
+        self.epoch += 1;
     }
 
     /// 命令を積む。次の刻みで実行される。
@@ -150,6 +253,7 @@ impl Sim {
         }
         self.world.step(&edits);
         self.events.append(&mut self.world.events);
+        self.trees.refresh(&self.world.terrain, false);
         self.seq = 0;
         self.step_ms = t.elapsed().as_secs_f32() * 1000.0;
     }

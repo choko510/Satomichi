@@ -41,6 +41,17 @@ pub struct Ui {
     pub hidden: bool,
 }
 
+impl Ui {
+    /// 題字の後ろの景色を映しているか。題字から開いた設定なども含む
+    pub fn over_title(&self) -> bool {
+        match self.page {
+            Page::Title | Page::Loading => true,
+            Page::Settings | Page::Help => self.back == Page::Title,
+            Page::Play | Page::Pause => false,
+        }
+    }
+}
+
 #[derive(Resource, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -59,7 +70,17 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(dir().join("settings.ron")).ok().and_then(|s| ron::from_str(&s).ok()).unwrap_or_default()
+        std::fs::read_to_string(dir().join("settings.ron")).ok().and_then(|s| ron::from_str::<Self>(&s).ok()).unwrap_or_default().tidy()
+    }
+    /// 設定ファイルは手で書き換えられるので、範囲の外の値を直してから使う。
+    fn tidy(mut self) -> Self {
+        let d = Self::default();
+        let fix = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        self.volume = fix(self.volume, 0.0, 1.0, d.volume);
+        self.sensitivity = fix(self.sensitivity, 0.2, 3.0, d.sensitivity);
+        self.fov = fix(self.fov, 50.0, 98.0, d.fov);
+        self.quality = self.quality.min(2);
+        self
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(dir());
@@ -147,7 +168,11 @@ impl Plugin for UiPlugin {
                     bold: a.load("fonts/ZenKakuGothicNew-Bold.ttf"),
                 });
             })
-            .add_systems(Update, (scale, keys, pages, apply_settings, looks, title_view).chain())
+            .add_systems(Update, (scale, keys, pages, apply_settings, looks).chain())
+            .add_systems(
+                RunFixedMainLoop,
+                title_view.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop).run_if(|ui: Res<Ui>| ui.over_title()),
+            )
             .add_systems(Update, (hud, marker, toast).run_if(resource_exists::<Sim>).after(pages))
             .add_observer(pressed);
     }
@@ -488,6 +513,7 @@ fn pages(
                     ("E", "重機に乗る、降りる"),
                     ("B", "ベルトの出口を、盛土と捨て場で切り替える"),
                     ("V", "運転席と外からの視点を切り替える"),
+                    ("Tab", "上から見る。W A S D と Space、Ctrl で飛び、ホイールで近づく"),
                     ("L", "灯り"),
                     ("R", "ブルドーザーの自動ならしの入と切"),
                     ("1 2 3 4", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口"),
@@ -552,10 +578,7 @@ fn apply_settings(
 }
 
 /// 題字の後ろで、谷をゆっくり見渡す。
-fn title_view(ui: Res<Ui>, sim: Option<Res<Sim>>, time: Res<Time>, local: Res<Local>, mut cams: Query<&mut Transform, With<MainCamera>>) {
-    if !matches!(ui.page, Page::Title | Page::Loading) && !(ui.back == Page::Title && ui.page != Page::Play && ui.page != Page::Pause) {
-        return;
-    }
+fn title_view(sim: Option<Res<Sim>>, time: Res<Time>, local: Res<Local>, mut cams: Query<&mut Transform, With<MainCamera>>) {
     let Some(sim) = sim.filter(|_| !local.auto) else { return };
     let t = time.elapsed_secs() * 0.012;
     // 田んぼの上から、里と山をながめる。開けた場所なので、木の中に入り込まない
@@ -784,8 +807,8 @@ fn hud(
                 Kind::Paver => format!("勾配　{}\n舗装の幅　{:.1} m", slope(m.grade), crate::machines::PAVE_HALF * 2.0),
             };
             let keys = match m.kind {
-                Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　L 灯り　V 視点　E 降りる",
-                Kind::Shovel => "左 すくう　右 あける　V 視点　E 降りる",
+                Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　L 灯り　V 視点　Tab 上から　E 降りる",
+                Kind::Shovel => "左 すくう　右 あける　V 視点　Tab 上から　E 降りる",
                 Kind::Dozer => "左 刃を下ろす　ホイール 高さ　Shift+ホイール 勾配　R 自動　E 降りる",
                 Kind::Paver => "左を押したまま前へ 舗装　V 視点　E 降りる",
             };
@@ -798,7 +821,7 @@ fn hud(
                 Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
             };
             let k = match p.tool {
-                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　L 灯り　E 乗る　H 案内を消す",
+                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　L 灯り　E 乗る　Tab 上から見る　H 案内を消す",
                 Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜4 道具　L 灯り",
                 Tool::Lamp => "左 置く　1〜4 道具　L 灯り",
                 Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜4 道具　L 灯り",
@@ -806,7 +829,13 @@ fn hud(
             (p.tool.name().to_string(), g, k)
         }
     };
-    let prompt = match (p.near, on) {
+    let fly = local.fly.is_some();
+    let (name, gauge, keys) = if fly {
+        ("上から見る".into(), "見るだけ。工事は止めずに続いている".into(), "W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　Shift 速く　Tab 戻る")
+    } else {
+        (name, gauge, keys)
+    };
+    let prompt = match (p.near.filter(|_| !fly), on) {
         (Some(i), None) => format!("E　{}に乗る", machines.0[i].kind.name()),
         _ => String::new(),
     };
@@ -817,16 +846,18 @@ fn hud(
         v.set_if_neq(show(set.hints));
     }
     for mut v in &mut dots {
-        v.set_if_neq(show(on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel))));
+        v.set_if_neq(show(!fly && (on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel)))));
     }
     // 進み具合
     let (a, b) = markers(&sim);
     let part = match m.stage {
         Stage::Portal => 0.0,
         Stage::Through => {
-            let d = &machines.0[0];
-            let tip = d.pose.pos + d.forward() * 5.0;
-            ((tip - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0)
+            let digger = machines.0.iter().find(|m| m.kind == Kind::Digger);
+            digger.map_or(0.0, |d| {
+                let tip = d.pose.pos + d.forward() * 5.0;
+                ((tip - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0)
+            })
         }
         Stage::Shape | Stage::Pave => m.gap.map_or(0.0, |g| {
             let (s, e) = (crate::sim::feature_point(sim.feat.start), crate::sim::feature_point(sim.feat.goal));

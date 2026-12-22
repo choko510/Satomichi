@@ -28,6 +28,10 @@ struct Watch {
 fn begin(args: Res<Args>, mut sim: ResMut<Sim>, mut time: ResMut<Time<Virtual>>) {
     let Some(path) = &args.replay else { return };
     match Replay::load(std::path::Path::new(path)) {
+        // 地形は最初の設定で作ってある。別の設定の記録では、命令が別の山に当たってしまう
+        Ok(r) if (r.config.seed, r.config.size) != (sim.world.cfg.seed, sim.world.cfg.size) => {
+            error!("{path}：この記録は別の地形（種 {}、広さ {}）のものなので、再生できません", r.config.seed, r.config.size);
+        }
         Ok(r) => {
             info!("再生 {path}：{}刻み 命令{}個", r.ticks, r.edits.len());
             sim.world.cfg = r.config;

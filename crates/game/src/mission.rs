@@ -94,6 +94,9 @@ fn cell(v: i16) -> i32 {
 /// その点に車が立てるなら、床の高さを返す。
 fn stand(w: &World, x: i16, z: i16, y_ref: i32, paved: bool) -> Option<i32> {
     let (cx, cz) = (cell(x), cell(z));
+    if !w.terrain.inside(cx - 5, cz - 5) || !w.terrain.inside(cx + 5, cz + 5) {
+        return None;
+    }
     let y = w.ground(cx, cz, y_ref + METER * 6 / 10);
     if (y - y_ref).abs() > METER {
         return None;

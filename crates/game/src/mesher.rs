@@ -204,9 +204,8 @@ impl Field {
                 0.0
             }
         };
-        let top = if self.top[ia] || self.top[ib] { if self.top[ia] && self.top[ib] { 1.0 } else { 0.0 } } else { 0.0 };
-        // 地表の面は「上が空、下が岩」の縦の辺で見分ける
-        let top = if axis == 1 && fa < 0.0 && self.top[ib] { 1.0 } else { top };
+        // 地表の面は、両端とも地表が近いか、「上が空、下が岩」の縦の辺で見分ける
+        let top = f32::from((self.top[ia] && self.top[ib]) || (axis == 1 && fa < 0.0 && self.top[ib]));
         m.pos.push(p.map(|v| v * 0.25));
         m.normal.push(n);
         m.color.push([is(surf::SHOTCRETE), is(surf::RUBBLE), is(surf::ASPHALT), top]);

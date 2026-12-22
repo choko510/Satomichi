@@ -248,9 +248,8 @@ fn emit(
         }
         // コンベアの出口から落ちる土
         if sim.world.conveyor.flowing > 0
-            && let Some(o) = sim.world.conveyor.outlet
+            && let Some(end) = belt.end()
         {
-            let end = from_g(o);
             let dir = belt.end_dir();
             for _ in 0..3 {
                 let p = end + fx.ball() * Vec3::new(0.3, 0.12, 0.3) + dir * 0.2;

@@ -81,7 +81,7 @@ fn run(
     mut shots: ResMut<Shots>,
     sim: Option<Res<Sim>>,
     voxels: Res<VoxelView>,
-    forest: Option<Res<crate::foliage::Forest>>,
+    warm: Res<crate::warm::Warm>,
     mut sky: ResMut<Sky>,
     mut cams: Query<&mut Transform, With<MainCamera>>,
     pending: Query<(), With<Screenshot>>,
@@ -122,14 +122,13 @@ fn run(
     sky.ev = v.ev;
     sky.instant = true;
     sky.mist = v.mist;
-    if !voxels.is_idle() || !forest.as_ref().is_some_and(|f| f.ready) {
+    if !voxels.is_idle() || !warm.ready {
         shots.frames = 0;
         shots.since = time.elapsed_secs();
         return;
     }
     shots.frames += 1;
-    // 最初の1枚は、シェーダーの準備を待つ分だけ長くする
-    let secs = if shots.i == 0 { 6.0 } else { 0.8 };
+    let secs = if shots.i == 0 { 2.0 } else { 0.8 };
     if shots.frames < SETTLE || time.elapsed_secs() - shots.since < secs {
         return;
     }

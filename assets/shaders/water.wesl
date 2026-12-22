@@ -19,9 +19,8 @@ fn ground(xz: vec2<f32>) -> f32 {
     return mix(a, b, f.y);
 }
 
-fn waves(p: vec2<f32>, dir: vec2<f32>, speed: f32, t: f32) -> f32 {
-    let side = vec2(-dir.y, dir.x);
-    let q = vec2(dot(p, dir), dot(p, side));
+// q は「流れに沿った距離、流れの中心からの横の距離」。曲がるところでも模様がゆがまない。
+fn waves(p: vec2<f32>, q: vec2<f32>, speed: f32, t: f32) -> f32 {
     let a = vnoise2(vec2(q.x * 0.9 - t * 1.5 * speed, q.y * 2.0)) * 0.5
         + vnoise2(vec2(q.x * 2.3 - t * 2.6 * speed, q.y * 4.1 + 9.0)) * 0.28
         + vnoise2(vec2(q.x * 5.7 - t * 3.9 * speed, q.y * 8.3 + 3.0)) * 0.14;
@@ -33,26 +32,33 @@ fn waves(p: vec2<f32>, dir: vec2<f32>, speed: f32, t: f32) -> f32 {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let p = in.world_position.xyz;
     let v = normalize(view.world_position.xyz - p);
-    let speed = in.uv.y;
+    // 頂点：uv = 流れに沿った距離と横の距離（m）、色 = 流れの向きと速さ
+    let q0 = in.uv;
+    let speed = in.color.b;
     let dir = normalize(select(vec2(1.0, 0.0), in.color.rg * 2.0 - 1.0, speed > 0.5));
+    let side = vec2(-dir.y, dir.x);
     let depth = p.y - ground(p.xz);
     if (depth < 0.0) { discard; }
     let t = globals.time;
     let dist = distance(p, view.world_position.xyz);
     let e = 0.06 + dist * 0.002;
-    let h = waves(p.xz, dir, speed, t);
-    let hx = waves(p.xz + vec2(e, 0.0), dir, speed, t);
-    let hz = waves(p.xz + vec2(0.0, e), dir, speed, t);
+    // 傾きは流れの座標で求め、あとで世界の向きに直す
+    let h = waves(p.xz, q0, speed, t);
+    let ds = (waves(p.xz + dir * e, q0 + vec2(e, 0.0), speed, t) - h) / e;
+    let dl = (waves(p.xz + side * e, q0 + vec2(0.0, e), speed, t) - h) / e;
+    let g = (dir * ds + side * dl);
     let shallow = 1.0 - smoothstep(0.1, 0.55, depth);
     let amp = mix(0.05, 0.2 + shallow * 0.15, speed) / (1.0 + dist * 0.012);
-    let n = normalize(vec3((h - hx) / e * amp, 1.0, (h - hz) / e * amp));
+    let n = normalize(vec3(-g.x * amp, 1.0, -g.y * amp));
 
     // 水の中を通る光。浅いほど川底が見える
     let path = depth / max(v.y, 0.12);
     let clear = exp(-path * mix(2.6, 1.15, speed));
     let body = mix(vec3(0.055, 0.05, 0.028), vec3(0.018, 0.05, 0.043), speed);
-    let foam_n = fbm2(vec2(dot(p.xz, dir) * 1.3 - t * 1.7, dot(p.xz, vec2(-dir.y, dir.x)) * 3.4));
-    let foam = speed * smoothstep(0.60, 0.78, foam_n + shallow * 0.16) * smoothstep(0.02, 0.12, depth) * 0.75;
+    let foam_n = fbm2(vec2(q0.x * 0.8 - t * 1.25, q0.y * 2.6));
+    // 白波：流れの筋の中に、細かい泡の網目がある
+    let lace = fbm2(vec2(q0.x * 3.1 - t * 2.1, q0.y * 7.0)) * 0.6 + vnoise2(vec2(q0.x * 11.0 - t * 5.0, q0.y * 19.0)) * 0.4;
+    let foam = speed * smoothstep(0.52, 0.8, foam_n + shallow * 0.2) * smoothstep(0.36, 0.68, lace) * smoothstep(0.02, 0.12, depth) * 0.7;
 
     let nv = saturate(dot(n, v));
     let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);

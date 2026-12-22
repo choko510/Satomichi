@@ -137,7 +137,7 @@ fn run(
         };
         let mean = b.frames.iter().sum::<f32>() / b.frames.len() as f32;
         let step = b.steps.iter().sum::<f32>() / b.steps.len() as f32;
-        let gpu = b.passes.iter().filter(|(n, _)| !n.starts_with("cpu:")).map(|(_, v)| v).map(|(s, n)| s / *n as f64).sum::<f64>() as f32;
+        let gpu = b.passes.iter().filter(|(n, _)| !n.starts_with("cpu:")).map(|(_, v)| v).map(|(s, n)| s / *n as f64).sum::<f64>().max(0.0) as f32;
         let row = [mean, worst(&mut b.frames), step, worst(&mut b.steps), gpu];
         info!("計測 {} 平均{:.1}ms 遅い1%{:.1}ms", v.name, row[0], row[1]);
         let mut top: Vec<_> = b.passes.iter().map(|(n, (s, c))| (s / *c as f64, n)).filter(|(ms, _)| *ms > 0.15).collect();

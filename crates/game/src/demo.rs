@@ -166,6 +166,7 @@ pub fn belt(sim: &Sim) -> crate::site::Belt {
 pub fn operator(fleet: &crate::machines::Machines) -> crate::player::Player {
     let mut p = crate::player::Player::new(100, fleet.0[0].pose.pos, 0.0);
     p.on = Some(0);
+    p.outside = [false; 4];
     p.yaw = -0.35;
     p.pitch = 0.05;
     p.input.primary = true;

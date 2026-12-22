@@ -82,12 +82,16 @@ impl Plugin for FoliagePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<LeafMat>::default())
             .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| c.insert_resource(PlantsFile(a.load("models/plants.glb"))))
-            .add_systems(Update, (prepare.run_if(not(resource_exists::<Forest>)), fell_trees, stream_trees, carpet, falling).chain());
+            .add_systems(Update, (prepare.run_if(not(resource_exists::<Forest>)), reset_trees, fell_trees, stream_trees, carpet, falling).chain());
     }
 }
 
 #[derive(Resource)]
 struct PlantsFile(Handle<Gltf>);
+
+/// 変換済みの枝葉の絵。地面の素材と一緒に、別のスレッドで用意する
+#[derive(Resource)]
+pub struct LeafTextures(pub [Vec<u8>; 2]);
 
 /// 木の区画の大きさ（m）。
 const CHUNK: f32 = 32.0;
@@ -97,6 +101,8 @@ const MID: f32 = 92.0;
 
 #[derive(Clone)]
 struct Tree {
+    /// `Sim::trees` の番号
+    id: u32,
     pos: Vec3,
     yaw: f32,
     scale: f32,
@@ -227,8 +233,9 @@ fn prepare(
     mut mats: ResMut<Assets<LeafMat>>,
     sim: Option<Res<Sim>>,
     ground: Option<Res<GroundMaterials>>,
+    tex: Option<ResMut<LeafTextures>>,
 ) {
-    let (Some(g), Some(sim), Some(ground)) = (gltfs.get(&file.0), sim, ground) else { return };
+    let (Some(g), Some(sim), Some(ground), Some(mut tex)) = (gltfs.get(&file.0), sim, ground, tex) else { return };
     let raw = |name: &str| -> Option<Mesh> {
         let h = g.named_meshes.get(name).unwrap_or_else(|| panic!("植物のモデルに {name} がない"));
         meshes.get(&gmeshes.get(h)?.primitives[0].mesh).cloned()
@@ -280,7 +287,8 @@ fn prepare(
             cells: ground.cells.clone(),
         },
     });
-    let [a, b] = textures::load_foliage();
+    let [a, b] = std::mem::take(&mut tex.0);
+    commands.remove_resource::<LeafTextures>();
     let e = mats.get(&mat).unwrap().extension.clone();
     let _ = images.insert(&e.leaf_a, textures::to_image(a, true, true));
     let _ = images.insert(&e.leaf_b, textures::to_image(b, true, false));
@@ -289,17 +297,19 @@ fn prepare(
     let n = (sim.world.terrain.size as f32 / 4.0 / CHUNK) as i32;
     let mut chunks: Vec<Chunk> = (0..n * n).map(|_| Chunk { dirty: true, ..default() }).collect();
     let g = sim_core::METER_G as f32;
-    for s in &sim.feat.trees {
+    for (id, s) in sim.feat.trees.iter().enumerate() {
         let Site { x, z, yaw, kind, scale } = *s;
         let (x, z) = (x as f32 / g, z as f32 / g);
         let c = (x / CHUNK) as i32 + (z / CHUNK) as i32 * n;
         if let Some(c) = chunks.get_mut(c as usize) {
             c.trees.push(Tree {
-                pos: Vec3::new(x, sim.surface(x, z), z),
+                id: id as u32,
+                // 読み込んだ世界でも、根元はもとの地表にある
+                pos: Vec3::new(x, sim.base_height(x, z), z),
                 yaw: yaw as f32 / 256.0 * std::f32::consts::TAU,
                 scale: scale as f32 / 128.0,
                 kind,
-                alive: true,
+                alive: sim.trees.get(id).up,
             });
         }
     }
@@ -374,49 +384,47 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, 
     }
 }
 
-/// 根元の土が大きく動いた木を倒す。
-impl Forest {
-    /// 倒れた木を、すべて元に戻す（読み込みのとき）。
-    pub fn revive(&mut self) {
-        for c in &mut self.chunks {
-            c.dirty |= c.trees.iter().any(|t| !t.alive);
-            for t in &mut c.trees {
-                t.alive = true;
-            }
+/// 世界が入れ替わったら（読み込み、やり直し）、立ち木の表示を作り直す。
+fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<ResMut<Forest>>, down: Query<Entity, With<Falling>>, mut epoch: Local<u32>) {
+    let (Some(sim), Some(mut f)) = (sim, forest) else { return };
+    if *epoch == sim.epoch {
+        return;
+    }
+    *epoch = sim.epoch;
+    for e in &down {
+        commands.entity(e).despawn();
+    }
+    for c in &mut f.chunks {
+        for e in c.near.drain(..).flat_map(|n| n.1).flatten() {
+            commands.entity(e).despawn();
         }
+        for t in &mut c.trees {
+            t.alive = sim.trees.get(t.id as usize).up;
+        }
+        c.dirty = true;
     }
 }
 
-fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<ResMut<Forest>>, names: Query<&Transform>) {
+/// 根元の土が大きく動いた木や、重機に押された木を倒す。
+fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<ResMut<Forest>>, at: Query<&Transform>) {
     let (Some(mut sim), Some(mut f)) = (sim, forest) else { return };
-    if sim.changed_for_trees.is_empty() {
+    if sim.trees.felled.is_empty() {
         return;
     }
-    let tiles: BTreeSet<[i16; 2]> = std::mem::take(&mut sim.changed_for_trees).into_iter().collect();
     let n = f.n;
-    for t in tiles {
-        // 計算のタイルは 8m 四方
-        let c = (t[0] as i32 / 4 + t[1] as i32 / 4 * n) as usize;
-        let Some(c) = f.chunks.get_mut(c) else { continue };
-        for i in 0..c.trees.len() {
-            let tr = &mut c.trees[i];
-            if !tr.alive || (tr.pos.x / 8.0) as i16 != t[0] || (tr.pos.z / 8.0) as i16 != t[1] {
-                continue;
-            }
-            let d = sim.surface(tr.pos.x, tr.pos.z) - tr.pos.y;
-            if d > -0.45 && d < 1.6 {
-                continue;
-            }
-            tr.alive = false;
-            c.dirty = true;
-            if let Some(k) = c.near.iter().position(|(j, _)| *j == i) {
-                let (_, es) = c.near.swap_remove(k);
-                let e2 = 0.05;
-                let down = Vec3::new(sim.surface(tr.pos.x - 1.0, tr.pos.z) - sim.surface(tr.pos.x + 1.0, tr.pos.z), 0.0, sim.surface(tr.pos.x, tr.pos.z - 1.0) - sim.surface(tr.pos.x, tr.pos.z + 1.0) + e2);
-                for e in es.into_iter().flatten() {
-                    let rot = names.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
-                    commands.entity(e).insert(Falling { t: 0.0, axis: Vec3::Y.cross(down.normalize_or(Vec3::X)).normalize_or(Vec3::Z), rot });
-                }
+    for (id, dir) in std::mem::take(&mut sim.trees.felled) {
+        let p = sim.trees.get(id as usize).at;
+        let c = (p.x / CHUNK) as i32 + (p.y / CHUNK) as i32 * n;
+        let Some(c) = f.chunks.get_mut(c as usize) else { continue };
+        let Some(i) = c.trees.iter().position(|t| t.id == id && t.alive) else { continue };
+        c.trees[i].alive = false;
+        c.dirty = true;
+        if let Some(k) = c.near.iter().position(|(j, _)| *j == i) {
+            let (_, es) = c.near.swap_remove(k);
+            let axis = Vec3::Y.cross(Vec3::new(dir.x, 0.0, dir.y)).normalize_or(Vec3::Z);
+            for e in es.into_iter().flatten() {
+                let rot = at.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
+                commands.entity(e).insert(Falling { t: 0.0, axis, rot });
             }
         }
     }
@@ -447,6 +455,7 @@ fn stream_trees(
     forest: Option<ResMut<Forest>>,
     cams: Query<&Transform, With<MainCamera>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut shown: Query<&mut Visibility>,
 ) {
     let (Some(mut f), Some(eye)) = (forest, cams.iter().next()) else { return };
     let f = &mut *f;
@@ -485,8 +494,8 @@ fn stream_trees(
                     c.far = Some(commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(f.mat.clone()), Transform::default(), Visibility::Hidden)).id());
                 }
             }
-            if let Some(e) = c.far {
-                commands.entity(e).insert(if near { Visibility::Hidden } else { Visibility::Visible });
+            if let Some(mut v) = c.far.and_then(|e| shown.get_mut(e).ok()) {
+                v.set_if_neq(if near { Visibility::Hidden } else { Visibility::Visible });
             }
             if near && c.near.is_empty() {
                 for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {

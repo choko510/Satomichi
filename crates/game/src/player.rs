@@ -34,6 +34,11 @@ pub struct Input {
     /// 見ている先にある地面や壁
     pub aim: Vec3,
     pub hit: bool,
+    /// 1回だけ効くボタン：乗り降り、出口の切り替え、灯り、自動ならし
+    pub board: bool,
+    pub belt: bool,
+    pub lamp: bool,
+    pub level: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -91,9 +96,10 @@ impl Player {
             on: None,
             grounded: true,
             tool: Tool::Drill,
-            radius: 0.7,
+            radius: 0.35,
             input: Input::default(),
-            outside: [false, false, true, true],
+            // 外からのほうが、まわりと工具の先が見やすい
+            outside: [true; 4],
             walked: 0.0,
             working: 0.0,
             spraying: None,
@@ -126,12 +132,16 @@ impl Player {
             };
             return Transform::from_translation(pose.at().transform_point(eye)).with_rotation(rot);
         }
-        // 外からの視点。壁にめり込まないよう、当たる手前で止める
-        let pivot = pose.pos + Vec3::Y * 2.5;
-        let back = rot * Vec3::Z;
-        let far = 8.6;
-        let d = ray(sim, pivot, back, far + 0.5).map_or(far, |p| (p.distance(pivot) - 0.5).max(0.6));
-        Transform::from_translation(pivot + back * d + rot * Vec3::X * 0.0).with_rotation(rot)
+        // 外からの視点。車体の右上の後ろから、工具の先を見る。壁にめり込まないよう、当たる手前で止める
+        let (up, right) = [(3.3, 1.9), (3.3, 2.1), (3.6, 0.0), (3.4, 0.0)][m.kind as usize];
+        let base = pose.pos + Vec3::Y * 2.0;
+        let clear = |from: Vec3, to: Vec3| {
+            let d = to - from;
+            let l = d.length();
+            ray(sim, from, d / l, l + 0.5).map_or(to, |p| from + d / l * (p.distance(from) - 0.5).max(0.0))
+        };
+        let pivot = clear(base, base + Vec3::Y * (up - 2.0) + rot * Vec3::X * right);
+        Transform::from_translation(clear(pivot, pivot + rot * Vec3::Z * 8.2)).with_rotation(rot)
     }
 }
 
@@ -148,10 +158,22 @@ pub struct Local {
     pub auto: bool,
     pub sensitivity: f32,
     pub fov: f32,
+    /// 上から見る視点。見るだけで、歩いたり掘ったりはできない
+    pub fly: Option<Fly>,
+    /// 視点の切り替えの途中：始まりの位置と、進み（0〜1）
+    pub blend: Option<(Transform, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fly {
+    pub pos: Vec3,
+    vel: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
 }
 impl Default for Local {
     fn default() -> Self {
-        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0 }
+        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, blend: None }
     }
 }
 
@@ -162,9 +184,15 @@ pub struct Placed {
     pub lamps: Vec<(Vec3, f32)>,
     /// ベルトの出口。0 = 盛土、1 = 捨て場
     pub outlets: [Vec3; 2],
-    /// 盛土の出口が首を振る向き
+    /// 盛土の出口が、道に沿って伸びていく向き
     pub swing: Vec3,
     pub outlet: usize,
+    /// 盛土の出口が、始まりからどこまで進んだか（m）
+    #[serde(default)]
+    pub gone: f32,
+    /// 最後に出口を決めた人
+    #[serde(default)]
+    pub by: u8,
     /// 沢が埋まったと知らせたか
     #[serde(default)]
     pub told: bool,
@@ -182,33 +210,24 @@ impl Placed {
                 low = (y, p);
             }
         }
-        let fill = low.1.with_y(low.1.y + 4.2);
+        // 沢の、置き場に近い側から始め、道の高さまで積もるたびに起点のほうへ伸びる
+        let fill = low.1.with_y(a.y + Self::OVER) + Vec3::X * Self::REACH;
         let dump = low.1 + Vec3::Z * 27.0;
         let dump = dump.with_y(sim.base_height(dump.x, dump.z) + 7.0);
-        Self { outlets: [fill, dump], swing: Vec3::X, ..default() }
+        Self { outlets: [fill, dump], swing: Vec3::NEG_X, ..default() }
     }
-    /// 盛土の出口が首を振る幅の半分（m）
+    /// 盛土の出口が伸びる長さの半分（m）
     const REACH: f32 = 7.5;
-    /// 刻み `tick` での出口。盛土の側は、道に沿ってゆっくり往復する。
-    pub fn outlet_at(&self, tick: u32) -> Vec3 {
-        let at = self.outlets[self.outlet];
-        if self.outlet == 1 {
-            return at;
-        }
-        // 24秒で1往復。0.5m ずつ動かす
-        let u = (tick % 1440) as f32 / 720.0;
-        let s = if u < 1.0 { u * 2.0 - 1.0 } else { 3.0 - u * 2.0 };
-        at + self.swing * (s * Self::REACH * 2.0).round() * 0.5
-    }
-    fn filled(&self, sim: &Sim) -> bool {
-        let at = self.outlets[0];
-        [-1.0, -0.5, 0.0, 0.5, 1.0].iter().all(|k| {
-            let p = at + self.swing * *k * Self::REACH;
-            sim.surface(p.x, p.z) > at.y - 1.7
-        })
+    /// 出口は、仕上げたい高さよりこれだけ上に置く（m）
+    const OVER: f32 = 2.2;
+    /// 今の出口。盛土の側は、下が積もるにつれて先へ伸びる。
+    pub fn outlet_now(&self) -> Vec3 {
+        self.outlets[self.outlet] + if self.outlet == 0 { self.swing * self.gone } else { Vec3::ZERO }
     }
 }
 pub const MAX_LAMPS: usize = 40;
+/// 手持ちの削岩機の強さ。土で毎秒およそ1m、舗装を抜くのに3秒ほど
+const HAND_DRILL: u16 = 20;
 
 /// 画面に短く出す知らせ。
 #[derive(Message, Clone)]
@@ -220,7 +239,15 @@ impl Plugin for PlayerPlugin {
         steps(app);
         app.init_resource::<Local>()
             .add_systems(PreUpdate, read_input.after(bevy::input::InputSystems).run_if(resource_exists::<Sim>))
-            .add_systems(Update, (camera, cursor, grab).run_if(resource_exists::<Sim>));
+            // 目の位置は、ほかの表示の処理より必ず先に決める。あとから書くと、草や木が古い位置に合わせて作り直される
+            .add_systems(
+                RunFixedMainLoop,
+                camera
+                    .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
+                    .run_if(resource_exists::<Sim>)
+                    .run_if(|ui: Res<crate::ui::Ui>| !ui.over_title()),
+            )
+            .add_systems(Update, (fly, cursor, grab).run_if(resource_exists::<Sim>));
     }
 }
 
@@ -231,21 +258,20 @@ pub fn steps(app: &mut App) {
         .add_message::<Notice>()
         .add_message::<Site>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
 fn read_input(
-    local: Res<Local>,
+    mut local: ResMut<Local>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     mut players: ResMut<Players>,
-    mut machines: ResMut<Machines>,
+    machines: Res<Machines>,
     sim: Res<Sim>,
-    mut placed: ResMut<Placed>,
-    mut notice: MessageWriter<Notice>,
+    fixed: Res<Time<Fixed>>,
 ) {
     if local.auto {
         return;
@@ -256,6 +282,21 @@ fn read_input(
         return;
     }
     let k = 0.0021 * local.sensitivity;
+    if keys.just_pressed(KeyCode::Tab) {
+        let now = p.view(&sim, &machines, fixed.overstep_fraction());
+        local.blend = Some((local.fly.map_or(now, |f| f.view()), 0.0));
+        local.fly = match local.fly {
+            Some(_) => None,
+            None => Some(Fly::above(&sim, now)),
+        };
+    }
+    if let Some(f) = &mut local.fly {
+        // 見ているあいだ、体と重機は止めておく
+        f.yaw = wrap(f.yaw - motion.delta.x * k);
+        f.pitch = (f.pitch - motion.delta.y * k).clamp(-1.55, 1.3);
+        p.input = Input { eye: p.input.eye, look: p.input.look, aim: p.input.aim, ..default() };
+        return;
+    }
     p.yaw = wrap(p.yaw - motion.delta.x * k);
     p.pitch = (p.pitch - motion.delta.y * k).clamp(-1.5, 1.5);
     let axis = |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
@@ -266,37 +307,103 @@ fn read_input(
     p.input.secondary = mouse.pressed(MouseButton::Right);
     p.input.pressed |= mouse.just_pressed(MouseButton::Left);
     p.input.wheel += scroll.delta.y.clamp(-3.0, 3.0);
-    if keys.just_pressed(KeyCode::KeyE) {
-        board(p, &mut machines, &sim, &mut |s| {
-            notice.write(Notice(s));
-        });
-    }
+    p.input.board |= keys.just_pressed(KeyCode::KeyE);
+    p.input.belt |= keys.just_pressed(KeyCode::KeyB);
+    p.input.lamp |= keys.just_pressed(KeyCode::KeyL);
+    p.input.level |= keys.just_pressed(KeyCode::KeyR);
     for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4].into_iter().zip(Tool::ALL) {
         if keys.just_pressed(key) {
             p.tool = t;
         }
     }
-    let machine = p.on.and_then(|i| machines.0.get_mut(i));
-    if keys.just_pressed(KeyCode::KeyL) {
-        match &machine {
-            Some(_) => {}
-            None => p.lamp_on = !p.lamp_on,
-        }
+    if keys.just_pressed(KeyCode::KeyV)
+        && let Some(m) = p.on.and_then(|i| machines.0.get(i))
+    {
+        p.outside[m.kind as usize] ^= true;
     }
-    if keys.just_pressed(KeyCode::KeyB) {
-        placed.outlet ^= 1;
-        notice.write(Notice(format!("ベルトの出口：{}", Placed::NAMES[placed.outlet])));
+}
+
+impl Fly {
+    /// 今いる所を見下ろす、後ろの空から始める。
+    fn above(sim: &Sim, now: Transform) -> Self {
+        let f = now.forward().with_y(0.0).normalize_or(Vec3::NEG_Z);
+        let at = now.translation;
+        let mut pos = at - f * 38.0;
+        let edge = sim.world.terrain.size as f32 / 4.0;
+        let q = pos.clamp(Vec3::ZERO, Vec3::splat(edge));
+        pos.y = (at.y + 42.0).max(sim.surface(q.x, q.z) + 30.0);
+        let d = at - pos;
+        Self { pos, vel: Vec3::ZERO, yaw: f32::atan2(-f.x, -f.z), pitch: d.y.atan2(d.xz().length()) }
     }
-    if let Some(m) = machine {
-        if keys.just_pressed(KeyCode::KeyV) {
-            p.outside[m.kind as usize] ^= true;
+    pub fn view(&self) -> Transform {
+        Transform::from_translation(self.pos).with_rotation(Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0))
+    }
+}
+
+/// 上から見る視点を動かす。地面や岩の中には入らず、坑内には入れる。
+fn fly(mut local: ResMut<Local>, sim: Res<Sim>, keys: Res<ButtonInput<KeyCode>>, scroll: Res<AccumulatedMouseScroll>, time: Res<Time<Real>>) {
+    if !local.captured || local.auto {
+        return;
+    }
+    let Some(f) = &mut local.fly else { return };
+    let dt = time.delta_secs().min(0.05);
+    let axis = |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
+    let edge = sim.world.terrain.size as f32 / 4.0;
+    let ground = |p: Vec3| sim.surface(p.x.clamp(0.0, edge), p.z.clamp(0.0, edge));
+    // 高いところほど速く動く
+    let high = (f.pos.y - ground(f.pos)).max(0.0);
+    let speed = (9.0 + high * 0.55) * if keys.pressed(KeyCode::ShiftLeft) { 3.0 } else { 1.0 };
+    let rot = Quat::from_rotation_y(f.yaw);
+    let look = f.view().forward();
+    let go = rot * Vec3::new(axis(KeyCode::KeyA, KeyCode::KeyD), 0.0, -axis(KeyCode::KeyS, KeyCode::KeyW))
+        + Vec3::Y * axis(KeyCode::KeyQ, KeyCode::KeyE).max(-1.0) * 0.8
+        + Vec3::Y * axis(KeyCode::ControlLeft, KeyCode::Space) * 0.8;
+    let want = go.clamp_length_max(1.0) * speed;
+    f.vel = f.vel.lerp(want, 1.0 - (-dt * 7.0).exp());
+    f.vel += look * scroll.delta.y.clamp(-3.0, 3.0) * speed * 0.55;
+    let step = f.vel * dt;
+    let free = |p: Vec3| {
+        let inside = p.x > 1.0 && p.z > 1.0 && p.x < edge - 1.0 && p.z < edge - 1.0;
+        let over = p.y > ground(p) + 0.8;
+        over || inside && [Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z].iter().all(|d| !sim.world.solid(to_g(p + *d * 0.45)))
+    };
+    let slide = [step, step.with_y(0.0), Vec3::new(step.x, step.y, 0.0), Vec3::new(0.0, step.y, step.z), Vec3::Y * step.y];
+    if let Some(d) = slide.into_iter().find(|d| free(f.pos + *d)) {
+        f.pos += d;
+    } else if !free(f.pos) {
+        // 土に埋まったら、上へ押し出す
+        f.pos.y += dt * 12.0;
+    }
+    f.pos = f.pos.clamp(Vec3::new(-120.0, 0.0, -120.0), Vec3::new(edge + 120.0, 320.0, edge + 120.0));
+}
+
+/// 1回だけ効くボタン。結果に関わるので、画面の速さに関係なく刻みの中で処理する。
+fn switches(sim: Res<Sim>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut notice: MessageWriter<Notice>) {
+    for p in &mut players.0 {
+        let i = p.input;
+        if i.board {
+            board(p, &mut machines, &sim, &mut |s| {
+                notice.write(Notice(s));
+            });
         }
-        if keys.just_pressed(KeyCode::KeyL) {
-            m.lights = !m.lights;
+        if i.belt {
+            placed.outlet ^= 1;
+            placed.by = p.id;
+            notice.write(Notice(format!("ベルトの出口：{}", Placed::NAMES[placed.outlet])));
         }
-        if keys.just_pressed(KeyCode::KeyR) && m.kind == Kind::Dozer {
-            m.auto_level = !m.auto_level;
-            notice.write(Notice(if m.auto_level { "自動ならし：入" } else { "自動ならし：切" }.into()));
+        let machine = p.on.and_then(|i| machines.0.get_mut(i));
+        if i.lamp {
+            match &machine {
+                Some(_) => {}
+                None => p.lamp_on = !p.lamp_on,
+            }
+        }
+        if let Some(m) = machine {
+            m.lights ^= i.lamp;
+            if i.level && m.kind == Kind::Dozer {
+                m.auto_level = !m.auto_level;
+                notice.write(Notice(if m.auto_level { "自動ならし：入" } else { "自動ならし：切" }.into()));
+            }
         }
     }
 }
@@ -338,6 +445,7 @@ fn stuck(sim: &Sim, p: Vec3) -> bool {
     let dirs = [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y, Vec2::splat(0.7), Vec2::splat(-0.7), Vec2::new(0.7, -0.7), Vec2::new(-0.7, 0.7)];
     [0.75, 1.25, 1.75].iter().any(|y| dirs.iter().any(|d| sim.world.solid(to_g(p + Vec3::new(d.x * R, *y, d.y * R)))))
         || sim.solids.iter().any(|s| s.hits(p + Vec3::Y, R))
+        || sim.trees.near(p.xz(), R).next().is_some()
 }
 
 /// 目の位置と、見ている先を求める。
@@ -448,14 +556,14 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
         let mut busy = false;
         if p.on.is_none() {
             let far = i.eye.distance(i.aim);
-            p.radius = (p.radius + i.wheel * 0.08).clamp(0.4, 1.4);
+            p.radius = (p.radius + i.wheel * 0.05).clamp(0.2, 0.6);
             match p.tool {
                 Tool::Drill if i.primary => {
                     busy = true;
                     if i.hit && far < 4.2 {
                         p.drilling = Some(i.aim);
                         let shape = Shape::sphere(to_g(i.aim + i.look * p.radius * 0.35), len_g(p.radius));
-                        sim.push(p.id, 200, EditKind::Dig { shape, power: 900, sink: Sink::Ground });
+                        sim.push(p.id, 200, EditKind::Dig { shape, power: HAND_DRILL, sink: Sink::Ground });
                     }
                 }
                 Tool::Spray if i.primary => {
@@ -484,9 +592,11 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
                     && i.hit && far < 45.0 => {
                         let k = placed.outlet;
                         placed.outlets[k] = i.aim + Vec3::Y * [4.2, 7.0][k];
+                        placed.by = p.id;
                         if k == 0 {
                             placed.swing = i.look.with_y(0.0).normalize_or(Vec3::X);
                             placed.told = false;
+                            placed.gone = 0.0;
                         }
                         notice.write(Notice(format!("{}の出口を動かしました", Placed::NAMES[k])));
                     }
@@ -522,13 +632,18 @@ fn tick(
             }
         }
         // 選んだ出口と、計算の中の出口を合わせる
-        let at = placed.outlet_at(sim.world.tick);
+        let at = placed.outlet_now();
         if at != Vec3::ZERO && sim.world.conveyor.outlet != Some(to_g(at)) {
-            sim.push(players.0.first().map_or(0, |p| p.id), 200, EditKind::Outlet { at: to_g(at) });
+            sim.push(placed.by, 200, EditKind::Outlet { at: to_g(at) });
         }
-        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick.is_multiple_of(60) && placed.filled(&sim) {
-            placed.told = true;
-            notice.write(Notice("沢が埋まりました。B で、ベルトの出口を捨て場へ".into()));
+        // 出口の真下が道の高さまで積もったら、少し先へ伸ばす。縮むことはない
+        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick.is_multiple_of(20) && sim.surface(at.x, at.z) > at.y - Placed::OVER {
+            if placed.gone < Placed::REACH * 2.0 {
+                placed.gone += 0.5;
+            } else {
+                placed.told = true;
+                notice.write(Notice("沢が埋まりました。B で、ベルトの出口を捨て場へ".into()));
+            }
         }
         sim.step();
     }
@@ -538,6 +653,7 @@ fn tick(
     for p in &mut players.0 {
         p.input.pressed = false;
         p.input.wheel = 0.0;
+        (p.input.board, p.input.belt, p.input.lamp, p.input.level) = (false, false, false, false);
     }
 }
 
@@ -545,7 +661,7 @@ fn camera(
     sim: Res<Sim>,
     machines: Res<Machines>,
     players: Res<Players>,
-    local: Res<Local>,
+    mut local: ResMut<Local>,
     fixed: Res<Time<Fixed>>,
     time: Res<Time>,
     mut cams: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
@@ -559,6 +675,18 @@ fn camera(
     let s = time.elapsed_secs();
     t.rotate_local_x((s * 71.0).sin() * (s * 23.0).cos() * 0.0016 * shake);
     t.rotate_local_y((s * 63.0).cos() * (s * 19.0).sin() * 0.0012 * shake);
+    if let Some(f) = local.fly {
+        t = f.view();
+    }
+    // 視点を切り替えるときは、位置がつながって見えるように動かす
+    if let Some((from, k)) = &mut local.blend {
+        *k += time.delta_secs() / 0.7;
+        let u = smooth(0.0, 1.0, *k);
+        t = Transform { translation: from.translation.lerp(t.translation, u), rotation: from.rotation.slerp(t.rotation, u), ..t };
+        if *k >= 1.0 {
+            local.blend = None;
+        }
+    }
     for (mut c, mut proj) in &mut cams {
         *c = t;
         if let Projection::Perspective(q) = &mut *proj
@@ -575,6 +703,7 @@ fn cursor(players: Res<Players>, local: Res<Local>, mut look: ResMut<GroundLook>
     if let Some(p) = players.0.iter().find(|p| p.id == local.id)
         && p.on.is_none()
         && local.captured
+        && local.fly.is_none()
         && p.input.hit
     {
         let far = p.input.eye.distance(p.input.aim);

@@ -3,7 +3,7 @@
 import super::common::{hash21, hash31, vnoise2, vnoise3, fbm2, fbm3, cave_light};
 import bevy_pbr::render::{
     mesh_functions,
-    mesh_view_bindings::{view, globals},
+    mesh_view_bindings::{view, globals, lights},
     view_transformations::position_world_to_clip,
     pbr_fragment::pbr_input_from_standard_material,
 };
@@ -170,6 +170,8 @@ struct Surface {
     normal: vec3<f32>,
     rough: f32,
     ao: f32,
+    // 粒どうしの影（1 = 日なた）
+    sun: f32,
 }
 
 struct Tri {
@@ -179,18 +181,68 @@ struct Tri {
     n: vec3<f32>,
     w: vec3<f32>,
     dist: f32,
+    // 目の向き（面から目へ）、太陽の向き、視差の効き（0〜1）
+    v: vec3<f32>,
+    l: vec3<f32>,
+    deep: f32,
 }
 
-struct Tap { a: vec4<f32>, b: vec4<f32> }
+struct Tap { a: vec4<f32>, b: vec4<f32>, sun: f32 }
+
+// 素材ごとの、凹凸の深さ（m）
+const DEPTH = array<f32, 18>(0.11, 0.09, 0.09, 0.09, 0.035, 0.03, 0.045, 0.085, 0.03, 0.04, 0.055, 0.007, 0.022, 0.035, 0.03, 0.01, 0.01, 0.05);
+
+// 高さの画像をたどり、目に見える点までのずれを求める（視差）。`vt` は、面に沿った目の向き ÷ 面に垂直な成分。
+fn dig_in(layer: u32, uv: vec2<f32>, vt: vec2<f32>, depth: f32, lod: f32) -> vec3<f32> {
+    let n = 9.0 + min(length(vt), 3.0) * 5.0;
+    let step = 1.0 / n;
+    let d = -vt * depth * step;
+    // 平均の高さがもとの面に重なるよう、少し浮かせたところから始める
+    var q = uv + vt * depth * 0.45;
+    var ray = 1.0;
+    var h = textureSampleLevel(tex_a, tex_samp, q, layer, lod).a;
+    var last = h;
+    for (var k = 0; k < 26 && h < ray; k++) {
+        last = h;
+        q += d;
+        ray -= step;
+        h = textureSampleLevel(tex_a, tex_samp, q, layer, lod).a;
+    }
+    let after = h - ray;
+    let before = ray + step - last;
+    let w = after / max(after + before, 1e-4);
+    return vec3(q - d * w - uv, mix(h, last, w));
+}
+
+// 見えた点から太陽へたどり、手前の粒の影に入っているかを調べる。
+fn self_shade(layer: u32, uv: vec2<f32>, h: f32, lt: vec2<f32>, depth: f32, lod: f32) -> f32 {
+    var s = 0.0;
+    for (var k = 1; k <= 5; k++) {
+        let t = f32(k) / 5.0 * (1.0 - h);
+        let o = textureSampleLevel(tex_a, tex_samp, uv + lt * depth * t, layer, lod).a;
+        s = max(s, (o - h - t) * (1.6 - f32(k) * 0.16));
+    }
+    return 1.0 - saturate(s * 4.5);
+}
 
 // 繰り返し模様を崩すため、場所ごとにずらした2枚をまぜる。
-fn tap(layer: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, dist: f32) -> Tap {
+// `vt` と `lt` は面に沿った目と太陽の向き、`depth` は凹凸の深さ（uv の単位、0 なら平ら）。
+fn tap(layer: u32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, vt: vec2<f32>, lt: vec2<f32>, depth: f32) -> Tap {
+    var uv = uv0;
     let k = vnoise2(uv * 0.31 + f32(layer) * 7.3) * 6.0;
     let i = floor(k);
     let f = smoothstep(0.25, 0.75, k - i);
     let o1 = vec2(hash21(vec2(i, 1.7)), hash21(vec2(i, 9.2)));
     let o2 = vec2(hash21(vec2(i + 1.0, 1.7)), hash21(vec2(i + 1.0, 9.2)));
     var t: Tap;
+    t.sun = 1.0;
+    if (depth > 0.0) {
+        let o = select(o1, o2, f > 0.5);
+        let lod = max(log2(max(dot(dx, dx), dot(dy, dy)) * 4194304.0) * 0.5 - 0.5, 0.0);
+        let r = dig_in(layer, uv + o, vt, depth, lod);
+        uv += r.xy;
+        t.sun = self_shade(layer, uv + o, r.z, lt, depth, lod);
+    }
     if (f < 0.99) {
         t.a = textureSampleGrad(tex_a, tex_samp, uv + o1, layer, dx, dy);
         t.b = textureSampleGrad(tex_b, tex_samp, uv + o1, layer, dx, dy);
@@ -212,34 +264,35 @@ fn sample_layer(layer: u32, t: Tri, scale: f32) -> Surface {
     var a = vec4(0.0);
     var rao = vec2(0.0);
     var n = vec3(0.0);
+    var sun = 0.0;
     let k = 1.0 / scale;
-    if (t.w.y > 0.01) {
-        let q = tap(layer, t.p.xz * k, t.dx.xz * k, t.dy.xz * k, t.dist);
-        a += q.a * t.w.y;
-        rao += q.b.ba * t.w.y;
-        let d = (q.b.rg * 2.0 - 1.0);
-        n += vec3(d.x, 0.0, -d.y) * t.w.y;
-    }
-    if (t.w.x > 0.01) {
-        let q = tap(layer, vec2(t.p.z, -t.p.y) * k, vec2(t.dx.z, -t.dx.y) * k, vec2(t.dy.z, -t.dy.y) * k, t.dist);
-        a += q.a * t.w.x;
-        rao += q.b.ba * t.w.x;
-        let d = (q.b.rg * 2.0 - 1.0);
-        n += vec3(0.0, d.y, d.x) * t.w.x;
-    }
-    if (t.w.z > 0.01) {
-        let q = tap(layer, vec2(t.p.x, -t.p.y) * k, vec2(t.dx.x, -t.dx.y) * k, vec2(t.dy.x, -t.dy.y) * k, t.dist);
-        a += q.a * t.w.z;
-        rao += q.b.ba * t.w.z;
-        let d = (q.b.rg * 2.0 - 1.0);
-        n += vec3(d.x, d.y, 0.0) * t.w.z;
+    let depth = DEPTH[layer] * k * t.deep;
+    // 3方向から貼る。1つの処理を回すのは、描く準備（シェーダーの組み立て）を軽くするため
+    for (var ax = 0; ax < 3; ax++) {
+        let w = t.w[ax];
+        if (w <= 0.01) { continue; }
+        let q = tap(layer, side_uv(ax, t.p) * k, side_uv(ax, t.dx) * k, side_uv(ax, t.dy) * k,
+            // 見下ろす角度が浅いと、ずれが大きくなりすぎるので止める
+            side_uv(ax, t.v) / max(abs(t.v[ax]), 0.22), side_uv(ax, t.l) / max(abs(t.l[ax]), 0.2), select(0.0, depth, w > 0.35));
+        a += q.a * w;
+        rao += q.b.ba * w;
+        sun += q.sun * w;
+        let d = q.b.rg * 2.0 - 1.0;
+        n += select(select(vec3(d.x, d.y, 0.0), vec3(d.x, 0.0, -d.y), ax == 1), vec3(0.0, d.y, d.x), ax == 0) * w;
     }
     s.color = a.rgb;
     s.height = a.a;
     s.rough = rao.x;
-    s.ao = rao.y;
+    // くぼみは、まわりの粒にさえぎられて暗い
+    s.ao = rao.y * mix(1.0, smoothstep(-0.15, 0.6, a.a), 0.75 * f32(DEPTH[layer] > 0.02));
+    s.sun = sun;
     s.normal = n;
     return s;
+}
+
+// 面の向きごとの、貼る座標
+fn side_uv(ax: i32, v: vec3<f32>) -> vec2<f32> {
+    return select(select(vec2(v.x, -v.y), v.xz, ax == 1), vec2(v.z, -v.y), ax == 0);
 }
 
 fn blend(a: Surface, b: Surface, k: f32, sharp: f32) -> Surface {
@@ -250,6 +303,7 @@ fn blend(a: Surface, b: Surface, k: f32, sharp: f32) -> Surface {
     s.normal = mix(a.normal, b.normal, t);
     s.rough = mix(a.rough, b.rough, t);
     s.ao = mix(a.ao, b.ao, t);
+    s.sun = mix(a.sun, b.sun, t);
     return s;
 }
 
@@ -280,68 +334,79 @@ fn strata(p: vec3<f32>) -> Strata {
     return s;
 }
 
-fn rock_surface(t: Tri, fresh: f32) -> Surface {
-    let st = strata(t.p);
-    var s = sample_layer(st.rock, t, select(2.6, 1.6, st.rock == 3u));
-    var tint = vec3(1.0);
-    switch (st.rock) {
-        case 0u: { tint = vec3(0.62, 0.64, 0.66); }
-        case 1u: { tint = vec3(0.98, 0.86, 0.72); }
-        case 2u: { tint = vec3(1.25, 1.22, 1.2); s.rough = max(s.rough, 0.55); }
-        default: { tint = vec3(0.92, 0.74, 0.58); }
-    }
-    s.color *= tint * mix(0.78, 1.16, st.tone);
-    s.color *= 1.0 - st.seam * 0.45;
-    s.ao *= 1.0 - st.seam * 0.3;
-    // 掘りたての面は明るく、古い面は苔と汚れで暗い
-    let old = 1.0 - fresh;
-    let stain = fbm3(t.p * vec3(0.9, 0.35, 0.9));
-    s.color *= mix(1.0, mix(0.5, 0.95, stain), old);
-    let moss = old * smoothstep(0.45, 0.75, fbm3(t.p * 0.7 + 40.0) + t.n.y * 0.35);
-    s.color = mix(s.color, vec3(0.05, 0.075, 0.022) * (0.6 + s.height), moss * 0.75);
-    return s;
-}
+// 素材の混ぜ方。2枚までの画像を、`k` の割合で混ぜる。
+struct Lay { id: u32, scale: f32, sat: f32, tint: vec3<f32> }
+struct Recipe { a: Lay, b: Lay, k: f32, sharp: f32 }
 
-fn kind_surface(kind: u32, t: Tri, fresh: f32) -> Surface {
-    var s: Surface;
+// 種類：0〜7 は sim_core と同じ。8 = 岩、9 = 吹付コンクリート、10 = 敷いたばかりの舗装
+fn recipe(kind: u32, p: vec3<f32>, st: Strata) -> Recipe {
+    var r: Recipe;
+    r.sharp = 0.3;
     switch (kind) {
         case 0u: {
-            s = sample_layer(4u, t, 2.4);
-            let k = fbm2(t.p.xz * 0.23);
-            var g = sample_layer(13u, t, 3.1);
-            g.color *= vec3(0.3, 0.38, 0.22);
-            s = blend(s, g, smoothstep(0.42, 0.62, k), 0.3);
-            s.color *= vec3(0.82, 0.8, 0.68);
+            r.a = Lay(4u, 2.4, 1.0, vec3(0.82, 0.8, 0.68));
+            r.b = Lay(13u, 3.1, 1.0, vec3(0.246, 0.304, 0.15));
+            r.k = smoothstep(0.42, 0.62, fbm2(p.xz * 0.23));
         }
         case 1u: {
-            s = sample_layer(5u, t, 2.2);
-            let k = fbm2(t.p.xz * 0.06 + 9.0);
-            s.color *= mix(vec3(0.27, 0.4, 0.22), vec3(0.42, 0.48, 0.3), k) * mix(0.7, 1.1, fbm2(t.p.xz * 0.7));
-            var g = sample_layer(13u, t, 2.7);
-            g.color *= vec3(0.34, 0.42, 0.26);
-            s = blend(s, g, smoothstep(0.55, 0.75, fbm2(t.p.xz * 0.17 + 3.0)) * 0.55, 0.4);
+            r.a = Lay(5u, 2.2, 1.0, mix(vec3(0.27, 0.4, 0.22), vec3(0.42, 0.48, 0.3), fbm2(p.xz * 0.06 + 9.0)) * mix(0.7, 1.1, fbm2(p.xz * 0.7)));
+            r.b = Lay(13u, 2.7, 1.0, vec3(0.34, 0.42, 0.26));
+            r.k = smoothstep(0.55, 0.75, fbm2(p.xz * 0.17 + 3.0)) * 0.55;
+            r.sharp = 0.4;
         }
-        case 2u: { s = sample_layer(6u, t, 2.2); s.color *= vec3(1.25, 1.06, 0.86); }
+        case 2u: {
+            // 土：かたまりと細かい粒。ところどころに小石が混じる
+            r.a = Lay(6u, 1.7, 1.0, vec3(1.12, 0.98, 0.82));
+            r.b = Lay(8u, 1.1, 1.0, vec3(0.27, 0.205, 0.145));
+            r.k = smoothstep(0.5, 0.8, fbm2(p.xz * 2.1 + 21.0)) * 0.6;
+            r.sharp = 0.5;
+        }
         case 3u: {
-            s = sample_layer(7u, t, 1.7);
-            let k = fbm3(t.p * 0.8);
-            s.color *= mix(vec3(0.72, 0.68, 0.62), vec3(0.95, 0.88, 0.78), k);
+            // ずり：こぶし大の砕けた岩と、その間を埋める細かい粒
+            r.a = Lay(7u, 1.5, 1.0, mix(vec3(0.72, 0.68, 0.62), vec3(0.95, 0.88, 0.78), fbm3(p * 0.8)));
         }
-        case 4u: { s = sample_layer(8u, t, 1.8); s.color *= vec3(0.52, 0.5, 0.46); }
-        case 5u: { s = sample_layer(9u, t, 2.4); }
-        case 6u: { s = sample_layer(10u, t, 2.2); s.color *= 0.9; }
-        case 7u: { s = sample_layer(11u, t, 3.0); s.color *= vec3(0.55, 0.55, 0.57); s.normal *= 0.6; }
-        default: { s = rock_surface(t, fresh); }
+        case 4u: {
+            // 敷砂利：3〜4cmの砕石。よく踏まれたところは、細かい粒が浮いて平らに見える
+            r.a = Lay(7u, 0.8, 0.55, vec3(0.98, 0.96, 0.92) * mix(0.8, 1.15, fbm2(p.xz * 0.5)));
+            r.b = Lay(8u, 1.3, 1.0, vec3(0.44, 0.425, 0.39));
+            r.k = smoothstep(0.38, 0.72, fbm2(p.xz * 0.33 + 7.0) * 0.75 + fbm2(p.xz * 1.9) * 0.3) * 0.8;
+            r.sharp = 0.25;
+        }
+        case 5u: { r.a = Lay(9u, 2.4, 1.0, vec3(1.0)); }
+        case 6u: { r.a = Lay(10u, 2.2, 1.0, vec3(0.9)); }
+        case 7u: { r.a = Lay(11u, 3.0, 1.0, vec3(0.6, 0.6, 0.61)); }
+        case 9u: { r.a = Lay(12u, 1.9, 0.2, mix(vec3(0.5, 0.51, 0.5), vec3(0.72, 0.72, 0.7), fbm3(p * 1.3))); }
+        // 骨材の細かい粒だけが見える、黒くてむらのない面
+        case 10u: { r.a = Lay(8u, 0.62, 0.15, vec3(0.098, 0.1, 0.106) * mix(0.93, 1.06, fbm2(p.xz * 0.8))); }
+        default: {
+            var tint = vec3(0.92, 0.74, 0.58);
+            if (st.rock == 0u) { tint = vec3(0.62, 0.64, 0.66); }
+            if (st.rock == 1u) { tint = vec3(0.98, 0.86, 0.72); }
+            if (st.rock == 2u) { tint = vec3(1.25, 1.22, 1.2); }
+            r.a = Lay(st.rock, select(2.6, 1.6, st.rock == 3u), 1.0, tint * mix(0.78, 1.16, st.tone));
+        }
     }
-    return s;
+    return r;
 }
 
-fn shotcrete(t: Tri) -> Surface {
-    var s = sample_layer(12u, t, 1.9);
-    // 素材の黄みを抜いて、固まったばかりのセメントの灰色に寄せる
-    s.color = mix(s.color, vec3(dot(s.color, vec3(0.2126, 0.7152, 0.0722))) * vec3(1.0, 0.99, 0.95), 0.8);
-    s.color *= mix(vec3(0.5, 0.51, 0.5), vec3(0.72, 0.72, 0.7), fbm3(t.p * 1.3));
-    s.normal *= 1.5;
+// 画像を混ぜたあとの、種類ごとの仕上げ
+fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
+    var s = s0;
+    if (kind == 7u) { s.normal *= 0.6; }
+    if (kind == 9u) { s.normal *= 1.5; }
+    if (kind == 10u) { s.normal *= 0.55; s.rough = 0.72; s.ao = mix(1.0, s.ao, 0.5); }
+    if (kind == 8u) {
+        if (st.rock == 2u) { s.rough = max(s.rough, 0.55); }
+        s.color *= 1.0 - st.seam * 0.45;
+        s.ao *= 1.0 - st.seam * 0.3;
+        // 掘りたての面は明るく、古い面は苔と汚れで暗い
+        let old = 1.0 - fresh;
+        if (old > 0.01) {
+            s.color *= mix(1.0, mix(0.5, 0.95, fbm3(t.p * vec3(0.9, 0.35, 0.9))), old);
+            let moss = old * smoothstep(0.45, 0.75, fbm3(t.p * 0.7 + 40.0) + t.n.y * 0.35);
+            s.color = mix(s.color, vec3(0.05, 0.075, 0.022) * (0.6 + s.height), moss * 0.75);
+        }
+    }
     return s;
 }
 
@@ -356,6 +421,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     t.dx = dpdx(p);
     t.dy = dpdy(p);
     t.dist = distance(p, view.world_position.xyz);
+    t.v = normalize(view.world_position.xyz - p);
+    t.l = lights.directional_lights[0].direction_to_light;
+    t.deep = 1.0 - smoothstep(9.0, 20.0, t.dist);
 
     var geo = normalize(in.world_normal);
     var is_top = 1.0;
@@ -370,65 +438,87 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var w = pow(abs(geo), vec3(5.0));
     t.w = w / (w.x + w.y + w.z);
 
-    var s: Surface;
     var moisture = 0.3;
     var fresh = 1.0;
     var firm = 0.0;
+    // 描く種類と、手前のものに重ねる割合
+    var kinds = array<u32, 4>(8u, 8u, 8u, 8u);
+    var part = array<f32, 4>(1.0, 0.0, 0.0, 0.0);
+    var sharp = 0.3;
     if (is_top > 0.5) {
-        // 4つのマスのうち重みの大きい2種類をまぜる
-        let g = p.xz * CELLS_PER_M + (vec2(vnoise2(p.xz * 5.0), vnoise2(p.xz * 5.0 + 31.0)) - 0.5) * 0.9;
-        let i = vec2<i32>(floor(g));
-        let f = g - floor(g);
+        // まわりの9マスをなめらかな重みで混ぜ、重みの大きい2種類を描く。境目がマスの形にならない
+        let g = p.xz * CELLS_PER_M + (vec2(vnoise2(p.xz * 2.3), vnoise2(p.xz * 2.3 + 31.0)) - 0.5) * 1.1
+            + (vec2(vnoise2(p.xz * 9.0), vnoise2(p.xz * 9.0 + 17.0)) - 0.5) * 0.5;
+        let i = vec2<i32>(round(g));
+        let f = g - round(g);
         let m = vec2<i32>(textureDimensions(cells)) - 1;
-        var ws = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-        var ks = array<u32, 4>();
+        let wx = vec3(0.5 * (0.5 - f.x) * (0.5 - f.x), 0.75 - f.x * f.x, 0.5 * (0.5 + f.x) * (0.5 + f.x));
+        let wz = vec3(0.5 * (0.5 - f.y) * (0.5 - f.y), 0.75 - f.y * f.y, 0.5 * (0.5 + f.y) * (0.5 + f.y));
+        var sum = array<f32, 10>();
         moisture = 0.0;
         fresh = 0.0;
-        for (var k = 0; k < 4; k++) {
-            let c = textureLoad(cells, clamp(i + vec2(k & 1, k >> 1), vec2(0), m), 0);
-            ks[k] = c.r;
-            moisture += f32(c.g) / 255.0 * ws[k];
-            firm += f32(c.b) / 255.0 * ws[k];
-            fresh += f32(c.a) / 255.0 * ws[k];
+        for (var j = 0; j < 9; j++) {
+            let c = textureLoad(cells, clamp(i + vec2(j % 3 - 1, j / 3 - 1), vec2(0), m), 0);
+            let q = wx[j % 3] * wz[j / 3];
+            // 舗装は、敷いた時期で描き分ける
+            sum[select(min(c.r, 8u), 9u, c.r == 7u && c.b > 200u)] += q;
+            moisture += f32(c.g) / 255.0 * q;
+            firm += f32(c.b) / 255.0 * q;
+            fresh += f32(c.a) / 255.0 * q;
         }
-        for (var a = 0; a < 3; a++) {
-            for (var b = a + 1; b < 4; b++) {
-                if (ks[a] == ks[b]) { ws[a] += ws[b]; ws[b] = 0.0; }
-            }
+        var k0 = 0u;
+        for (var k = 1u; k < 10u; k++) { if (sum[k] > sum[k0]) { k0 = k; } }
+        var k1 = select(0u, 1u, k0 == 0u);
+        for (var k = 0u; k < 10u; k++) { if (k != k0 && sum[k] > sum[k1]) { k1 = k; } }
+        kinds[0] = select(k0, 10u, k0 == 9u);
+        kinds[1] = select(k1, 10u, k1 == 9u);
+        part[1] = sum[k1] / (sum[k0] + sum[k1]);
+        sharp = 0.22;
+    } else {
+@if(!HEIGHTMAP) {
+        kinds[1] = 3u;
+        part[1] = in.color.g;
+        kinds[2] = 9u;
+        part[2] = in.color.r;
+        kinds[3] = 10u;
+        part[3] = in.color.b;
+}
+    }
+    var st: Strata;
+    if (kinds[0] == 8u || kinds[1] == 8u) { st = strata(p); }
+    var s: Surface;
+    for (var j = 0; j < 4; j++) {
+        if (part[j] < 0.02) { continue; }
+        let r = recipe(kinds[j], p, st);
+        var one: Surface;
+        for (var i = 0; i < 2; i++) {
+            if (i == 1 && r.k < 0.02) { break; }
+            var lay = r.a;
+            if (i == 1) { lay = r.b; }
+            var q = sample_layer(lay.id, t, lay.scale);
+            q.color = mix(vec3(dot(q.color, vec3(0.2126, 0.7152, 0.0722))), q.color, lay.sat) * lay.tint;
+            if (i == 0) { one = q; } else { one = blend(one, q, r.k, r.sharp); }
         }
-        var k0 = 0;
-        for (var k = 1; k < 4; k++) { if (ws[k] > ws[k0]) { k0 = k; } }
-        var k1 = select(0, 1, k0 == 0);
-        for (var k = 0; k < 4; k++) { if (k != k0 && ws[k] > ws[k1]) { k1 = k; } }
-        s = kind_surface(ks[k0], t, fresh);
-        if (ws[k1] > 0.02) {
-            let o = kind_surface(ks[k1], t, fresh);
-            s = blend(s, o, ws[k1] / (ws[k0] + ws[k1]), 0.35);
+        one = finish(kinds[j], one, t, st, fresh);
+@if(!HEIGHTMAP) {
+        if (j == 0 && is_top <= 0.5) {
+            // 刃の跡。切った方向の細い溝を重ねる
+            let q = dot(p, vec3(0.31, 1.0, 0.17)) * 9.0 + vnoise3(p * 2.1) * 2.4;
+            let groove = sin(q * 6.283) * 0.5 + 0.5;
+            let near = 1.0 - smoothstep(12.0, 30.0, t.dist);
+            one.normal += normalize(vec3(0.31, 1.0, 0.17)) * cos(q * 6.283) * 0.09 * near * (1.0 - in.color.r);
+            one.color *= mix(1.0, 0.95 + groove * 0.07, near);
         }
+}
+        if (j == 0) { s = one; } else { s = blend(s, one, part[j], sharp); }
+    }
+    if (is_top > 0.5) {
         // 踏み固めた土は平らで、わずかに明るい
-        let track = firm * f32(ks[k0] >= 2u && ks[k0] <= 5u);
-        s.normal *= 1.0 - track * 0.55;
+        let track = firm * f32(kinds[0] >= 2u && kinds[0] <= 5u);
+        s.normal *= 1.0 - track * 0.3;
         s.color *= 1.0 + track * 0.12;
     } else {
-        s = rock_surface(t, 1.0);
 @if(!HEIGHTMAP) {
-        // 刃の跡。切った方向の細い溝を重ねる
-        let q = dot(p, vec3(0.31, 1.0, 0.17)) * 9.0 + vnoise3(p * 2.1) * 2.4;
-        let groove = sin(q * 6.283) * 0.5 + 0.5;
-        let near = 1.0 - smoothstep(12.0, 30.0, t.dist);
-        s.normal += normalize(vec3(0.31, 1.0, 0.17)) * cos(q * 6.283) * 0.09 * near * (1.0 - in.color.r);
-        s.color *= mix(1.0, 0.95 + groove * 0.07, near);
-        if (in.color.g > 0.02) {
-            var r = sample_layer(7u, t, 1.7);
-            r.color *= vec3(0.8, 0.7, 0.6);
-            s = blend(s, r, in.color.g, 0.3);
-        }
-        if (in.color.r > 0.02) { s = blend(s, shotcrete(t), in.color.r, 0.35); }
-        if (in.color.b > 0.02) {
-            var r = sample_layer(11u, t, 3.0);
-            r.color *= vec3(0.55, 0.55, 0.57);
-            s = blend(s, r, in.color.b, 0.3);
-        }
         // 湧水の筋
         let seep = smoothstep(0.6, 0.82, fbm3(vec3(p.x * 0.35, p.y * 0.05, p.z * 0.35))) * (1.0 - in.color.b);
         moisture = 0.25 + seep * 0.75;
@@ -457,6 +547,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let outside = select(1.0 - smoothstep(0.3, 4.0, height_lerp(p.xz) - p.y), 1.0, is_top > 0.5);
     let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size, outside);
     let ao = min(s.ao, mix(0.55, 1.0, s.height));
+    // 日光は粒の影でさえぎられる。まわりの空の光は残るので、真っ暗にはしない
+    let sunny = 1.0 - 0.62 * (1.0 - s.sun) * light.a * t.deep;
     // 坑内では向きのある空の光をやめ、坑口から回り込む光（無彩色）に置き換える
     let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
     pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * (1.0 - cave);
@@ -464,6 +556,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sky_in = vec3(0.86, 0.95, 1.06) * light.a * P.vol_size.w * cave;
     pbr.material.emissive = vec4((light.rgb + sky_in) * s.color * ao * 0.3183 * view.exposure, 0.0);
 
+    pbr.material.base_color = vec4(s.color * sunny, 1.0);
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
     // 照準の輪

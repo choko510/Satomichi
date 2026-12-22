@@ -25,6 +25,7 @@ mod textures;
 mod tests;
 mod ui;
 mod voxels;
+mod warm;
 mod water;
 
 use bevy::{
@@ -127,7 +128,8 @@ fn main() {
         audio::SoundPlugin,
         ui::UiPlugin,
         screen::ScreenPlugin,
-    ));
+    ))
+    .add_plugins(warm::WarmPlugin);
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -143,13 +145,14 @@ fn main() {
     }
     app.insert_resource(args)
         .add_systems(Startup, begin)
-        .add_systems(Update, ready.run_if(resource_exists::<Making>));
+        .add_systems(Update, (ready.run_if(resource_exists::<Making>), open_save.run_if(resource_added::<sim::Sim>)).chain());
     app.run();
 }
 
 /// 山と素材を、画面を止めずに別のスレッドで用意する。
 #[derive(Resource)]
-struct Making(Task<(sim::Sim, [Vec<u8>; 2])>);
+#[allow(clippy::type_complexity)]
+struct Making(Task<(sim::Sim, [Vec<u8>; 2], [Vec<u8>; 2])>);
 
 fn begin(mut commands: Commands, args: Res<Args>) {
     commands.spawn((
@@ -170,8 +173,16 @@ fn begin(mut commands: Commands, args: Res<Args>) {
             s
         };
         info!("準備 {:.1}秒 {}刻み", t.elapsed().as_secs_f32(), s.world.tick);
-        (s, textures::load_or_bake())
+        (s, textures::load_or_bake(), textures::load_foliage())
     })));
+}
+
+/// `--load`：前の保存から始める。
+fn open_save(args: Res<Args>, mut all: save::Everything, mut say: MessageWriter<player::Notice>) {
+    if args.load && let Err(e) = all.load() {
+        warn!("読み込めません：{e}");
+        say.write(player::Notice(format!("読み込めません：{e}")));
+    }
 }
 
 fn ready(
@@ -183,9 +194,11 @@ fn ready(
     mut mats: ResMut<Assets<ground::GroundMat>>,
     mut ui: ResMut<ui::Ui>,
     mut local: ResMut<player::Local>,
+    mut warm: ResMut<warm::Warm>,
 ) {
-    let Some((s, tex)) = block_on(poll_once(&mut making.0)) else { return };
+    let Some((s, tex, leaf)) = block_on(poll_once(&mut making.0)) else { return };
     commands.remove_resource::<Making>();
+    commands.insert_resource(foliage::LeafTextures(leaf));
     ground::setup(&mut commands, &s, tex, &mut images, &mut meshes, &mut mats);
     let (at, yaw) = save::spawn_point(&s);
     let mut players = vec![player::Player::new(0, at, yaw)];
@@ -207,7 +220,7 @@ fn ready(
         *local = player::Local { auto: true, id: 0, captured: true, ..default() };
         ui.page = ui::Page::Play;
     } else {
-        ui.page = ui::first_page(&args);
+        warm.next = Some(ui::first_page(&args));
     }
     if let Some(p) = placed {
         commands.insert_resource(p);

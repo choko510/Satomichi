@@ -1,6 +1,5 @@
 //! 保存と読み込み。地形は `sim_core` の保存形式、それ以外は読める文字（RON）で書く。
 
-use crate::foliage::Forest;
 use crate::machines::Machines;
 use crate::mission::Mission;
 use crate::player::{Placed, Players, Tool};
@@ -54,7 +53,6 @@ pub struct Everything<'w> {
     pub mission: ResMut<'w, Mission>,
     pub sky: ResMut<'w, Sky>,
     pub belt: ResMut<'w, Belt>,
-    pub forest: Option<ResMut<'w, Forest>>,
 }
 
 impl Everything<'_> {
@@ -95,7 +93,7 @@ impl Everything<'_> {
         let head = std::str::from_utf8(b.get(8..8 + n).ok_or_else(bad)?).map_err(|_| bad())?;
         let meta: Meta = ron::from_str(head).map_err(|e| e.to_string())?;
         let world = World::load(&b[8 + n..], (*self.sim.base).clone())?;
-        self.replace(world);
+        self.sim.swap(world);
         *self.placed = meta.placed;
         *self.mission = meta.mission;
         self.sky.hour = meta.hour;
@@ -129,7 +127,7 @@ impl Everything<'_> {
         };
         let Some(mut w) = fresh else { return };
         w.cfg = cfg;
-        self.replace(w);
+        self.sim.swap(w);
         *self.placed = Placed::new(&self.sim);
         *self.mission = Mission::default();
         self.belt.path.clear();
@@ -141,20 +139,6 @@ impl Everything<'_> {
             p.on = None;
             p.teleport(at);
             (p.yaw, p.pitch) = (yaw, 0.0);
-        }
-    }
-
-    fn replace(&mut self, mut w: World) {
-        // 前の世界で掘ったところも、描き直す
-        let old: Vec<_> = self.sim.world.voxels.blocks.keys().copied().collect();
-        let new: Vec<_> = w.voxels.blocks.keys().copied().collect();
-        w.voxels.dirty.extend(old);
-        w.voxels.dirty.extend(new);
-        w.terrain.dirty.fill(true);
-        self.sim.world = w;
-        self.sim.events.clear();
-        if let Some(f) = &mut self.forest {
-            f.revive();
         }
     }
 }

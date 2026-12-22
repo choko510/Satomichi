@@ -105,9 +105,19 @@ pub fn update_voxels(
     mats: Option<Res<GroundMaterials>>,
     mut meshes: ResMut<Assets<Mesh>>,
     cameras: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
+    mut epoch: Local<u32>,
 ) {
     let Some(mats) = mats else { return };
     let view = &mut *view;
+    // 世界が入れ替わったら、前の世界の面と穴を残さない。その回だけは一度に作り、穴が見えるのを防ぐ
+    let fresh = *epoch != sim.epoch;
+    if fresh {
+        *epoch = sim.epoch;
+        for e in std::mem::take(view).entities.into_values() {
+            commands.entity(e).despawn();
+        }
+        mask.0.clear();
+    }
     let dirty_tiles = std::mem::take(&mut sim.dirty_tiles_for_voxels);
     let dirty = std::mem::take(&mut sim.world.voxels.dirty);
     let w = &sim.world;
@@ -155,7 +165,7 @@ pub fn update_voxels(
         (Vec3::new(k[0] as f32 * 8.0 + 4.0, k[1] as f32 * 8.0 + 4.0, k[2] as f32 * 8.0 + 4.0).distance_squared(eye)
             * 4.0) as i64
     });
-    list.truncate(PER_FRAME);
+    list.truncate(if fresh { 600 } else { PER_FRAME });
     let holes = &view.holes;
     let built = ComputeTaskPool::get().scope(|s| {
         for k in &list {
