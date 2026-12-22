@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sim_core::World;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 4] = b"STM1";
+const MAGIC: &[u8; 4] = b"STM2";
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
@@ -44,7 +44,7 @@ pub fn dir() -> PathBuf {
 pub static FOR_BOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn slot() -> PathBuf {
     let bot = FOR_BOT.load(std::sync::atomic::Ordering::Relaxed);
-    dir().join(if bot { "bot.sav" } else { "satomichi.sav" })
+    dir().join(if bot { "bot2.sav" } else { "satomichi2.sav" })
 }
 
 #[derive(bevy::ecs::system::SystemParam)]

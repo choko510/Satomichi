@@ -4,6 +4,7 @@
 //! ゲーム側は [`Desk`] のつまみを毎フレーム書くだけ。
 
 use crate::cavelight::CaveLight;
+use crate::finish::{Cart, Cue, Phase, Sfx};
 use crate::machines::{Kind, Machines};
 use crate::player::{Local, Notice, Players, Site};
 use crate::sim::Sim;
@@ -39,6 +40,13 @@ enum K {
     Cave,
     Master,
     Muffle,
+    /// 台車の車輪、流し込み、塗料、突き抜ける風
+    Roll,
+    Pour,
+    Level,
+    Paint,
+    Gust,
+    Open,
     // ここから下は「回数」。増えるたびに1回鳴る
     Step,
     Crack,
@@ -47,6 +55,9 @@ enum K {
     Win,
     Click,
     Horn,
+    Clunk,
+    Pop,
+    Relay,
     Count,
 }
 #[derive(Clone)]
@@ -140,9 +151,9 @@ pub struct Synth {
     n: u64,
     rng: u32,
     phase: f32,
-    f: [Svf; 14],
-    /// 減っていく音の強さ：足音、ひび、崩落、クリック、警笛、石
-    env: [f32; 6],
+    f: [Svf; 20],
+    /// 減っていく音の強さ：足音、ひび、崩落、クリック、警笛、石、金具、型枠が外れる音、継電器
+    env: [f32; 9],
     stone: f32,
     plucks: Vec<Pluck>,
     queue: Vec<(u64, f32, f32)>,
@@ -155,6 +166,8 @@ pub struct Synth {
     higurashi: f32,
     /// 高さの変わる音の、波の位置（0〜1）：エンジンの高音、ひぐらし2匹
     turn: [f32; 3],
+    /// 型枠が外れる音の、波の位置
+    pop: f32,
 }
 
 impl Synth {
@@ -166,8 +179,8 @@ impl Synth {
             n: 0,
             rng: 0x1234_5677,
             phase: 0.0,
-            f: [Svf::default(); 14],
-            env: [0.0; 6],
+            f: [Svf::default(); 20],
+            env: [0.0; 9],
             stone: 900.0,
             plucks: vec![],
             queue: vec![],
@@ -179,6 +192,7 @@ impl Synth {
             bird_wait: 6.0,
             higurashi: 0.0,
             turn: [0.0; 3],
+            pop: 0.0,
         }
     }
     fn control(&mut self) {
@@ -223,6 +237,12 @@ impl Synth {
             i if i == K::Fall as usize => self.env[2] = 1.0,
             i if i == K::Click as usize => self.env[3] = 1.0,
             i if i == K::Horn as usize => self.env[4] = 1.0,
+            i if i == K::Clunk as usize => self.env[6] = 1.0,
+            i if i == K::Pop as usize => {
+                (self.env[7], self.pop) = (1.0, 0.0);
+                self.env[6] = 0.5;
+            }
+            i if i == K::Relay as usize => self.env[8] = 1.0,
             i if i == K::Chime as usize => {
                 let q = [(later(0.0), 587.3, 0.3), (later(0.13), 880.0, 0.3)];
                 self.queue.extend(q);
@@ -316,6 +336,46 @@ impl Synth {
             self.env[2] *= 0.99997;
             self.env[1] = self.env[1].max(self.env[2] * 0.9);
         }
+        // 台車の車輪。ゴロゴロと、継ぎ目のコトン
+        if v(K::Roll) > 0.002 {
+            let (lo, b, _) = self.f[14].run(w, 150.0 + 60.0 * osc(3.3), 0.6);
+            near += (lo * 0.7 + b * 0.45) * v(K::Roll);
+        }
+        // 流し込み。満ちるほど高くなる、とくとくという音
+        if v(K::Pour) > 0.002 {
+            let g = 0.55 + 0.45 * osc(5.3) * osc(2.1);
+            let (_, b, _) = self.f[15].run(w, 170.0 + 520.0 * v(K::Level) + 60.0 * osc(6.1), 0.16);
+            let (lo, ..) = self.f[16].run(w2, 90.0, 0.8);
+            near += (b * 0.55 * g + lo * 1.2 + 0.05 * osc(50.0)) * v(K::Pour);
+        }
+        if v(K::Paint) > 0.002 {
+            let (_, b, h) = self.f[17].run(w, 2400.0, 0.5);
+            near += (b * 0.10 + h * 0.05) * v(K::Paint) * (0.8 + 0.2 * osc(9.0));
+        }
+        if v(K::Gust) > 0.002 {
+            let (lo, b, _) = self.f[18].run(w2, 240.0 + 420.0 * v(K::Gust) + 80.0 * osc(0.7), 0.35);
+            near += (lo * 0.35 + b * 0.5) * v(K::Gust);
+        }
+        // 金具がはまる、鉄の音
+        if self.env[6] > 0.001 {
+            let e = self.env[6];
+            let ring = osc(212.0) * 0.5 + osc(387.0) * 0.32 + osc(911.0) * 0.16 * e;
+            let (_, b, _) = self.f[19].run(w * e * e, 900.0, 0.5);
+            near += (ring * e + b * 0.9) * 0.55;
+            self.env[6] *= 0.99982;
+        }
+        // 型枠が「カポッ」と外れる。空洞の音が、すっと上がる
+        if self.env[7] > 0.001 {
+            let e = self.env[7];
+            self.pop = (self.pop + (95.0 + 330.0 * (1.0 - e).powi(2)) / RATE).fract();
+            near += ((tau * self.pop).sin() * e * 1.1 + (tau * self.pop * 2.0).sin() * e * e * 0.3) * (1.0 - (1.0 - e) * 0.2);
+            self.env[7] *= 0.99965;
+        }
+        if self.env[8] > 0.001 {
+            let e = self.env[8];
+            near += (w * e * e * e * 0.35 + osc(1480.0) * e * e * 0.12 + osc(100.0) * e * 0.10) * 0.9;
+            self.env[8] *= 0.9995;
+        }
         // 水と風
         let (wl, wb, _) = self.f[10].run(w2, 900.0 + 300.0 * osc(0.31), 1.1);
         far += (wb * 0.5 + wl * 0.15) * v(K::Water);
@@ -368,7 +428,8 @@ impl Synth {
             *at = (*at + 1) % buf.len();
             wet[i & 1] += o;
         }
-        let far = far * (1.0 - cave * 0.93);
+        // 山が抜けていれば、向こう側の音も坑内に届く
+        let far = far * (1.0 - cave * (0.93 - 0.3 * v(K::Open)));
         let mut ui = 0.0;
         for p in &mut self.plucks {
             ui += p.next();
@@ -446,8 +507,9 @@ fn listen(
     sky: Res<Sky>,
     mission: Res<crate::mission::Mission>,
     cams: Query<&Transform, With<MainCamera>>,
-    mut events: MessageReader<Site>,
-    mut notes: MessageReader<Notice>,
+    (mut events, mut notes, mut cues): (MessageReader<Site>, MessageReader<Notice>, MessageReader<Cue>),
+    time: Res<Time>,
+    mut gust: bevy::prelude::Local<f32>,
     mut walked: Local2,
 ) {
     let d = &s.desk;
@@ -518,6 +580,35 @@ fn listen(
     d.set(K::Wind, 0.10 + sky.rain * 0.3);
     d.set(K::Cicada, day * (1.0 - sky.rain));
     d.set(K::Dusk, if (4.3..6.2).contains(&sky.hour) || (16.8..19.6).contains(&sky.hour) { 1.0 } else { 0.0 });
+    // 仕上げの作業
+    let form = mission.fin.form;
+    let far = crate::finish::at(&mission.fin.road, form.s).map_or(99.0, |q| q.p.distance(eye));
+    let g = 1.0 / (1.0 + (far / 9.0).powi(2));
+    d.set(K::Roll, (form.v.abs() / 2.4).min(1.0) * g * 0.8);
+    let pour = form.phase == Phase::Pour && players.0.iter().any(|p| p.push == Some(Cart::Form) && p.input.primary);
+    d.set(K::Pour, if pour { g } else { 0.0 });
+    d.set(K::Level, form.fill());
+    d.set(K::Paint, if mission.fin.painting.is_some() { 0.8 } else { 0.0 });
+    *gust *= (-time.delta_secs() * 0.28).exp();
+    for Cue(s, p) in cues.read() {
+        let near = p.distance(eye) < 60.0;
+        match s {
+            Sfx::Clunk | Sfx::Drive if near => d.hit(K::Clunk),
+            Sfx::Full if near => {
+                d.hit(K::Clunk);
+                d.hit(K::Relay);
+            }
+            Sfx::Pop if near => d.hit(K::Pop),
+            Sfx::Fit | Sfx::Relay if near => d.hit(K::Relay),
+            Sfx::Breach(_) => {
+                d.hit(K::Fall);
+                *gust = 1.0;
+            }
+            _ => {}
+        }
+    }
+    d.set(K::Gust, *gust);
+    d.set(K::Open, if mission.did(crate::mission::Stage::Through) { 1.0 } else { 0.0 });
     d.set(K::Cave, 1.0 - crate::cavelight::smooth(0.15, 0.9, cave.sample(eye).w));
     for Site(e) in events.read() {
         match e {
@@ -526,14 +617,16 @@ fn listen(
             SimEvent::Opened { .. } => {}
         }
     }
-    if mission.stage as usize != walked.1 {
-        if mission.stage as usize > walked.1 {
+    // 作業を1つ終えるたびに鳴る。バスが動き出すときは警笛も
+    let n = mission.done.len() * 2 + usize::from(mission.bus > 0.0) + mission.now * 1000;
+    if n != walked.1 {
+        if n > walked.1 && n / 1000 == walked.1 / 1000 {
             d.hit(if mission.stage == crate::mission::Stage::Done { K::Win } else { K::Chime });
-            if mission.stage == crate::mission::Stage::Bus {
+            if mission.bus > 0.0 && mission.stage == crate::mission::Stage::Bus {
                 d.hit(K::Horn);
             }
         }
-        walked.1 = mission.stage as usize;
+        walked.1 = n;
     }
     notes.clear();
 }

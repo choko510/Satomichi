@@ -29,6 +29,9 @@ struct GroundParams {
     strata: vec4<f32>,
     // 工具の照準：位置と半径
     cursor: vec4<f32>,
+    // トンネルの形の光の線：重機の位置と点灯、前の向きと届く距離
+    laser: vec4<f32>,
+    laser_dir: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> P: GroundParams;
@@ -42,7 +45,7 @@ struct GroundParams {
 @group(constants::MATERIAL_BIND_GROUP) @binding(108) var light_vol: texture_3d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var vol_samp: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(110) var holes: texture_2d<u32>;
-// 道の白線：横の距離、進んだ距離、半分の幅＋描き方×16、残り具合
+// 道の白線：横の距離、進んだ距離、端の線までの距離＋描き方×16、塗った線（1 左、2 中央、4 右）＋残り具合
 @group(constants::MATERIAL_BIND_GROUP) @binding(111) var lines: texture_2d<f32>;
 // 履帯の跡：進む向き、板の位相、中心からの横の距離、濃さ
 @group(constants::MATERIAL_BIND_GROUP) @binding(112) var tracks: texture_2d<f32>;
@@ -491,17 +494,25 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
     // 線の種類や道が変わる境目では引かない
     if (how < 0.5 || min(b.b, min(c.b, d.b)) < 16.0 || max(max(abs(a.g - b.g), abs(a.g - c.g)), abs(a.g - d.g)) > 1.5) { return s; }
     let v = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-    let half = v.b - how * 16.0;
+    let edge = v.b - how * 16.0;
+    // 塗ったかどうかは、いちばん近いマスで決める
+    let paint = textureLoad(lines, clamp(vec2<i32>(round(g)), vec2(0), m), 0).a;
+    let done = u32(floor(paint));
     // 遠くでは細い線をぼかして、ちらつきを防ぐ
     let w = 0.075;
     let fw = max(max(length(dx.xz), length(dy.xz)) * 0.6, 0.006);
     let thin = min(1.0, w / fw);
-    // 坑内（描き方3）では、側溝のふたの内側へ寄せる
-    let side = abs(abs(v.r) - (clamp(half, 1.5, 3.2) - select(0.22, 0.6, how > 2.5)));
-    var k = (1.0 - smoothstep(max(w - fw, 0.0), w + fw, side)) * mix(thin, 1.0, 0.25);
+    let side = abs(abs(v.r) - edge);
+    let sided = f32((done & select(4u, 1u, v.r < 0.0)) != 0u);
+    let mided = f32((done & 2u) != 0u);
+    // まだ引いていない所には、墨出しの細い線を点々と見せる
+    let guide = max(step(side, 0.4) * (1.0 - sided) * (1.0 - smoothstep(0.008, 0.008 + fw, side)), select(0.0, (1.0 - mided) * (1.0 - smoothstep(0.008, 0.008 + fw, abs(v.r))), how > 1.5))
+        * step(0.4, fract(v.g * 1.0)) * min(1.0, 0.012 / fw) * step(paint, 6.99);
+    s.color = mix(s.color, vec3(0.62, 0.16, 0.1), guide * 0.85);
+    var k = sided * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, side)) * mix(thin, 1.0, 0.25);
     var color = vec3(0.7, 0.7, 0.67);
     if (how > 1.5) {
-        var mid = (1.0 - smoothstep(max(w - fw, 0.0), w + fw, abs(v.r))) * mix(thin, 1.0, 0.25);
+        var mid = mided * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, abs(v.r))) * mix(thin, 1.0, 0.25);
         if (how < 2.5) {
             let t = abs(fract(v.g / 10.0) - 0.5) * 10.0;
             mid *= smoothstep(2.5 - fw, 2.5 + fw, t);
@@ -511,7 +522,7 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
         k = max(k, mid);
     }
     // 古い線は、車に踏まれてかすれる
-    let old = 1.0 - v.a;
+    let old = 1.0 - saturate(fract(paint) / 0.98);
     k *= mix(1.0, smoothstep(0.32, 0.62, fbm2(p.xz * 6.0) * 0.7 + s.height * 0.35), saturate(old * 1.9));
     s.color = mix(s.color, color * mix(1.0, 0.72, old), k * 0.93);
     s.rough = mix(s.rough, 0.55, k);
@@ -520,8 +531,16 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
 }
 
 // 覆工と法枠のコンクリート。`uv` = 進んだ距離と、床から測った長さ、`tone` = 0 覆工、0.5 監査廊、1 法枠
-fn concrete(s0: Surface, uv: vec2<f32>, tone: f32, p: vec3<f32>, near: f32) -> Surface {
+fn concrete(s0: Surface, uv: vec2<f32>, tone: f32, born: f32, p: vec3<f32>, near: f32) -> Surface {
     var s = s0;
+    // 流したばかりのコンクリートは、暗くつやがある。むらになりながら、上から乾いていく
+    var damp = 0.0;
+    if (born < -1.5) { damp = 1.0; }
+    else if (born >= 0.0 && globals.time >= born) {
+        let age = (globals.time - born) / 70.0;
+        // 大きな面ごとに、ゆっくり色が抜ける。足元ほど遅い
+        damp = 1.0 - smoothstep(-0.3, 0.3, age * 1.3 - 0.3 - 0.45 * fbm3(p * vec3(0.16, 0.1, 0.16)) - saturate(1.0 - uv.y * 0.3) * 0.2);
+    }
     if (tone > 0.75) {
         // 雨だれの黒い筋と、苔
         let streak = fbm2(vec2(p.x + p.z, p.y * 0.12) * vec2(3.4, 1.0));
@@ -529,8 +548,11 @@ fn concrete(s0: Surface, uv: vec2<f32>, tone: f32, p: vec3<f32>, near: f32) -> S
         s.color = mix(s.color, vec3(0.08, 0.1, 0.045), smoothstep(0.6, 0.85, fbm3(p * 0.55)) * 0.35);
         return s;
     }
-    if (tone > 0.25) { s.color *= 0.8; return s; }
-    s.normal *= 0.45;
+    if (tone > 0.25) { s.color *= 0.8; return soak(s, damp); }
+    s.normal *= 0.3;
+    // 型枠で打った面は、削った岩や古い壁よりずっと一様
+    let flat_ = dot(s.color, vec3(0.3, 0.6, 0.1));
+    s.color = vec3(0.41, 0.405, 0.39) * mix(1.0, clamp(flat_ / 0.36, 0.8, 1.15), 0.4);
     // 型枠1つ（10.5m）ごとの目地と、板のつなぎ目
     let j = abs(fract(uv.x / 10.5 + 0.5) - 0.5) * 10.5;
     let q = abs(fract(uv.x / 1.5 + 0.5) - 0.5) * 1.5;
@@ -540,13 +562,49 @@ fn concrete(s0: Surface, uv: vec2<f32>, tone: f32, p: vec3<f32>, near: f32) -> S
     // 板ごとのわずかな色の差、目地からの水のあと、白い析出
     s.color *= mix(0.93, 1.05, hash21(floor(vec2(uv.x / 1.5, (uv.y - 2.1) / 1.355 + 9.0) + 0.5)));
     let drip = smoothstep(1.3, 0.0, j) * smoothstep(0.42, 0.7, fbm2(vec2(uv.x * 2.7, uv.y * 0.22)));
-    s.color *= 1.0 - drip * 0.42;
-    s.color = mix(s.color, vec3(0.75, 0.74, 0.7), smoothstep(0.62, 0.8, fbm2(vec2(uv.x * 1.9 + 40.0, uv.y * 0.35))) * 0.35);
+    s.color *= 1.0 - drip * 0.2;
+    s.color = mix(s.color, vec3(0.75, 0.74, 0.7), smoothstep(0.62, 0.8, fbm2(vec2(uv.x * 1.9 + 40.0, uv.y * 0.35))) * 0.22);
     // 足元のはねた汚れと、排気の黒ずみ
     let h = min(uv.y, 2.0 * 2.1 + 3.45 * 3.1416 - uv.y);
-    s.color *= mix(0.62, 1.0, smoothstep(0.1, 1.2, h + (fbm2(uv * 2.0) - 0.5) * 0.8));
-    s.color *= mix(1.0, 0.8, smoothstep(5.0, 7.4, h));
+    s.color *= mix(0.76, 1.0, smoothstep(0.1, 1.0, h + (fbm2(uv * 2.0) - 0.5) * 0.8));
+    s.color *= mix(1.0, 0.92, smoothstep(5.0, 7.4, h));
+    return soak(s, damp);
+}
+fn soak(s0: Surface, damp: f32) -> Surface {
+    var s = s0;
+    s.color *= mix(vec3(1.0), vec3(0.5, 0.51, 0.53), damp);
+    s.rough = mix(s.rough, 0.24, damp * 0.85);
     return s;
+}
+
+// 切羽に映す、トンネルの形の光の線。壁では、削り足りない所を朱色、掘りすぎた所を青の点で知らせる。
+fn laser(p: vec3<f32>, n: vec3<f32>, fw: f32) -> vec3<f32> {
+    let f = P.laser_dir.xyz;
+    let v = p - P.laser.xyz;
+    let z = dot(v, f);
+    if (P.laser.w < 0.5 || z < -1.0 || z > P.laser_dir.w) { return vec3(0.0); }
+    let r = normalize(cross(f, vec3(0.0, 1.0, 0.0)));
+    let up = cross(r, f);
+    let x = dot(v, r);
+    let y = dot(v, up);
+    // 型枠より 35cm 外側
+    let R = 3.8;
+    let S = 2.1;
+    let d = select(abs(x) - R, length(vec2(x, y - S)) - R, y > S);
+    if (y < 0.12 || abs(d) > 2.6) { return vec3(0.0); }
+    let facing = abs(dot(n, f));
+    let fade = 1.0 - smoothstep(P.laser_dir.w * 0.6, P.laser_dir.w, z);
+    let w = max(0.016, fw * 0.9);
+    // 正面の岩に映る線と、真ん中の印
+    let line = smoothstep(w * 1.6, w * 0.5, abs(d)) + smoothstep(w * 1.6, w * 0.5, abs(x)) * step(abs(y - S), 0.35) + smoothstep(w * 1.6, w * 0.5, abs(y - S)) * step(abs(x), 0.35);
+    var c = vec3(0.12, 1.0, 0.35) * min(line, 1.0) * smoothstep(0.15, 0.4, facing) * min(1.0, 0.03 / w + 0.35);
+    // 横の壁。測った点が並ぶ
+    let round = select(y, S + atan2(y - S, abs(x)) * R, y > S);
+    let q = abs(fract(vec2(z, round) * 3.0) - 0.5) / 3.0;
+    let dot_ = smoothstep(0.034 + fw, 0.02, length(q)) * smoothstep(0.75, 0.5, facing) * min(1.0, 0.05 / (fw + 0.02));
+    c += vec3(1.0, 0.25, 0.05) * dot_ * smoothstep(-0.12, -0.3, d) * step(z, 6.0);
+    c += vec3(0.1, 0.45, 1.0) * dot_ * smoothstep(0.55, 0.85, d) * step(z, 6.0) * 0.7;
+    return c * fade;
 }
 
 @if(!PREPASS_PIPELINE && !MACRO)
@@ -689,7 +747,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let road = select(in_pave(kinds, part), 1.0, kinds[0] == 7u || kinds[0] == 10u);
     if (road > 0.5 && t.dist < 260.0) { s = paint_lines(s, p, t.dx, t.dy); }
 @if(LINING && VERTEX_UVS_A) {
-    s = concrete(s, in.uv, in.color.r, p, 1.0 - smoothstep(20.0, 45.0, t.dist));
+    s = concrete(s, in.uv, in.color.r, in.color.g, p, 1.0 - smoothstep(20.0, 45.0, t.dist));
     moisture = 0.3;
 }
 
@@ -732,6 +790,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if (P.cursor.w > 0.0) {
         out.color = vec4(out.color.rgb + vec3(1.0, 0.72, 0.3) * smoothstep(0.045, 0.015, cd) * 0.5, out.color.a);
     }
+@if(!LINING) {
+    out.color = vec4(out.color.rgb + laser(p, geo, max(length(t.dx), length(t.dy))) * 0.9, out.color.a);
+}
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
 }

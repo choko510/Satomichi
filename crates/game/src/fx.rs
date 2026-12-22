@@ -178,6 +178,8 @@ fn emit(
     belt: Res<Belt>,
     time: Res<Time>,
     mut events: MessageReader<Site>,
+    mut cues: MessageReader<crate::finish::Cue>,
+    mut gale: Local<Option<(Vec3, Vec3, f32)>>,
 ) {
     let fx = &mut *fx;
     let dt = time.delta_secs().min(0.05);
@@ -327,6 +329,61 @@ fn emit(
                 }
             }
             SimEvent::Opened { .. } => {}
+        }
+    }
+    for crate::finish::Cue(s, at) in cues.read() {
+        use crate::finish::Sfx;
+        match s {
+            Sfx::Breach(out) => {
+                // 最後の壁が崩れ、岩のかけらが外へも中へも飛ぶ
+                let d = out.dir();
+                let rock = kind_at(*at);
+                for k in 0..260 {
+                    let p = *at + fx.ball() * Vec3::new(1.9, 1.9, 1.9) + Vec3::Y * 1.9;
+                    let v = d * (fx.r() * 5.0 - 1.2) + fx.ball() * 1.6 + Vec3::Y * fx.r() * 1.2;
+                    let size = 0.05 + fx.r() * fx.r() * if k < 40 { 0.62 } else { 0.26 };
+                    fx.bit(p, v, size, rock);
+                }
+                for _ in 0..46 {
+                    let p = *at + fx.ball() * 2.2 + Vec3::Y * 1.8;
+                    let v = d * (0.6 + fx.r() * 3.2) + fx.ball() * 1.2;
+                    let (size, life) = (1.0 + fx.r(), 5.0 + fx.r() * 4.0);
+                    fx.puff(p, v, size, life, 0.42, color(rock as usize));
+                }
+                *gale = Some((*at, d, 9.0));
+            }
+            Sfx::Pop => {
+                // 型枠の縁から、細かい粉がふっと落ちる
+                for _ in 0..16 {
+                    let a = fx.r() * std::f32::consts::PI;
+                    let p = *at + Vec3::new(a.cos() * 2.6, a.sin() * 2.6 - 0.6, 0.0) + fx.ball() * 1.6;
+                    fx.puff(p, Vec3::NEG_Y * 0.4, 0.3, 2.0, 0.10, Vec3::splat(0.62));
+                }
+            }
+            Sfx::Drive => {
+                for _ in 0..7 {
+                    let v = fx.ball() * 0.7 + Vec3::Y * 0.4;
+                    fx.puff(*at, v, 0.22, 1.3, 0.14, Vec3::new(0.45, 0.4, 0.33));
+                }
+            }
+            _ => {}
+        }
+    }
+    // 抜けた穴へ、坑内の粉じんが風に吸い出される
+    if let Some((at, d, left)) = &mut *gale {
+        *left -= dt;
+        let k = (*left / 9.0).max(0.0);
+        for _ in 0..steps {
+            if fx.r() < 0.55 * k {
+                let back = fx.r() * 16.0;
+                let p = *at - *d * back + Vec3::Y * (0.6 + fx.r() * 3.8) + d.cross(Vec3::Y) * (fx.r() - 0.5) * 5.0;
+                let v = *d * (3.5 + fx.r() * 3.0) * (0.4 + 0.6 * k);
+                let (size, life) = (0.5 + fx.r() * 0.7, 2.6 + fx.r() * 2.0);
+                fx.puff(p, v, size, life, 0.16, Vec3::new(0.5, 0.47, 0.42));
+            }
+        }
+        if *left <= 0.0 {
+            *gale = None;
         }
     }
 }

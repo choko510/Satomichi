@@ -176,7 +176,7 @@ const PITCH: f32 = 3.0;
 
 fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>, mission: Res<Mission>) {
     // 貫通したら、もう伸ばさない
-    if mission.stage > Stage::Through && !belt.path.is_empty() {
+    if mission.did(Stage::Through) && !belt.path.is_empty() {
         return;
     }
     let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger) else { return };
@@ -211,7 +211,7 @@ fn belt(
 ) {
     let belt = &mut *belt;
     // 舗装が始まれば、残りの土を流し終えたところで片付ける
-    let gone = mission.stage >= Stage::Pave && sim.world.conveyor.queue == 0;
+    let gone = mission.did(Stage::Shape) && sim.world.conveyor.queue == 0;
     let outlet = sim.world.conveyor.outlet.filter(|_| !gone);
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);

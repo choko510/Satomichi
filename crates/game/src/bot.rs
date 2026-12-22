@@ -23,6 +23,9 @@ enum Step {
     Hold(f32),
     /// 壁に手が届くところまで、点へ向かって歩く
     Walk(Vec3),
+    /// 保存を別の名前で取っておく、取っておいた保存に戻す
+    Keep,
+    Kept,
     Board(Kind),
     Leave,
     Outside(bool),
@@ -33,6 +36,14 @@ enum Step {
     /// 道の形になるまで、押してならす
     Shape,
     Pave,
+    /// 坑内を歩きながら、壁と天井を吹き付ける
+    Coat,
+    /// 型枠台車を押して、壁を全部作る
+    Form,
+    /// 照明を全部付ける
+    Lamps,
+    /// 線を引く
+    Line,
     Ride,
     Hour(f32),
     Save,
@@ -65,6 +76,8 @@ pub struct Bot {
     stuck: f32,
     zone: (f32, f32),
     tidy: usize,
+    /// 歩いていて進めない秒数、横へよける残り、前の刻みの場所
+    jam: (f32, f32, Vec3),
     /// 保存したときの照合値
     saved: Option<u64>,
 }
@@ -158,13 +171,19 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         let at = |x: f32, z: f32| yard + Vec3::new(x, 0.0, z);
         s = vec![Wait(1.0), Board(Kind::Dozer), Drive(at(6.0, 6.0), false), Eye(at(-8.6, 8.6) + Vec3::Y * 1.7, at(-5.6, 5.2) + Vec3::Y * 0.3), Push(at(-1.5, 5.2)), Shot("a"), Push(at(-3.0, 5.0)), Shot("b"), Above];
         s.extend([Drive(at(-2.0, -6.0), false), Look(0.9, -0.35), Wait(0.6), Shot("c"), Wait(0.3), Above, Wait(2.5), Shot("d"), Wait(0.5)]);
+    } else if what == "line" {
+        s = vec![Load, Wait(1.0), Walk(start), Line, Shot("line"), Ride, Shot("done")];
+    } else if what == "finish" {
+        // 舗装まで終えた保存から、仕上げだけを通す
+        s = vec![Kept, Load, Wait(1.0), Walk(start), Coat, Shot("coated"), Walk(start), Form, Shot("lined"), Lamps, Shot("lit"), Walk(start), Line, Shot("line"), Ride, Shot("done")];
     } else if what == "pave" {
         s = vec![Load, Wait(1.0), Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")];
     } else if what != "dig" {
-        s.extend([Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shot("dozer"), Shape, Shot("shaped"), Drive(goal - line * 4.0, false), Drive(aside(-9.0), false), Leave, Save, Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")]);
+        s.extend([Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shot("dozer"), Shape, Shot("shaped"), Drive(goal - line * 4.0, false), Drive(aside(-9.0), false), Leave, Save, Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Keep, Walk(start), Coat, Shot("coated"), Save, Walk(start), Form, Shot("lined"), Save, Lamps, Shot("lit"), Save, Walk(start), Line, Shot("line"), Save, Ride, Shot("done")]);
     }
     let _ = a;
-    commands.insert_resource(Bot { steps: s.into(), t: 0.0, k: 0, done: false, best: 0.0, stuck: 0.0, zone: (0.0, 0.0), tidy: 0, saved: None });
+    commands.insert_resource(Bot { steps: s.into(), t: 0.0, k: 0, done: false, best: 0.0, stuck: 0.0, zone: (0.0, 0.0), tidy: 0,
+        jam: (0.0, 1.0, Vec3::ZERO), saved: None });
 }
 
 fn finish(
@@ -256,6 +275,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
     p.input.primary = false;
     p.input.secondary = false;
     p.input.run = false;
+    p.input.board = false;
     bot.t += dt;
     let mut next = false;
     let look_at = |p: &mut crate::player::Player, base: f32, at: Vec3| {
@@ -284,7 +304,9 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         Step::Walk(to) => {
             look_at(p, 0.0, to);
             p.input.go.y = 1.0;
-            next = p.pos.distance(to) < 2.0 || p.input.hit && p.input.eye.distance(p.input.aim) < 2.6 || bot.t > 30.0;
+            p.input.run = p.pos.distance(to) > 9.0;
+            let wall = p.input.hit && p.input.eye.distance(p.input.aim) < 2.6 && p.pos.distance(to) < 6.0;
+            next = p.pos.distance(to) < 2.0 || wall || bot.t > 60.0;
             if next {
                 info!("歩いた先 {:.1} 狙いまで {:.1}m", p.pos, p.input.eye.distance(p.input.aim));
             }
@@ -396,9 +418,14 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             bot.stuck += dt;
             if sim.world.tick % 1800 == 0 {
+                if bot.k == 0 && bot.t > 40.0 {
+                    bot.k = 1;
+                    let _ = std::fs::create_dir_all("shots/work");
+                    commands.spawn(Screenshot::primary_window()).observe(save_to_disk("shots/work/bot_laser.png"));
+                }
                 info!("掘進 {:.1}分 {:.0}m 横ずれ{off:.1} 高さ{:+.2} 負荷{:.2} ベルト{:.0}m³ {:.1}ms", sim.world.tick as f32 / 3600.0, s, y - road_y(mc.pose.pos), mc.load, sim.world.conveyor.queue as f32 / 1.6e6, sim.step_ms);
             }
-            next = (m.stage > Stage::Through && !buried && s > (goal - start).dot(line) - 14.0) || bot.stuck > 60.0;
+            next = (m.did(Stage::Through) && !buried && s > (goal - start).dot(line) - 14.0) || bot.stuck > 60.0;
             if bot.stuck > 60.0 {
                 warn!("掘削が止まりました {s:.0}m");
             }
@@ -423,9 +450,9 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             let lane = [0.0, 2.2, -2.2, 0.0][(bot.k / 2) % 4];
             // 真ん中を通る回は坑内から、左右にずらす回は坑口の外から押し抜く。
             // 途切れているのが集落側なら、そちらの出口をならす
-            let g = m.gap.map_or(0.0, |g| (g - start).dot(line));
+            let g = m.gap(if m.did(Stage::Shape) { Stage::Pave } else { Stage::Shape }).map_or(0.0, |g| (g - start).dot(line));
             // つながった後も、舗装機のじゃまになる山が残らないよう仕上げる
-            let tidy = m.stage > Stage::Shape;
+            let tidy = m.did(Stage::Shape);
             let zone = if g > 98.0 || tidy { (94.0, 160.0) } else { (0.0, -3.0) };
             if zone != bot.zone && (bot.k > 1 || bot.zone.1 == 0.0) {
                 (bot.zone, bot.k) = (zone, 0);
@@ -450,7 +477,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             if hit || bot.stuck > 5.0 {
                 let v: Vec<String> = (0..12).map(|k| { let q = start + line * (k as f32 * 4.0); format!("{:+.1}", sim.surface(q.x, q.z) - road_y(q)) }).collect();
-                info!("ならし {} {:.0}m {:?} 途切れ {:?} 縦断 {}", bot.k, s, m.stage, m.gap.map(|g| (g.x as i32, g.z as i32)), v.join(" "));
+                info!("ならし {} {:.0}m {:?} 途切れ {:?} 縦断 {}", bot.k, s, m.stage, m.gap(if m.did(Stage::Shape) { Stage::Pave } else { Stage::Shape }).map(|g| (g.x as i32, g.z as i32)), v.join(" "));
                 if !hit {
                     let near: Vec<String> = machines.0.iter().map(|m| format!("{:?}({:.1},{:.1})", m.kind, m.pose.pos.x, m.pose.pos.z)).collect();
                     warn!("動けない {} 狙い{:.1},{:.1} {}", machines.0[i].why(sim), to.x, to.z, near.join(" "));
@@ -492,11 +519,139 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 }
             }
             if sim.world.tick % 1200 == 0 {
-                info!("舗装 {:.0}m {:?} 途切れ {:?} {}", s, m.stage, m.gap, machines.0[i].why(sim));
+                info!("舗装 {:.0}m {:?} 途切れ {:?} {}", s, m.stage, m.gap(Stage::Pave), machines.0[i].why(sim));
             }
-            next = m.stage > Stage::Pave || bot.t > 400.0;
+            next = m.did(Stage::Pave) || bot.t > 400.0;
+        }
+        Step::Coat => {
+            // 坑口から奥へ歩きながら、ぐるりと塗る
+            let s = (p.pos - start).dot(line);
+            let end = (goal - start).dot(line) - 14.0;
+            let spin = bot.t * 2.6;
+            let side_now = spin.sin();
+            p.tool = Tool::Spray;
+            p.input.wheel = 1.0;
+            p.input.primary = s > 40.0;
+            let head = f32::atan2(-line.x, -line.z);
+            p.yaw = wrap(head + side_now * 1.25);
+            p.pitch = 0.35 + (spin * 0.5).sin() * 0.75;
+            // 頭の向きに関係なく、道の真ん中をまっすぐ進む
+            let off = (p.pos - start).dot(side);
+            let want = line * if s < 38.0 { 1.0 } else { 0.2 } - side * (off * 0.3).clamp(-0.5, 0.5);
+            let v = Quat::from_rotation_y(-p.yaw) * want;
+            p.input.go = Vec2::new(v.x, -v.z);
+            if sim.world.tick % 1200 == 0 {
+                info!("吹き付け {s:.0}m 塗れた割合{:?}", m.fin.coat.share);
+            }
+            next = m.did(Stage::Spray) || s > end || bot.t > 200.0;
+            if next {
+                info!("吹き付け {:.0}秒 割合{:?} できた{}", bot.t, m.fin.coat.share, m.did(Stage::Spray));
+            }
+        }
+        Step::Form => {
+            let f = &m.fin;
+            if p.push.is_none() {
+                match crate::finish::at(&f.road, f.form.s - crate::finish::HANDLE - 1.0) {
+                    Some(q) if p.near_cart.is_none() => {
+                        look_at(p, 0.0, q.p + Vec3::Y * 1.5);
+                        p.input.go.y = 1.0;
+                        p.input.run = p.pos.distance(q.p) > 4.0;
+                    }
+                    _ => p.input.board = p.near_cart.is_some(),
+                }
+            } else {
+                p.input.go.y = 1.0;
+                p.input.run = true;
+                p.input.primary = true;
+                p.input.pressed = f.form.phase == crate::finish::Phase::Ready;
+                if f.form.phase == crate::finish::Phase::Pour && bot.k == 0 && f.form.t > 0.5 {
+                    bot.k = 1;
+                    let _ = std::fs::create_dir_all("shots/work");
+                    commands.spawn(Screenshot::primary_window()).observe(save_to_disk("shots/work/bot_pour.png"));
+                }
+            }
+            next = m.did(Stage::Form) || bot.t > 240.0;
+            if next {
+                info!("型枠 {:.0}秒 {}区間 できた{}", bot.t, f.blocks, m.did(Stage::Form));
+                p.input.board = p.push.is_some();
+            }
+        }
+        Step::Lamps => {
+            let f = &m.fin;
+            p.tool = Tool::Fit;
+            let slots = f.slots(&f.blocks());
+            let left = slots.iter().enumerate().find(|(i, _)| !f.lamps.contains(&(*i as u32))).and_then(|(_, s)| Some((f.slot_at(*s)?.0, crate::finish::at(&f.road, s.0 - 3.0)?.p)));
+            if let Some((lamp, stand)) = left {
+                if p.pos.distance(stand) > 1.6 {
+                    look_at(p, 0.0, stand + Vec3::Y * 1.6);
+                    p.input.go.y = 1.0;
+                    p.input.run = p.pos.distance(stand) > 5.0;
+                } else {
+                    look_at(p, 0.0, lamp);
+                    p.input.primary = true;
+                }
+            }
+            next = (m.did(Stage::Lamp) && f.lit as usize >= slots.len()) || bot.t > 150.0;
+            if next {
+                info!("照明 {:.0}秒 {}個 できた{}", bot.t, f.lamps.len(), m.did(Stage::Lamp));
+            }
+        }
+        Step::Line => {
+            let f = &m.fin;
+            let lane = bot.k.min(2);
+            // 行って、帰って、また行く
+            let back = lane == 1;
+            let end = f.len();
+            match p.push {
+                None => match f.marker {
+                    Some((q, _)) if p.near_cart.is_none() => {
+                        look_at(p, 0.0, q + Vec3::Y * 1.5);
+                        p.input.go.y = 1.0;
+                        p.input.run = p.pos.distance(q) > 4.0;
+                    }
+                    _ => p.input.board = p.near_cart == Some(crate::finish::Cart::Marker) && p.near.is_none(),
+                },
+                Some(_) => {
+                    let (s, _) = crate::finish::project(&f.road, p.pos).unwrap_or((0.0, 0.0));
+                    let to = if back { s - 3.5 } else { s + 3.5 };
+                    if let Some(q) = crate::finish::at(&f.road, to) {
+                        let aim = q.p + q.right() * f.lane(lane, to);
+                        let d = aim - p.pos;
+                        p.yaw = f32::atan2(-d.x, -d.z);
+                        p.pitch = -0.35;
+                    }
+                    p.input.go.y = 1.0;
+                    p.input.run = true;
+                    p.input.primary = true;
+                    if sim.world.tick % 600 == 0 {
+                        info!("白線 {lane} 押す{:?} {s:.0}/{end:.0}m {:.1} {:.0}%", p.push, p.pos, f.painted() * 100.0);
+                    }
+                    if if back { s < 1.5 } else { s > end - 1.2 } {
+                        bot.k += 1;
+                        info!("白線 {:.0}秒 {:.0}%", bot.t, f.painted() * 100.0);
+                    }
+                }
+            }
+            // 進まなくなったら、早めにあきらめて記録に残す
+            let far = f.painted();
+            if far > bot.best {
+                (bot.best, bot.stuck) = (far, 0.0);
+            }
+            bot.stuck += dt;
+            next = m.did(Stage::Line) || bot.k > 3 || bot.stuck > 45.0;
+            if next {
+                info!("白線 {:.0}秒 {:.0}% できた{}", bot.t, f.painted() * 100.0, m.did(Stage::Line));
+                p.input.board = p.push.is_some();
+            }
         }
         Step::Save | Step::Load | Step::Restart => {}
+        Step::Keep | Step::Kept => {
+            let (a, b) = (crate::save::slot(), crate::save::slot().with_file_name("bot_paved.sav"));
+            if let Err(e) = if matches!(step, Step::Keep) { std::fs::copy(a, b) } else { std::fs::copy(b, a) } {
+                error!("{e}");
+            }
+            next = true;
+        }
         Step::Hour(h) => {
             sky.hour = h;
             p.lamp_on = h > 19.0;
@@ -504,6 +659,19 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         }
         Step::Ride => next = m.stage == Stage::Done && bot.t > 6.0 || bot.t > 120.0,
     }
+    // 歩いていて何かに引っかかったら、少し横へよける
+    if p.on.is_none() && p.input.go.length() > 0.5 {
+        let slow = (p.pos - bot.jam.2).xz().length() < 0.4 * dt;
+        bot.jam.0 = if bot.jam.0 < 0.0 { (bot.jam.0 + dt).min(0.0) } else if slow { bot.jam.0 + dt } else { 0.0 };
+        if bot.jam.0 > 0.8 && p.push != Some(crate::finish::Cart::Form) {
+            bot.jam.0 = -1.3;
+            bot.jam.1 = -bot.jam.1;
+        }
+        if bot.jam.0 < 0.0 {
+            p.input.go = Vec2::new(bot.jam.1, if bot.jam.0 < -1.0 { -0.6 } else { 0.4 });
+        }
+    }
+    bot.jam.2 = p.pos;
     if next {
         bot.steps.pop_front();
         (bot.t, bot.k, bot.best, bot.stuck, bot.zone) = (0.0, 0, 0.0, 0.0, (0.0, 0.0));

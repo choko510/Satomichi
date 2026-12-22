@@ -5,6 +5,7 @@ mod bench;
 mod bot;
 mod cavelight;
 mod demo;
+mod finish;
 mod foliage;
 mod fx;
 mod ground;

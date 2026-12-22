@@ -135,7 +135,7 @@ impl Models {
     }
 }
 
-const FILES: [&str; 9] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site"];
+const FILES: [&str; 10] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works"];
 
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);

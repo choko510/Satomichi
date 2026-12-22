@@ -4,6 +4,7 @@
 //! 記録や自動操作（撮影、計測）も [`Input`] を書くだけで動く。
 
 use crate::cavelight::smooth;
+use crate::finish::{Cart, Cue};
 use crate::ground::GroundLook;
 use crate::machines::{DT, Kind, Machines, drive, ray, wrap};
 use crate::sim::{Sim, len_g, to_g};
@@ -54,11 +55,13 @@ pub enum Tool {
     Outlet,
     /// 現場の小物を置く、動かす、消す
     Prop,
+    /// トンネルの照明を取り付ける
+    Fit,
 }
 impl Tool {
-    pub const ALL: [Tool; 5] = [Tool::Drill, Tool::Spray, Tool::Lamp, Tool::Outlet, Tool::Prop];
+    pub const ALL: [Tool; 6] = [Tool::Drill, Tool::Spray, Tool::Lamp, Tool::Outlet, Tool::Prop, Tool::Fit];
     pub fn name(self) -> &'static str {
-        ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物"][self as usize]
+        ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物", "トンネルの照明"][self as usize]
     }
 }
 
@@ -87,6 +90,11 @@ pub struct Player {
     /// 目の前にある、乗れる重機
     pub near: Option<usize>,
     pub hand: crate::yard::Hand,
+    /// 押しているもの（型枠台車、ラインマーカー）と、手の届くもの
+    pub push: Option<Cart>,
+    pub near_cart: Option<Cart>,
+    /// ラインマーカーが、道の目安の線に乗っている。道に沿って進み、縁の岩には引っかからない
+    pub guided: bool,
 }
 
 pub const EYE: f32 = 1.62;
@@ -114,12 +122,21 @@ impl Player {
             lamp_on: false,
             near: None,
             hand: default(),
+            push: None,
+            near_cart: None,
+            guided: false,
         }
     }
     pub fn teleport(&mut self, pos: Vec3) {
         self.pos = pos;
         self.prev = pos;
         self.vel = Vec3::ZERO;
+    }
+    /// 押しているものに合わせて動く。
+    pub fn shift_to(&mut self, pos: Vec3) {
+        self.walked += (pos - self.pos).with_y(0.0).length();
+        self.pos = pos;
+        self.grounded = true;
     }
     /// 刻みの途中 `t` での、目の位置と向き。
     pub fn view(&self, sim: &Sim, machines: &Machines, t: f32) -> Transform {
@@ -168,6 +185,8 @@ pub struct Local {
     pub fov: f32,
     /// 上から見る視点。見るだけで、歩いたり掘ったりはできない
     pub fly: Option<Fly>,
+    /// 切羽に、トンネルの形の光の線を映すか
+    pub laser: bool,
     /// 視点の切り替えの途中：始まりの位置と、進み（0〜1）
     pub blend: Option<(Transform, f32)>,
 }
@@ -181,7 +200,7 @@ pub struct Fly {
 }
 impl Default for Local {
     fn default() -> Self {
-        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, blend: None }
+        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, laser: true, blend: None }
     }
 }
 
@@ -255,7 +274,7 @@ impl Plugin for PlayerPlugin {
                     .run_if(resource_exists::<Sim>)
                     .run_if(|ui: Res<crate::ui::Ui>| !ui.over_title()),
             )
-            .add_systems(Update, (fly, cursor, grab).run_if(resource_exists::<Sim>));
+            .add_systems(Update, (fly, cursor, laser, grab).run_if(resource_exists::<Sim>));
     }
 }
 
@@ -265,8 +284,9 @@ pub fn steps(app: &mut App) {
         .init_resource::<Placed>()
         .add_message::<Notice>()
         .add_message::<Site>()
+        .add_message::<Cue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
@@ -322,10 +342,13 @@ fn read_input(
     p.input.turn = keys.pressed(KeyCode::KeyR);
     p.input.remove |= keys.just_pressed(KeyCode::KeyX);
     p.input.cancel |= mouse.just_pressed(MouseButton::Right);
-    for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].into_iter().zip(Tool::ALL) {
+    for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6].into_iter().zip(Tool::ALL) {
         if keys.just_pressed(key) {
             p.tool = t;
         }
+    }
+    if keys.just_pressed(KeyCode::KeyG) {
+        local.laser = !local.laser;
     }
     if keys.just_pressed(KeyCode::KeyV)
         && let Some(m) = p.on.and_then(|i| machines.0.get(i))
@@ -397,7 +420,7 @@ fn fly(mut local: ResMut<Local>, sim: Res<Sim>, keys: Res<ButtonInput<KeyCode>>,
 fn switches(sim: Res<Sim>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut notice: MessageWriter<Notice>) {
     for p in &mut players.0 {
         let i = p.input;
-        if i.board {
+        if i.board && p.push.is_none() {
             board(p, &mut machines, &sim, &mut |s| {
                 notice.write(Notice(s));
             });
@@ -478,7 +501,7 @@ fn sense(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
         p.input.look = look;
         p.input.hit = hit.is_some();
         p.input.aim = hit.unwrap_or(from + look * 9.0);
-        p.near = if p.on.is_some() {
+        p.near = if p.on.is_some() || p.push.is_some() {
             None
         } else {
             let at = |m: &crate::machines::Machine| {
@@ -507,13 +530,25 @@ fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
             p.vel = Vec3::ZERO;
             continue;
         }
+        if p.push == Some(Cart::Form) {
+            // 台車と一緒に動く（finish.rs）
+            p.vel = Vec3::ZERO;
+            continue;
+        }
         let rot = Quat::from_rotation_y(p.yaw);
         let go = p.input.go.clamp_length_max(1.0);
-        let want = rot * Vec3::new(go.x, 0.0, -go.y) * if p.input.run { 7.2 } else { 3.6 };
+        let pushing = p.push.is_some();
+        let speed = match (pushing, p.input.run) {
+            (true, false) => 2.6,
+            (true, true) => 4.6,
+            (false, false) => 3.6,
+            (false, true) => 7.2,
+        };
+        let want = rot * Vec3::new(go.x, 0.0, -go.y) * speed;
         let k = 1.0 - (-DT * if p.grounded { 11.0 } else { 2.0 }).exp();
         let flat = p.vel.with_y(0.0).lerp(want, k);
         p.vel = Vec3::new(flat.x, p.vel.y - 9.8 * DT, flat.z);
-        if p.grounded && p.input.jump {
+        if p.grounded && p.input.jump && !pushing {
             p.vel.y = 4.2;
             p.grounded = false;
         }
@@ -537,7 +572,8 @@ fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
             let up = y - p.pos.y;
             // 急な坂は登れない。低い段は乗り越える
             let slope = (sim.ground(q + step.normalize_or_zero() * 0.5 + Vec3::Y * 1.2) - y) / 0.5;
-            if up > 0.55 || (up > 0.02 && slope > 1.75) || hit_machine(q) || (!inside && stuck(&sim, q.with_y(q.y.max(y)))) {
+            let wall = up > 0.55 || (up > 0.02 && slope > 1.75) || (!inside && stuck(&sim, q.with_y(q.y.max(y))));
+            if hit_machine(q) || (wall && !p.guided) {
                 p.vel -= step / DT;
             } else {
                 p.pos = q;
@@ -570,7 +606,7 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
         p.drilling = None;
         let i = p.input;
         let mut busy = false;
-        if p.on.is_none() {
+        if p.on.is_none() && p.push.is_none() {
             let far = i.eye.distance(i.aim);
             p.radius = (p.radius + i.wheel * 0.05).clamp(0.2, 0.6);
             match p.tool {
@@ -717,11 +753,26 @@ fn camera(
     }
 }
 
+/// 掘削機に乗っている間、前の岩にトンネルの形の線を映す。
+fn laser(players: Res<Players>, machines: Res<Machines>, local: Res<Local>, time: Res<Time<Fixed>>, mut look: ResMut<GroundLook>) {
+    let on = players.0.iter().find(|p| p.id == local.id).and_then(|p| p.on).and_then(|i| machines.0.get(i)).filter(|m| m.kind == Kind::Digger && local.laser);
+    let want = on.map_or([Vec4::ZERO; 2], |m| {
+        let (pose, _) = m.seen(time.overstep_fraction());
+        let f = Quat::from_rotation_y(pose.yaw) * Vec3::NEG_Z;
+        let f = Vec3::new(f.x, m.grade, f.z).normalize();
+        [(pose.pos).extend(1.0), f.extend(22.0)]
+    });
+    if look.laser != want {
+        look.laser = want;
+    }
+}
+
 /// 道具の当たる場所を、地面に輪で示す。
 fn cursor(players: Res<Players>, yard: Option<Res<crate::yard::Yard>>, local: Res<Local>, mut look: ResMut<GroundLook>) {
     let mut c = Vec4::ZERO;
     if let Some(p) = players.0.iter().find(|p| p.id == local.id)
         && p.on.is_none()
+        && p.push.is_none()
         && local.captured
         && local.fly.is_none()
         && (p.input.hit || p.tool == Tool::Prop)
@@ -732,7 +783,7 @@ fn cursor(players: Res<Players>, yard: Option<Res<crate::yard::Yard>>, local: Re
             Tool::Spray => (p.radius + 0.6, 9.0),
             Tool::Lamp => (0.35, 6.0),
             Tool::Outlet => (1.6, 45.0),
-            Tool::Prop => (0.0, 0.0),
+            Tool::Prop | Tool::Fit => (0.0, 0.0),
         };
         if far < max {
             c = p.input.aim.extend(r);

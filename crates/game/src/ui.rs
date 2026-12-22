@@ -2,6 +2,7 @@
 
 use crate::Args;
 use crate::audio::Sound;
+use crate::finish::{Cart, Phase};
 use crate::machines::{Kind, Machines};
 use crate::mission::{Mission, Stage, markers};
 use crate::player::{Local, Notice, Players, Tool};
@@ -127,6 +128,8 @@ enum Label {
     StageNo,
     StageTitle,
     StageDetail,
+    /// 作業の一覧の1行
+    Task(u8),
     Hints,
     Name,
     Gauge,
@@ -138,6 +141,9 @@ enum Label {
 struct Bar;
 #[derive(Component)]
 struct BarFill;
+#[derive(Component)]
+struct TaskList;
+const MAX_TASKS: usize = 14;
 #[derive(Component)]
 struct Marker;
 #[derive(Component)]
@@ -510,13 +516,14 @@ fn pages(
                     ("右ボタン", "掘削機は吹き付け、ショベルは土をあける"),
                     ("ホイール", "掘る大きさ、床の勾配、刃の高さ"),
                     ("Shift", "速く動く。ブルドーザーはホイールで勾配"),
-                    ("E", "重機に乗る、降りる"),
+                    ("E", "重機に乗る、降りる。型枠台車やラインマーカーを押す、放す"),
                     ("B", "ベルトの出口を、盛土と捨て場で切り替える"),
                     ("V", "運転席と外からの視点を切り替える"),
                     ("Tab", "上から見る。W A S D と Space、Ctrl で飛び、ホイールで近づく"),
                     ("L", "灯り"),
                     ("R", "ブルドーザーの自動ならしの入と切"),
-                    ("1 2 3 4 5", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物"),
+                    ("1 〜 6", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物、トンネルの照明"),
+                    ("G", "掘削機に乗っているとき、トンネルの形の光の線を出す、消す"),
                     ("小物を持っているとき", "左 置く・つかむ　右 やめる　ホイール 種類　R 向き　X 片づける"),
                     ("F5 / H / F10 / F11", "保存 / 案内 / 画面の文字 / 全画面"),
                 ] {
@@ -622,6 +629,12 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
                     BackgroundColor(Color::srgba(0.93, 0.915, 0.875, 0.18)),
                     children![(BarFill, Node { width: percent(0), height: percent(100), ..default() }, BackgroundColor(SHU))],
                 ));
+                // 作業の一覧
+                q.spawn((TaskList, Node { flex_direction: FlexDirection::Column, row_gap: px(1), margin: UiRect::top(px(10)), ..default() })).with_children(|r| {
+                    for k in 0..MAX_TASKS {
+                        r.spawn((Label::Task(k as u8), text(b, 15.0, DIM, "")));
+                    }
+                });
             });
             // 重機や道具
             p.spawn(panel(Node {
@@ -707,13 +720,28 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
 }
 
 /// 今、向かうべきところ。
-fn target(sim: &Sim, m: &Mission) -> Option<(Vec3, &'static str)> {
+fn target(sim: &Sim, m: &Mission, eye: Vec3, busy: bool) -> Option<(Vec3, &'static str)> {
     let (a, b) = markers(sim);
+    let f = &m.fin;
+    let near = |list: &mut dyn Iterator<Item = Vec3>| list.min_by(|a, b| a.distance_squared(eye).total_cmp(&b.distance_squared(eye)));
     match m.stage {
         Stage::Portal => Some((a + Vec3::Y * 2.5, "坑口")),
         Stage::Through => Some((b + Vec3::Y * 2.5, "集落の側")),
-        Stage::Shape => m.gap.map(|g| (g + Vec3::Y * 1.0, "ここから先へ進めない")),
-        Stage::Pave => m.gap.map(|g| (g + Vec3::Y * 1.0, "舗装の先端")),
+        Stage::Shape => m.gap(Stage::Shape).map(|g| (g + Vec3::Y * 1.0, "ここから先へ進めない")),
+        Stage::Pave => m.gap(Stage::Pave).map(|g| (g + Vec3::Y * 1.0, "舗装の先端")),
+        Stage::Spray => near(&mut f.coat.spots.iter().copied()).map(|p| (p, "塗り残し")),
+        Stage::Form if !busy => crate::finish::at(&f.road, f.form.s - crate::finish::HANDLE).map(|q| (q.p + Vec3::Y * 1.3, "型枠台車")),
+        Stage::Lamp => {
+            let b = f.blocks();
+            let list = f.slots(&b);
+            near(&mut list.iter().enumerate().filter(|(i, _)| !f.lamps.contains(&(*i as u32))).filter_map(|(_, s)| f.slot_at(*s)).map(|s| s.0)).map(|p| (p, "照明の印"))
+        }
+        Stage::Line if !busy => f.marker.map(|p| (p.0 + Vec3::Y * 1.2, "ラインマーカー")),
+        Stage::Line => {
+            let n = f.ticks();
+            let mut list = (0..3).flat_map(|l| (0..n).step_by(8).filter(move |i| !f.lines[l].get(*i)).map(move |i| (l, i as f32 * crate::finish::TICK))).filter_map(|(l, s)| crate::finish::at(&f.road, s).map(|q| q.p + q.right() * f.lane(l, s)));
+            near(&mut list).filter(|p| p.distance(eye) > 5.0).map(|p| (p + Vec3::Y * 0.3, "まだ線のない所"))
+        }
         _ => None,
     }
 }
@@ -725,6 +753,7 @@ fn marker(
     cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     scale: Res<UiScale>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    (players, local): (Res<Players>, Res<Local>),
     mut marks: Query<(&mut Node, &mut Visibility), With<Marker>>,
     mut labels: Query<(&Label, &mut Text)>,
 ) {
@@ -735,7 +764,8 @@ fn marker(
         (Some(w), Some(v)) if v.x > 0.0 => w.width() / v.x,
         _ => 1.0,
     };
-    let goal = target(&sim, &m).filter(|_| ui.page == Page::Play && !ui.hidden);
+    let busy = players.0.iter().any(|p| p.id == local.id && p.push.is_some());
+    let goal = target(&sim, &m, eye, busy).filter(|_| ui.page == Page::Play && !ui.hidden);
     for (mut n, mut v) in &mut marks {
         let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p * k / scale.0);
         match at {
@@ -773,7 +803,7 @@ fn hud(
     players: Res<Players>,
     local: Res<Local>,
     (placed, yard): (Res<crate::player::Placed>, Option<Res<crate::yard::Yard>>),
-    mut labels: Query<(&Label, &mut Text)>,
+    mut labels: Query<(&Label, &mut Text, &mut TextColor, &mut Node), Without<BarFill>>,
     mut fill: Query<&mut Node, With<BarFill>>,
     mut huds: Boxes<Hud, Without<PromptBox>>,
     mut prompts: Boxes<PromptBox, (Without<Hud>, Without<HintsBox>, Without<Dot>)>,
@@ -808,7 +838,7 @@ fn hud(
                 Kind::Paver => format!("勾配　{}\n舗装の幅　{:.1} m", slope(m.grade), crate::machines::PAVE_HALF * 2.0),
             };
             let keys = match m.kind {
-                Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　L 灯り　V 視点　Tab 上から　E 降りる",
+                Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　G 光の線　L 灯り　V 視点　Tab 上から　E 降りる",
                 Kind::Shovel => "左 すくう　右 あける　V 視点　Tab 上から　E 降りる",
                 Kind::Dozer => "左 刃を下ろす　ホイール 高さ　Shift+ホイール 勾配　R 自動　E 降りる",
                 Kind::Paver => "左を押したまま前へ 舗装　V 視点　E 降りる",
@@ -829,19 +859,43 @@ fn hud(
                     };
                     h.snag.map_or(line.clone(), |s| format!("{line}\n{s}"))
                 }
+                Tool::Fit => format!("取り付けた数　{} / {}", m.fin.lamps.len(), m.fin.slots(&m.fin.blocks()).len()),
                 Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
             };
             let k = match p.tool {
-                Tool::Drill => "左 掘る　ホイール 大きさ　1〜5 道具　L 灯り　E 乗る　Tab 上から見る　H 案内を消す",
-                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜5 道具　L 灯り",
-                Tool::Lamp => "左 置く　1〜5 道具　L 灯り",
+                Tool::Drill => "左 掘る　ホイール 大きさ　1〜6 道具　L 灯り　E 乗る　Tab 上から見る　H 案内を消す",
+                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜6 道具　L 灯り",
+                Tool::Lamp => "左 置く　1〜6 道具　L 灯り",
                 Tool::Prop if p.hand.held.is_some() => "左 置く　R 向き　X 片づける　右 やめる",
-                Tool::Prop if p.hand.point.is_some() => "左 つかむ　X 片づける　ホイール 種類　1〜5 道具",
-                Tool::Prop => "左 置く　ホイール 種類　R 向き　1〜5 道具",
-                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜5 道具　L 灯り",
+                Tool::Prop if p.hand.point.is_some() => "左 つかむ　X 片づける　ホイール 種類　1〜6 道具",
+                Tool::Prop => "左 置く　ホイール 種類　R 向き　1〜6 道具",
+                Tool::Fit => "左を押したまま、天井の赤い印を指す　1〜6 道具　L 灯り",
+                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜6 道具　L 灯り",
             };
             (p.tool.name().to_string(), g, k)
         }
+    };
+    // 手で押すもの
+    let f = &m.fin;
+    let (name, gauge, keys) = match p.push {
+        Some(Cart::Form) => {
+            let n = format!("{} / {} 区間", f.blocks, f.blocks().len());
+            let (s, k) = match f.form.phase {
+                Phase::Roll if f.blocks >= f.blocks().len() => ("この先は、舗装してから".into(), "S 下がる　E 放す"),
+                Phase::Roll => ("奥へ押す".into(), "W 押す　Shift 速く　E 放す"),
+                Phase::Set => ("型枠を張り出している".into(), "E 放す"),
+                Phase::Pour => (format!("流し込み　{:.0}%", f.form.t * 100.0), "左を押し続けて、天井まで流し込む"),
+                Phase::Cure => ("固まるのを待つ".into(), "E 放す"),
+                Phase::Ready => ("固まった".into(), "左 型枠を外す"),
+            };
+            ("型枠台車".to_string(), format!("{s}\n{n}"), k)
+        }
+        Some(Cart::Marker) => (
+            "ラインマーカー".to_string(),
+            format!("{}\n引いた線　{:.0}%", f.painting.map_or("目安の赤い線に寄せる", |p| ["左の線", "真ん中の線", "右の線"][p.0]), f.painted() * 100.0),
+            "W 押す　左を押したまま 線を引く　Shift 速く　E 放す",
+        ),
+        None => (name, gauge, keys),
     };
     let fly = local.fly.is_some();
     let (name, gauge, keys) = if fly {
@@ -851,6 +905,10 @@ fn hud(
     };
     let prompt = match (p.near.filter(|_| !fly), on) {
         (Some(i), None) => format!("E　{}に乗る", machines.0[i].kind.name()),
+        (None, None) if !fly && p.near_cart.is_some() => match p.near_cart {
+            Some(Cart::Form) => "E　型枠台車を押す".into(),
+            _ => "E　ラインマーカーを押す".into(),
+        },
         _ => String::new(),
     };
     for mut v in &mut prompts {
@@ -873,11 +931,8 @@ fn hud(
                 ((tip - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0)
             })
         }
-        Stage::Shape | Stage::Pave => m.gap.map_or(0.0, |g| {
-            let (s, e) = (crate::sim::feature_point(sim.feat.start), crate::sim::feature_point(sim.feat.goal));
-            ((g - s).dot(e - s) / (e - s).length_squared()).clamp(0.0, 1.0)
-        }),
-        _ => 1.0,
+        Stage::Done => 1.0,
+        s => m.part(s, &sim),
     };
     for mut n in &mut fill {
         let w = percent(part * 100.0);
@@ -885,11 +940,29 @@ fn hud(
             n.width = w;
         }
     }
-    for (l, mut t) in &mut labels {
+    let list = m.list();
+    for (l, mut t, mut c, mut n) in &mut labels {
         let new = match l {
-            Label::StageNo => format!("峠の道　{} / {}", (m.stage as usize + 1).min(6), Stage::ALL.len()),
+            Label::StageNo => format!("峠の道　{} / {} できた", list.iter().filter(|s| m.did(**s)).count(), list.len()),
             Label::StageTitle => m.stage.title().into(),
             Label::StageDetail => m.stage.detail().into(),
+            Label::Task(k) => {
+                let row = list.get(*k as usize).filter(|_| set.hints);
+                n.display = if row.is_some() { Display::Flex } else { Display::None };
+                let Some(s) = row.copied() else { continue };
+                let (mark, tail, tint) = if m.did(s) {
+                    ("済", String::new(), Color::srgba(0.93, 0.915, 0.875, 0.42))
+                } else if let Some(why) = m.needs(s) {
+                    ("－", format!("　{why}"), Color::srgba(0.93, 0.915, 0.875, 0.3))
+                } else {
+                    let p = m.part(s, &sim);
+                    ("・", if p > 0.0 { format!("　{:.0}%", p * 100.0) } else { String::new() }, if s == m.stage { SHU } else { PAPER })
+                };
+                if c.0 != tint {
+                    c.0 = tint;
+                }
+                format!("{mark}　{}{tail}", s.short())
+            }
             Label::Hints => keys.into(),
             Label::Name => name.clone(),
             Label::Gauge => gauge.clone(),

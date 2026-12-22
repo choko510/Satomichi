@@ -76,6 +76,10 @@ pub struct GroundParams {
     pub fault: Vec4,
     pub strata: Vec4,
     pub cursor: Vec4,
+    /// 光の線：重機の位置と、点いているか
+    pub laser: Vec4,
+    /// 光の線：前の向きと、届く距離
+    pub laser_dir: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -182,6 +186,8 @@ pub struct GroundLook {
     pub rain: f32,
     /// 工具の照準（位置と半径）。半径 0 で消える
     pub cursor: Vec4,
+    /// トンネルの形の光の線（位置と点灯、向きと距離）
+    pub laser: [Vec4; 2],
     /// 坑内の光の格子の始まり
     pub vol_origin: Vec3,
     /// 空の明るさ（lux）
@@ -299,6 +305,8 @@ pub fn setup(
             ),
             strata: Vec4::new(g.dip_x as f32 / 1024.0, g.dip_z as f32 / 1024.0, gm(g.thickness), 0.0),
             cursor: Vec4::ZERO,
+            laser: Vec4::ZERO,
+            laser_dir: Vec4::ZERO,
         },
         heights: images.add(data_image(n, n, TextureFormat::R32Float, heights)),
         cells: images.add(data_image(n, n, TextureFormat::Rgba8Uint, cells)),
@@ -308,7 +316,7 @@ pub fn setup(
         layers: images.add(data_image(geology::LAYERS, 1, TextureFormat::R8Uint, g.layers.to_vec())),
         light: images.add(light),
         holes: images.add(data_image(blocks, blocks, TextureFormat::R8Uint, vec![0; blocks * blocks])),
-        lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, crate::works::LineMap::new(sim).all())),
+        lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, crate::works::LineMap::whole(sim))),
         tracks: images.add(data_image(n, n, TextureFormat::Rgba8Unorm, vec![0; n * n * 4])),
         mode: Mode::Height,
     };
@@ -614,6 +622,7 @@ fn update_params(look: Res<GroundLook>, mats: Option<Res<GroundMaterials>>, mut 
             let p = &mut a.extension.params;
             p.strata.w = look.rain;
             p.cursor = look.cursor;
+            [p.laser, p.laser_dir] = look.laser;
             p.vol_size.w = look.sky_lux;
             p.vol_origin = look.vol_origin.extend(0.4);
         }

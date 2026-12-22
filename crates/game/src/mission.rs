@@ -1,63 +1,185 @@
-//! 依頼の一周：坑口をあける → 貫く → 道の形にする → 舗装する → バスが通る。
+//! 依頼の作業の一覧。できる所から、好きな順に進められる。
 //!
 //! 道筋は決めつけない。どこを通っても、起点から終点まで「車が走れる」ことだけを調べる。
 //! 進み具合は全員で一致させるものなので、判定は整数と刻み番号だけで行う。
 
-use crate::player::Notice;
+use crate::finish::{Cart, Cue, Dir2Bits, Finish, Sfx};
+use crate::player::{Notice, Players, Site};
 use crate::props::{Models, VillageLight};
-use crate::sim::{Sim, feature_point};
+use crate::sim::{Sim, feature_point, len_g, to_g};
 use crate::sky::Sky;
 use bevy::{light::VolumetricLight, prelude::*};
 use serde::{Deserialize, Serialize};
-use sim_core::{CELL, METER, World};
+use sim_core::{CELL, EditKind, METER, Shape, SimEvent, Sink, World};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::cmp::Reverse;
 
+/// 作業。並びは、おすすめの順。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 pub enum Stage {
     #[default]
     Portal,
     Through,
     Shape,
+    Spray,
     Pave,
+    Form,
+    Lamp,
+    Line,
     Bus,
     Done,
 }
 impl Stage {
-    pub const ALL: [Stage; 6] = [Stage::Portal, Stage::Through, Stage::Shape, Stage::Pave, Stage::Bus, Stage::Done];
+    pub const TUNNEL: [Stage; 9] =
+        [Stage::Portal, Stage::Through, Stage::Shape, Stage::Spray, Stage::Pave, Stage::Form, Stage::Lamp, Stage::Line, Stage::Bus];
+    /// (見出し、一覧での短い名前、やること)
+    const fn words(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Stage::Portal => ("坑口をあける", "坑口", "掘削機に乗り、旗の立つ岩壁を掘り始める"),
+            Stage::Through => ("山を貫く", "貫通", "集落の側まで掘り抜く。光の線に沿って掘ると、きれいな形になる"),
+            Stage::Shape => ("道の形にする", "道の形", "ずりを谷に盛り、ならして、端から端まで走れる坂にする"),
+            Stage::Spray => ("岩肌を吹き付ける", "吹き付け", "坑内の壁と天井を、灰色に塗りつぶす"),
+            Stage::Pave => ("舗装する", "舗装", "舗装機で、起点から集落の道までつなぐ"),
+            Stage::Form => ("壁を作る", "型枠", "型枠台車を押し、コンクリートを流して外す"),
+            Stage::Lamp => ("照明を付ける", "照明", "天井の赤い印に、照明を取り付ける（6キー）"),
+            Stage::Line => ("白線を引く", "白線", "ラインマーカーを押して、道の両端と真ん中に線を引く"),
+            Stage::Bus => ("一番バスを迎える", "開通", "峠の向こうから、最初のバスがやって来る"),
+            Stage::Done => ("開通", "開通", "道がつながった。このまま好きに掘ってもいい"),
+        }
+    }
     pub fn title(self) -> &'static str {
-        ["坑口をあける", "山を貫く", "道の形にする", "舗装する", "一番バスを迎える", "開通"][self as usize]
+        self.words().0
+    }
+    pub fn short(self) -> &'static str {
+        self.words().1
     }
     pub fn detail(self) -> &'static str {
-        [
-            "掘削機に乗り、旗の立つ岩壁を掘り始める",
-            "集落の側まで掘り抜く。もろい岩は吹き付けで支える",
-            "ずりを谷に盛り、ならして、端から端まで走れる坂にする",
-            "舗装機で、起点から集落の道までつなぐ",
-            "峠の向こうから、最初のバスがやって来る",
-            "道がつながった。このまま好きに掘ってもいい",
-        ][self as usize]
+        self.words().2
+    }
+    /// これより先に終えておく作業。
+    fn after(self) -> &'static [Stage] {
+        match self {
+            Stage::Through => &[Stage::Portal],
+            Stage::Shape | Stage::Spray | Stage::Pave => &[Stage::Through],
+            _ => &[],
+        }
     }
 }
 
-#[derive(Resource, Default, Clone, Serialize, Deserialize)]
-pub struct Mission {
+/// 1つの場所の依頼。
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Job {
+    /// 今のおすすめの作業。ほかの作業も、できる所から進めてよい
     pub stage: Stage,
-    /// 開通した道筋（m）
+    pub done: BTreeSet<Stage>,
+    /// 走れるようになった道筋（m）
     pub route: Vec<Vec3>,
-    /// 貫通した2つの口
+    /// 坑口。はじめに開いた口と、貫通した口
     pub mouths: Vec<Vec3>,
-    /// 道が途切れているところ
+    pub fin: Finish,
+    /// 道が途切れているところ（走れるか、舗装できているか）
     #[serde(skip)]
-    pub gap: Option<Vec3>,
+    pub gaps: [Option<Vec3>; 2],
     #[serde(skip)]
-    search: Option<Search>,
+    search: [Option<Search>; 2],
     #[serde(skip)]
-    wait: u32,
+    wait: [u32; 2],
+    /// 貫通を調べる予約
+    #[serde(skip)]
+    opened: Option<u32>,
     /// バスが走った距離
     pub bus: f32,
     /// この依頼にかかった刻み
     pub ticks: u32,
+}
+impl Job {
+    pub fn list(&self) -> &'static [Stage] {
+        &Stage::TUNNEL
+    }
+    pub fn did(&self, s: Stage) -> bool {
+        self.done.contains(&s)
+    }
+    /// 今できる作業か。
+    pub fn can(&self, s: Stage) -> bool {
+        !self.did(s)
+            && s.after().iter().all(|a| self.did(*a))
+            && match s {
+                Stage::Form => !self.fin.blocks().is_empty(),
+                Stage::Lamp => self.fin.blocks > 0,
+                Stage::Line => self.fin.len() > 6.0,
+                Stage::Bus => self.list().iter().all(|a| *a == Stage::Bus || self.did(*a)),
+                _ => true,
+            }
+    }
+    /// できていない理由。一覧に出す。
+    pub fn needs(&self, s: Stage) -> Option<&'static str> {
+        if self.did(s) || self.can(s) {
+            return None;
+        }
+        Some(match s {
+            Stage::Through => "坑口の後",
+            Stage::Shape | Stage::Spray | Stage::Pave => "貫通の後",
+            Stage::Form | Stage::Line => "舗装した所から",
+            Stage::Lamp => "壁ができた所から",
+            _ => "全部の後",
+        })
+    }
+    /// 途切れている所。
+    pub fn gap(&self, s: Stage) -> Option<Vec3> {
+        self.gaps[usize::from(s == Stage::Pave)]
+    }
+    /// 進み具合（0〜1）。
+    pub fn part(&self, s: Stage, sim: &Sim) -> f32 {
+        if self.did(s) {
+            return 1.0;
+        }
+        let f = &self.fin;
+        match s {
+            Stage::Shape | Stage::Pave => self.gap(s).map_or(0.0, |g| {
+                let (a, b) = (feature_point(sim.feat.start), feature_point(sim.feat.goal));
+                ((g - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 0.99)
+            }),
+            Stage::Spray => (f.coat.share.unwrap_or(0.0) / crate::finish::ENOUGH).min(0.99),
+            Stage::Form => f.blocks as f32 / f.blocks().len().max(1) as f32 * if f.whole { 1.0 } else { 0.5 },
+            Stage::Lamp => f.lamps.len() as f32 / f.slots(&f.blocks()).len().max(1) as f32 * if f.whole { 1.0 } else { 0.5 },
+            Stage::Line => (f.painted() / crate::finish::ENOUGH).min(0.99) * if f.whole { 1.0 } else { 0.5 },
+            _ => 0.0,
+        }
+    }
+    fn finish(&mut self, s: Stage, say: &mut MessageWriter<Notice>) {
+        if self.done.insert(s) {
+            say.write(Notice(format!("{}：できた", s.title())));
+        }
+        self.refresh();
+    }
+    /// おすすめの作業を決め直す。
+    pub fn refresh(&mut self) {
+        let left = |s: &&Stage| !self.did(**s);
+        self.stage = self.list().iter().filter(left).find(|s| self.can(**s)).or(self.list().iter().find(left)).copied().unwrap_or(Stage::Done);
+    }
+}
+
+/// すべての場所の依頼。`now` は、今いる場所の番号で、その依頼の中身は直接読み書きできる。
+#[derive(Resource, Clone, Serialize, Deserialize)]
+pub struct Mission {
+    pub jobs: Vec<Job>,
+    pub now: usize,
+}
+impl Default for Mission {
+    fn default() -> Self {
+        Self { jobs: vec![Job::default()], now: 0 }
+    }
+}
+impl std::ops::Deref for Mission {
+    type Target = Job;
+    fn deref(&self) -> &Job {
+        &self.jobs[self.now]
+    }
+}
+impl std::ops::DerefMut for Mission {
+    fn deref_mut(&mut self) -> &mut Job {
+        &mut self.jobs[self.now]
+    }
 }
 
 /// 1m 間隔の点をたどる、少しずつ進める道探し。
@@ -169,6 +291,16 @@ impl Search {
         let (dx, dz) = ((n.x as i32 - self.goal[0]).unsigned_abs(), (n.z as i32 - self.goal[1]).unsigned_abs());
         10 * dx.max(dz) + 4 * dx.min(dz)
     }
+    /// 起点から `k` までの道筋。
+    fn trace(&self, mut k: Node) -> Vec<Vec3> {
+        let mut out = vec![k.pos()];
+        while let Some((p, _)) = self.from.get(&k).filter(|(p, _)| *p != k) {
+            out.push(p.pos());
+            k = *p;
+        }
+        out.reverse();
+        out
+    }
     /// `n` 点だけ進める。終わったら、道筋（なければ空）を返す。
     fn run(&mut self, w: &World, n: usize) -> Option<Vec<Vec3>> {
         for _ in 0..n {
@@ -181,14 +313,7 @@ impl Search {
                 self.best = (left, at);
             }
             if left <= 20 {
-                let mut out = vec![at];
-                let mut k = at;
-                while let Some((p, _)) = self.from.get(&k).filter(|(p, _)| *p != k) {
-                    out.push(*p);
-                    k = *p;
-                }
-                out.reverse();
-                return Some(out.into_iter().map(|n| n.pos()).collect());
+                return Some(self.trace(at));
             }
             for (dx, dz, d) in [(1, 0, 10), (-1, 0, 10), (0, 1, 10), (0, -1, 10), (1, 1, 14), (1, -1, 14), (-1, 1, 14), (-1, -1, 14)] {
                 let (x, z) = (at.x + dx, at.z + dz);
@@ -279,6 +404,8 @@ impl Plugin for MissionPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Mission>()
             .init_resource::<VillageLight>()
+            .init_resource::<crate::finish::Shown>()
+            .add_message::<Cue>()
             .add_systems(FixedPostUpdate, progress.run_if(resource_exists::<Sim>))
             .add_systems(
                 Update,
@@ -287,62 +414,124 @@ impl Plugin for MissionPlugin {
     }
 }
 
-fn progress(sim: Res<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter<Notice>, time: Res<Time>) {
-    let w = &sim.world;
+#[allow(clippy::too_many_arguments)]
+fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter<Notice>, mut cue: MessageWriter<Cue>, mut site: MessageReader<Site>, players: Res<Players>, time: Res<Time>) {
     if sim.paused {
+        site.clear();
         return;
     }
-    let mut next = |m: &mut Mission, s: Stage| {
-        say.write(Notice(format!("{}：できた", m.stage.title())));
-        m.stage = s;
-        m.search = None;
-        m.gap = None;
-        m.wait = 60;
-    };
-    if m.stage < Stage::Bus {
+    let tick = sim.world.tick;
+    let m: &mut Job = &mut m;
+    if !m.did(Stage::Bus) && m.stage != Stage::Bus {
         m.ticks += 1;
     }
-    match m.stage {
-        Stage::Portal | Stage::Through if w.tick.is_multiple_of(90) => {
-            let (n, mouths) = cavity(w);
-            if m.stage == Stage::Portal && n >= 90 && !mouths.is_empty() {
-                next(&mut m, Stage::Through);
-            }
-            let far = mouths.iter().any(|a| mouths.iter().any(|b| a.distance(*b) > 20.0));
-            if far && n > 300 {
-                m.mouths = mouths;
-                next(&mut m, Stage::Shape);
-            }
+    // 穴が外へ抜けたら、すぐに調べる
+    if site.read().any(|Site(e)| matches!(e, SimEvent::Opened { .. })) {
+        m.opened.get_or_insert(tick + 4);
+    }
+    if !m.did(Stage::Through) && (tick.is_multiple_of(90) || m.opened.is_some_and(|t| t <= tick)) {
+        m.opened = None;
+        let (n, mouths) = cavity(&sim.world);
+        if !m.did(Stage::Portal) && n >= 90 && !mouths.is_empty() {
+            m.mouths = mouths.clone();
+            m.finish(Stage::Portal, &mut say);
         }
-        Stage::Shape | Stage::Pave => {
-            if m.wait > 0 {
-                m.wait -= 1;
-                return;
-            }
-            let paved = m.stage == Stage::Pave;
-            let Some(mut s) = m.search.take().or_else(|| Search::new(&sim, paved)) else {
-                m.wait = 60;
-                return;
-            };
-            match s.run(w, 700) {
-                None => m.search = Some(s),
-                Some(p) if p.is_empty() => {
-                    m.gap = Some(s.best.1.pos());
-                    m.wait = 90;
-                }
-                Some(p) => {
-                    m.route = p;
-                    if paved {
-                        m.bus = 0.0;
-                    }
-                    next(&mut m, if paved { Stage::Bus } else { Stage::Pave });
+        let far = mouths.iter().any(|a| mouths.iter().any(|b| a.distance(*b) > 20.0));
+        if far && n > 300 {
+            // 新しく開いた口：はじめの口から、いちばん遠いもの
+            let old = m.mouths.first().copied().unwrap_or(mouths[0]);
+            if let Some(new) = mouths.iter().copied().max_by(|a, b| a.distance(old).total_cmp(&b.distance(old))) {
+                let out = Dir2Bits::new(new - old);
+                cue.write(Cue(Sfx::Breach(out), new));
+                // 薄く残った最後の壁が、ひと息に崩れ落ちる
+                for (up, r) in [(1.4, 1.9), (2.6, 1.5)] {
+                    let at = new + Vec3::Y * up;
+                    sim.push(0, 202, EditKind::Dig { shape: Shape::sphere(to_g(at), len_g(r)), power: 20_000, sink: Sink::Ground });
                 }
             }
+            m.mouths = mouths;
+            m.finish(Stage::Through, &mut say);
         }
-        Stage::Bus => {
+    }
+    if !m.did(Stage::Through) {
+        return;
+    }
+    // 走れる道と、舗装した道を、交互に少しずつ探す
+    let k = (tick % 2) as usize;
+    if !m.did([Stage::Shape, Stage::Pave][k]) {
+        look(&sim, m, k, &mut say);
+    }
+    if !m.did(Stage::Spray) {
+        let route = if m.route.is_empty() { vec![] } else { m.route.clone() };
+        crate::finish::inspect(&mut sim, &mut m.fin, &route, false);
+        if m.fin.coat.share.is_some_and(|s| s >= crate::finish::ENOUGH) {
+            m.finish(Stage::Spray, &mut say);
+        }
+    } else if !m.did(Stage::Bus) && m.fin.coat.share.is_none_or(|s| s < 0.995) {
+        // 塗り残しは、ひとりでに仕上がる
+        let route = m.route.clone();
+        crate::finish::inspect(&mut sim, &mut m.fin, &route, true);
+    }
+    if m.fin.whole {
+        let n = m.fin.blocks().len();
+        if !m.did(Stage::Form) && m.fin.blocks >= n {
+            m.finish(Stage::Form, &mut say);
+        }
+        if !m.did(Stage::Lamp) && m.did(Stage::Form) && m.fin.lamps.len() >= m.fin.slots(&m.fin.blocks()).len() {
+            m.finish(Stage::Lamp, &mut say);
+        }
+        if !m.did(Stage::Line) && m.fin.painted() >= crate::finish::ENOUGH {
+            m.finish(Stage::Line, &mut say);
+        }
+    }
+    let was = m.stage;
+    m.refresh();
+    if m.stage == Stage::Bus {
+        // 照明が灯り終わり、押していたものを放してから、バスが来る
+        let lit = m.fin.lit as usize >= m.fin.slots(&m.fin.blocks()).len();
+        let busy = players.0.iter().any(|p| p.push == Some(Cart::Marker));
+        if was == Stage::Bus && (m.bus > 0.0 || lit && !busy) {
             m.bus += bus_speed(m.bus) * time.delta_secs();
         }
-        _ => {}
+    }
+}
+
+/// 道探しを進める。`k` = 0 は走れるか、1 は舗装できているか。
+fn look(sim: &Sim, m: &mut Job, k: usize, say: &mut MessageWriter<Notice>) {
+    if m.wait[k] > 0 {
+        m.wait[k] -= 1;
+        return;
+    }
+    let paved = k == 1;
+    let Some(mut s) = m.search[k].take().or_else(|| Search::new(sim, paved)) else {
+        m.wait[k] = 30;
+        return;
+    };
+    match s.run(&sim.world, 1000) {
+        None => m.search[k] = Some(s),
+        Some(p) if p.is_empty() => {
+            m.gaps[k] = Some(s.best.1.pos());
+            m.wait[k] = 45;
+            if paved {
+                // 途中まででも、そこまでの道の形は決まる
+                let mut road = crate::works::centre(sim, &s.trace(s.best.1));
+                road.truncate(road.len().saturating_sub(2));
+                m.fin.grow(road, false);
+            }
+        }
+        Some(p) => {
+            m.gaps[k] = None;
+            if paved {
+                m.fin.grow(crate::works::centre(sim, &p), true);
+                m.route = p;
+                m.bus = 0.0;
+                m.finish(Stage::Shape, say);
+                m.finish(Stage::Pave, say);
+            } else {
+                m.route = p;
+                m.finish(Stage::Shape, say);
+            }
+        }
     }
 }
 
@@ -408,7 +597,7 @@ fn bus(
     mut parts: Query<&mut Transform, Without<Bus>>,
     mut say: MessageWriter<Notice>,
 ) {
-    if m.stage < Stage::Bus {
+    if m.bus <= 0.0 && m.stage != Stage::Done {
         for (e, ..) in &buses {
             commands.entity(e).despawn();
         }
@@ -473,7 +662,8 @@ fn bus(
             }
         }
         if m.stage == Stage::Bus && s >= last {
-            m.stage = Stage::Done;
+            m.done.insert(Stage::Bus);
+            m.refresh();
             say.write(Notice("開通。集落に、明かりがともりました".into()));
         }
     }
