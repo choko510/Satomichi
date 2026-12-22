@@ -1,0 +1,358 @@
+//! モデルの読み込みと、里に置くもの（家、電柱、ガードレールなど）。
+
+use crate::ground::{GroundLook, GroundMaterials, Uploads};
+use crate::sim::Sim;
+use crate::sky::{Sky, sun_direction};
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::visibility::VisibilityRange,
+    gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode},
+    light::NotShadowCaster,
+    pbr::{ExtendedMaterial, MaterialExtension},
+    prelude::*,
+    render::render_resource::*,
+    shader::ShaderRef,
+};
+use sim_core::{METER, METER_G};
+use std::collections::BTreeMap;
+
+pub type PropMat = ExtendedMaterial<StandardMaterial, PropExt>;
+
+#[derive(ShaderType, Clone, Debug, Default)]
+pub struct PropParams {
+    kind: Vec4,
+    base: Vec4,
+}
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub struct PropExt {
+    #[uniform(100)]
+    params: PropParams,
+    #[texture(101, dimension = "3d")]
+    #[sampler(102)]
+    light: Handle<Image>,
+    #[texture(103, sample_type = "float", filterable = false)]
+    info: Handle<Image>,
+}
+impl MaterialExtension for PropExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/prop.wesl".into()
+    }
+}
+
+/// モデルの1部品。
+struct PartDef {
+    name: String,
+    parent: Option<usize>,
+    at: Transform,
+    prims: Vec<(Handle<Mesh>, Handle<PropMat>, bool)>,
+    extras: Option<String>,
+}
+
+/// 読み込んだモデル。名前（glb の中の根の名前）で呼び出す。
+#[derive(Resource, Default)]
+pub struct Models {
+    defs: BTreeMap<String, Vec<PartDef>>,
+}
+
+/// 部品の名前 → エンティティ。
+#[derive(Component, Default, Clone)]
+pub struct Parts(pub BTreeMap<String, Entity>);
+
+impl Models {
+    /// モデルを置く。根のエンティティを返し、部品の一覧は [`Parts`] に入る。
+    pub fn spawn(&self, commands: &mut Commands, name: &str, at: Transform) -> Entity {
+        let def = &self.defs.get(name).unwrap_or_else(|| panic!("モデル {name} がない"));
+        let mut parts = Parts::default();
+        let mut ids: Vec<Entity> = Vec::new();
+        for (i, p) in def.iter().enumerate() {
+            let e = commands.spawn((if i == 0 { at } else { p.at }, Visibility::Inherited)).id();
+            for (mesh, mat, glass) in &p.prims {
+                let k = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), ChildOf(e))).id();
+                if *glass {
+                    commands.entity(k).insert(NotShadowCaster);
+                }
+            }
+            if let Some(q) = p.parent {
+                commands.entity(e).insert(ChildOf(ids[q]));
+            }
+            ids.push(e);
+            parts.0.insert(p.name.clone(), e);
+        }
+        commands.entity(ids[0]).insert(parts);
+        ids[0]
+    }
+    /// 1つのメッシュと素材だけを取り出す（たくさん並べるもの用）。
+    pub fn mesh(&self, name: &str) -> (Handle<Mesh>, Handle<PropMat>) {
+        let p = &self.defs[name][0].prims[0];
+        (p.0.clone(), p.1.clone())
+    }
+    /// 部品の位置（根からの相対）。
+    pub fn point(&self, model: &str, part: &str) -> Transform {
+        let def = &self.defs[model];
+        let mut i = def.iter().position(|p| p.name == part);
+        let mut t = Transform::default();
+        while let Some(k) = i {
+            if k == 0 {
+                break;
+            }
+            t = def[k].at * t;
+            i = def[k].parent;
+        }
+        t
+    }
+    /// 部品の、親に対する位置。
+    pub fn local(&self, model: &str, part: &str) -> Vec3 {
+        self.defs[model].iter().find(|p| p.name == part).map_or(Vec3::ZERO, |p| p.at.translation)
+    }
+    pub fn names(&self, model: &str) -> impl Iterator<Item = &str> {
+        self.defs[model].iter().map(|p| p.name.as_str())
+    }
+    /// 灯りの向き（モデルに書いてある）。
+    pub fn aim(&self, model: &str, part: &str) -> Vec3 {
+        let e = self.defs[model].iter().find(|p| p.name == part).and_then(|p| p.extras.as_deref()).unwrap_or("");
+        let v: Vec<f32> = e
+            .split(['[', ']', ','])
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        // Blender の向き（y 前、z 上）から直す
+        if let [x, y, z] = v[..] { Vec3::new(x, z, -y).normalize() } else { Vec3::NEG_Z }
+    }
+}
+
+const FILES: [&str; 8] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props"];
+
+#[derive(Resource)]
+struct Loading(Vec<Handle<Gltf>>);
+
+/// 光の格子の位置などを、全部の素材に一度に渡すための小さなテクスチャ。
+#[derive(Resource)]
+struct Info(Handle<Image>);
+
+pub struct PropsPlugin;
+impl Plugin for PropsPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(MaterialPlugin::<PropMat>::default())
+            .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| {
+                c.insert_resource(Loading(FILES.map(|f| a.load(format!("models/{f}.glb"))).to_vec()))
+            })
+            .add_systems(
+                Update,
+                (load.run_if(not(resource_exists::<Models>)), village.run_if(resource_added::<Models>), send_info).chain(),
+            );
+    }
+}
+
+fn load(
+    mut commands: Commands,
+    files: Res<Loading>,
+    gltfs: Res<Assets<Gltf>>,
+    nodes: Res<Assets<GltfNode>>,
+    gmeshes: Res<Assets<GltfMesh>>,
+    gmats: Res<Assets<GltfMaterial>>,
+    mut mats: ResMut<Assets<PropMat>>,
+    mut images: ResMut<Assets<Image>>,
+    ground: Option<Res<GroundMaterials>>,
+    server: Res<AssetServer>,
+) {
+    let Some(ground) = ground else { return };
+    if !files.0.iter().all(|f| server.is_loaded_with_dependencies(f)) {
+        return;
+    }
+    let info = images.add(Image::new_fill(
+        Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0; 16],
+        TextureFormat::Rgba32Float,
+        RenderAssetUsages::RENDER_WORLD,
+    ));
+    let mut out = Models::default();
+    for (f, file) in files.0.iter().zip(FILES) {
+        let g = gltfs.get(f).expect("モデル");
+        let machine = matches!(file, "digger" | "shovel" | "dozer" | "paver" | "track_shoe");
+        let table: BTreeMap<&str, Handle<PropMat>> = g
+            .named_materials
+            .iter()
+            .map(|(n, h)| {
+                let m = gmats.get(h).expect("素材");
+                let kind = match n.trim_start_matches("sm_") {
+                    "window" => 1.0,
+                    "lamp" | "screen" => 2.0,
+                    "glass" => 3.0,
+                    "red" => 4.0,
+                    _ => 0.0,
+                };
+                let glass = kind == 3.0;
+                let mat = PropMat {
+                    base: StandardMaterial {
+                        base_color: m.base_color,
+                        perceptual_roughness: m.perceptual_roughness,
+                        metallic: m.metallic,
+                        alpha_mode: if glass { AlphaMode::Blend } else { AlphaMode::Opaque },
+                        cull_mode: if glass { None } else { Some(Face::Back) },
+                        ..default()
+                    },
+                    extension: PropExt {
+                        params: PropParams {
+                            kind: Vec4::new(kind, if machine { 1.0 } else { 0.45 }, if machine { 1.0 } else { 0.25 }, 0.0),
+                            base: m.base_color.to_linear().to_vec4(),
+                        },
+                        light: ground.light.clone(),
+                        info: info.clone(),
+                    },
+                };
+                (&**n, mats.add(mat))
+            })
+            .collect();
+        let name_of = |h: &Handle<GltfMaterial>| g.named_materials.iter().find(|(_, v)| *v == h).map(|(n, _)| &**n);
+        // 親子をたどって、根から順に並べる
+        let child: Vec<_> = nodes_of(g, &nodes).iter().flat_map(|n| n.1.children.iter().map(|c| c.id())).collect();
+        for (h, n) in nodes_of(g, &nodes) {
+            if child.contains(&h) {
+                continue;
+            }
+            let mut list = Vec::new();
+            let mut stack = vec![(n, None)];
+            while let Some((n, parent)) = stack.pop() {
+                let prims = n
+                    .mesh
+                    .as_ref()
+                    .and_then(|m| gmeshes.get(m))
+                    .map(|m| {
+                        m.primitives
+                            .iter()
+                            .map(|p| {
+                                let k = p.material.as_ref().and_then(name_of).unwrap_or("");
+                                (p.mesh.clone(), table[k].clone(), k.ends_with("glass"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let i = list.len();
+                list.push(PartDef {
+                    // Blender が付ける .001 は取る
+                    name: n.name.split('.').next().unwrap_or("").into(),
+                    parent,
+                    at: n.transform,
+                    prims,
+                    extras: n.extras.as_ref().map(|e| e.value.clone()),
+                });
+                stack.extend(n.children.iter().filter_map(|c| nodes.get(c)).map(|c| (c, Some(i))));
+            }
+            out.defs.insert(list[0].name.clone(), list);
+        }
+    }
+    commands.insert_resource(Info(info));
+    commands.insert_resource(out);
+    commands.remove_resource::<Loading>();
+}
+
+fn nodes_of<'a>(g: &Gltf, nodes: &'a Assets<GltfNode>) -> Vec<(AssetId<GltfNode>, &'a GltfNode)> {
+    g.nodes.iter().filter_map(|h| Some((h.id(), nodes.get(h)?))).collect()
+}
+
+/// 窓の明かりなどの、里の様子。
+#[derive(Resource, Default)]
+pub struct VillageLight {
+    /// 灯っている窓の割合の上限（開通すると増える）
+    pub life: f32,
+}
+
+fn send_info(
+    info: Option<Res<Info>>,
+    look: Res<GroundLook>,
+    sky: Res<Sky>,
+    life: Option<Res<VillageLight>>,
+    mut up: ResMut<Uploads>,
+    mut last: Local<[f32; 8]>,
+) {
+    let Some(info) = info else { return };
+    let dusk = 1.0 - crate::cavelight::smooth(0.0, 0.16, sun_direction(sky.hour).y);
+    let o = look.vol_origin;
+    let v = [o.x, o.y, o.z, look.sky_lux, dusk * life.map_or(0.35, |l| l.life), look.rain, 0.0, 0.0];
+    if *last != v {
+        *last = v;
+        up.push(&info.0, [0; 3], [2, 1, 1], 32, v.iter().flat_map(|f| f.to_le_bytes()).collect());
+    }
+}
+
+/// 里の建物と、道沿いの小物を置く。
+fn village(mut commands: Commands, models: Res<Models>, sim: Option<Res<Sim>>) {
+    let Some(sim) = sim else { return };
+    let m = |v: i64| v as f32 / METER_G as f32;
+    let at = |x: f32, z: f32, yaw: f32| Transform::from_xyz(x, sim.surface(x, z), z).with_rotation(Quat::from_rotation_y(yaw));
+    let far = |e: Entity, c: &mut Commands, d: f32| {
+        c.entity(e).insert(VisibilityRange { start_margin: 0.0..0.0, end_margin: d - 10.0..d, use_aabb: false });
+    };
+    let _ = far;
+    for h in &sim.feat.houses {
+        let (x, z) = (h.x as f32 / METER_G as f32, h.z as f32 / METER_G as f32);
+        let yaw = h.yaw as f32 / 256.0 * std::f32::consts::TAU;
+        models.spawn(&mut commands, &format!("house_{}", h.kind), at(x, z, yaw));
+        let f = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        let r = f.cross(Vec3::Y);
+        if h.kind != 2 && (h.x / 1024) % 2 == 0 {
+            let p = Vec3::new(x, 0.0, z) + f * 7.6 + r * 3.4;
+            models.spawn(&mut commands, "kei", at(p.x, p.z, yaw + 1.3));
+        }
+    }
+    let road = |i: usize| -> Vec<Vec3> {
+        sim.feat.roads[i].points.iter().map(|p| Vec3::new(m(p[0]), p[2] as f32 / METER as f32, m(p[1]))).collect()
+    };
+    // 道沿いを一定の間隔で歩き、横に物を置く
+    let walk = |line: &[Vec3], gap: f32, side: f32, f: &mut dyn FnMut(usize, Vec3, Vec3)| {
+        let (mut left, mut n) = (gap * 0.5, 0);
+        for w in line.windows(2) {
+            let d = w[1] - w[0];
+            let l = d.with_y(0.0).length();
+            let dir = (d.with_y(0.0) / l.max(0.01)).normalize_or(Vec3::X);
+            let mut t = left;
+            while t < l {
+                let p = w[0] + d * (t / l) + Vec3::new(-dir.z, 0.0, dir.x) * side;
+                let inside = p.x > 3.0 && p.z > 3.0 && p.x < 509.0 && p.z < 509.0;
+                if inside {
+                    f(n, p, dir);
+                }
+                n += 1;
+                t += gap;
+            }
+            left = t - l;
+        }
+    };
+    let main = road(0);
+    // 本道の谷側にガードレール、山側に電柱
+    walk(&main, 4.0, 3.35, &mut |_, p, d| {
+        let y = sim.surface(p.x, p.z);
+        if (p.z - 252.0).abs() > 9.0 && (p.y - y).abs() < 1.0 {
+            models.spawn(&mut commands, "guardrail", Transform::from_xyz(p.x, y, p.z).looking_to(Vec3::new(d.z, 0.0, -d.x), Vec3::Y));
+        }
+    });
+    let mut poles: Vec<Vec<Transform>> = Vec::new();
+    for (i, side) in [(0, -5.2), (2, -4.4)] {
+        let mut row = Vec::new();
+        walk(&road(i), 34.0, side, &mut |_, p, d| {
+            let t = Transform::from_xyz(p.x, sim.surface(p.x, p.z), p.z).looking_to(d, Vec3::Y);
+            models.spawn(&mut commands, "pole", t);
+            row.push(t);
+        });
+        poles.push(row);
+    }
+    commands.insert_resource(Wires(poles));
+    let put = |c: &mut Commands, name: &str, line: &[Vec3], k: usize, side: f32, face: f32| {
+        let (a, b) = (line[k], line[k + 1]);
+        let d = (b - a).with_y(0.0).normalize();
+        let p = a + Vec3::new(-d.z, 0.0, d.x) * side;
+        models.spawn(c, name, at(p.x, p.z, f32::atan2(-d.x, -d.z) + face));
+    };
+    let v = road(2);
+    use std::f32::consts::{FRAC_PI_2, PI};
+    put(&mut commands, "busstop", &v, 26, -4.6, -FRAC_PI_2);
+    put(&mut commands, "mirror", &v, 17, 3.6, PI);
+    put(&mut commands, "sign_curve", &v, 12, -3.4, PI);
+    put(&mut commands, "shrine", &v, 9, 9.0, FRAC_PI_2);
+    let k = main.iter().position(|p| p.z > 215.0).unwrap_or(1);
+    put(&mut commands, "sign_guide", &main, k, -4.2, PI);
+}
+
+/// 電線。電柱のあいだに、たるんだ線を張る。
+#[derive(Resource)]
+pub struct Wires(pub Vec<Vec<Transform>>);

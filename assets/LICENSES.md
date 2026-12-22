@@ -14,3 +14,8 @@
 | `models/*.glb` | 重機、木、下草、建物、小物 | `tools/blender/` のスクリプトで作成。外部の素材は使っていない |
 | `foliage/*` | 枝葉の絵（色、法線） | `tools/blender/foliage.py` と `trees.py` で作成 |
 | `shaders/bevy_render_sky.wesl` | 空の描画 | Bevy 0.20.1 の同名ファイル（MIT / Apache-2.0）を一部変更 |
+
+## 書体
+| 場所 | 名前 | 規約 | 入手元 |
+|---|---|---|---|
+| `fonts/ZenKakuGothicNew-*.ttf` | Zen Kaku Gothic New | SIL Open Font License 1.1（`fonts/OFL.txt`） | https://github.com/google/fonts/tree/main/ofl/zenkakugothicnew |

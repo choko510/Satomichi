@@ -208,6 +208,7 @@ def shade(objs, rays=28, reach=1.6, floor=True):
             g = min(1.0, max(0.0, (edge - 0.25) * 1.6)) if size < 0.06 else 0.0
             for l in v.link_loops: l[layer] = (ao, g, 0, 1)
         bm.to_mesh(me); bm.free()
+        me.color_attributes.active_color_index = 0; me.color_attributes.render_color_index = 0
 
 def export(name, objs, draco=False):
     os.makedirs(OUT, exist_ok=True)

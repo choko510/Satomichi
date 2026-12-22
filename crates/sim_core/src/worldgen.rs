@@ -771,7 +771,7 @@ fn lay_existing_road(w: &mut World, r: &Road) {
         let (dx, dz) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
         let len = isqrt64(dx * dx + dz * dz).max(1);
         let dir = [(dx * 1024 / len) as i16, (dz * 1024 / len) as i16];
-        let steps = (len / MG).max(1);
+        let steps = len / MG + 1; // 1m 以下の間隔で、すき間なく重ねる
         for k in 0..=steps {
             let at = [s[0][0] + dx * k / steps, s[0][1] + dz * k / steps];
             let y = s[0][2] + (s[1][2] - s[0][2]) * k / steps;

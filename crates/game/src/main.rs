@@ -6,6 +6,7 @@ mod demo;
 mod foliage;
 mod ground;
 mod mesher;
+mod props;
 mod shots;
 mod sim;
 mod sky;
@@ -52,7 +53,7 @@ fn main() {
                 ..default()
             }),
     );
-    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin));
+    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin, props::PropsPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }

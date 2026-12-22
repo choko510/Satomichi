@@ -16,6 +16,15 @@ for n in names:
     for o in new:
         if o.parent is None: o.location.x += sh
     x += w + 0.6
+if "only" in opts:
+    x = 0; keep = opts["only"].split(","); roots = {o.name.split(".")[0]: o for o in objs if o.parent is None}
+    for o in list(objs):
+        r = o
+        while r.parent: r = r.parent
+        if r.name.split(".")[0] not in keep: objs.remove(o); bpy.data.objects.remove(o)
+    for k in keep:
+        r = roots[k]; r.location = (0, 0, 0); bpy.context.view_layer.update(); fam = [o for o in objs if o == r or o.parent == r or (o.parent and o.parent.parent == r)]
+        Q = [o.matrix_world @ Vector(c) for o in fam if o.type == "MESH" for c in o.bound_box]; r.location.x = x - min(q.x for q in Q); x += max(q.x for q in Q) - min(q.x for q in Q) + 0.8
 bpy.context.view_layer.update()
 P = [o.matrix_world @ Vector(c) for o in objs if o.type == "MESH" for c in o.bound_box]
 lo = Vector(min(p[i] for p in P) for i in range(3)); hi = Vector(max(p[i] for p in P) for i in range(3)); c = (lo + hi) / 2; r = (hi - lo).length / 2
