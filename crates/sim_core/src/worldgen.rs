@@ -783,6 +783,12 @@ fn lay_existing_road(w: &mut World, r: &Road) {
     }
 }
 
+/// 林の種類。正なら杉や檜の植林、負なら広葉樹の雑木林。遊ぶ範囲の外の森（描画だけ）も同じ式を使い、境目をなくす。
+/// 里山らしく、植林は全体の4分の1ほどにする。
+pub fn stand(x: i64, z: i64, seed: u32) -> i64 {
+    fbm(x, z, 70 * MG, 3, seed ^ 0x82) - ONE / 6
+}
+
 /// 木を植える。
 fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
     if feat.roads.is_empty() {
@@ -816,7 +822,7 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
             if clear {
                 continue;
             }
-            let wood = fbm(at[0], at[1], 70 * MG, 3, seed ^ 0x82);
+            let wood = stand(at[0], at[1], seed);
             let roll = (r >> 8 & 255) as i64;
             let site = |k: u8| Site {
                 x: at[0] as i32,
@@ -825,19 +831,36 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
                 kind: k,
                 scale: 100 + (r >> 24 & 63) as u8,
             };
+            // 林の縁か。6m 先が林でなければ縁とみなす
+            let edge = [(24, 0), (-24, 0), (0, 24), (0, -24)].iter().any(|(dx, dz)| w.terrain.kind(w.terrain.idx((x + dx).clamp(0, size - 1), (z + dz).clamp(0, size - 1))) == Kind::Grass);
+            // 広葉樹は枝が横に広がるので、道からは幹を離す
+            let wide = feat.roads.iter().any(|q| polyline(at, &q.points).0 < q.half + 11 * MG / 2);
+            let tall = |lo: i32, hi: i32| Site { scale: (lo + (hi - lo) * (r >> 24) as i32 / 255) as u8, ..site(tree::BROADLEAF) };
             if grass {
                 if roll < 9 {
                     feat.trees.push(site(if roll < 4 { tree::BROADLEAF } else { tree::BUSH }));
                 }
-            } else if wood > -ONE / 6 {
-                // 植林された杉
-                if roll < 232 {
-                    feat.trees.push(site(if r >> 5 & 3 == 0 { tree::CEDAR_TALL } else { tree::CEDAR }));
+            } else if edge {
+                // 縁は日が当たるので、低い木とやぶが壁のように茂り、林の中が見えない
+                if roll < 60 && !wide {
+                    feat.trees.push(tall(85, 150));
+                } else if roll < 190 {
+                    feat.trees.push(site(tree::BUSH));
                 }
-            } else if roll < 150 {
-                feat.trees.push(site(if roll < 86 { tree::BROADLEAF } else { tree::BUSH }));
-            } else if roll < 172 {
-                feat.trees.push(site(tree::CEDAR));
+            } else if wood > 0 {
+                // 植林された杉と檜。ところどころに、鳥が運んだ種から育った広葉樹が混じる
+                if roll < 205 {
+                    feat.trees.push(site(if r >> 5 & 3 == 0 { tree::CEDAR_TALL } else { tree::CEDAR }));
+                } else if roll < 212 && !wide {
+                    feat.trees.push(tall(120, 190));
+                }
+            } else if roll < 54 && !wide {
+                // 雑木林。1本ずつが大きく枝を広げるので、数は植林の4分の1
+                feat.trees.push(tall(118, 220));
+            } else if roll < 100 {
+                feat.trees.push(site(tree::BUSH));
+            } else if roll < 108 {
+                feat.trees.push(site(if roll < 104 { tree::CEDAR_TALL } else { tree::CEDAR }));
             }
         }
     }

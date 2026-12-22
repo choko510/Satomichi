@@ -1,13 +1,14 @@
-"""木と下草。枝の絵を貼った板を組み合わせ、近・中・遠の3段階で作る。
+"""木と下草。枝の絵を貼った板を組み合わせ、近と中の2段階で作る。遠くは、16方向から撮った絵（imp_*）を1枚の板に貼る。
 頂点色：R=内側の暗さ、G=風のゆれやすさ、B=枝ごとの位相。UV1：x=絵の番号（28〜31 は幹の種類）、y=1なら幹。"""
 src = open(__file__.replace("trees.py", "foliage.py"), encoding="utf8").read()
 _n = __name__; __name__ = "lib"; __file__ = __file__.replace("trees.py", "foliage.py"); exec(compile(src, __file__, "exec")); __name__ = _n
 LAYER = dict(cedar_a=0, cedar_b=1, broad_a=2, broad_b=3, bush=4, imp_cedar=5, imp_cedar_tall=6, imp_broad=7, fern=8, blades=9, maple=10, pine=11, bamboo=12, herb=13, susuki=14,
-             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, top_cedar=21, top_broad=22)
+             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, imp_shii=21, imp_bush=22)
 LEAF = ("cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "maple", "pine", "bamboo")
 PINE, BAMBOO, GREY, CEDAR = 28, 29, 30, 31  # 幹の種類
 
 class Tree:
+    rough = 0.35  # 板そのものの向きを、面の向きにどれだけ混ぜるか
     def __init__(s): s.v, s.f, s.uv, s.uv1, s.c, s.n = [], [], [], [], [], []
     def quad(s, P, UV, layer, C, N, trunk=0):
         b = len(s.v); s.v += [tuple(p) for p in P]; s.n += [tuple(n) for n in N]; s.uv += UV; s.uv1 += [(layer, trunk)] * len(P); s.c += C; s.f.append(tuple(range(b, b + len(P))))
@@ -36,7 +37,7 @@ class Tree:
             P, U, C, N = [], [], [], []
             for t, c, h, sx in ((t0, c0, h0, -1), (t0, c0, h0, 1), (t1, c1, h1, 1), (t1, c1, h1, -1)):
                 q = c + side * sx * W / 2 + h; P.append(q); U.append(((u0 if (sx < 0) != flip else u1), t))
-                o = (soft(q) if soft else Vector((q.x, q.y, 0)).normalized() * 0.75 + Vector((0, 0, 0.65))); N.append((o * 0.8 + up * 0.35 * (1 if up.z >= 0 else -1)).normalized())
+                o = (soft(q) if soft else Vector((q.x, q.y, 0)).normalized() * 0.75 + Vector((0, 0, 0.65))); N.append((o * 0.8 + up * s.rough * (1 if up.z >= 0 else -1)).normalized())
                 a = ao[0] + (ao[1] - ao[0]) * min(1, t * 1.1); C.append((a, wind(q) if wind else min(1, (q.z / 20) ** 2 + 0.25 * t), ph, 1))
             s.quad(P, U, layer, C, N)
     def obj(s, name, sc):
@@ -52,14 +53,15 @@ def cedar(seed, H, base, R, lod, leaf=("cedar_a", "cedar_b"), round_top=0.0, dea
     bend = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), 0)) * H * 0.008
     n = 7 if lod == 0 else 3; ax = lambda z: bend * math.sin(z / H * 3)
     zs = [-0.6, 0.25] + [H * i / n for i in range(1, n + 1)]; T.trunk([ax(z) + Vector((0, 0, z)) for z in zs], [r0 * 1.75, r0 * 1.22] + [r0 * (1 - i / n * 0.93) for i in range(1, n + 1)], 14 if lod == 0 else 6, flute=0.07 if lod == 0 else 0)
-    k = int((190 if lod == 0 else 104) * dens)
+    k = int((190 if lod == 0 else 104) * dens); p0, p1, p2 = (rnd.uniform(0, 6) for _ in range(3))
+    lump = lambda a, z: 0.5 + 0.25 * math.sin(a * 2 + z * 7 / H * 2.2 + p0) + 0.25 * math.sin(a * 3 - z * 7 / H * 3.7 + p1) * math.cos(z * 7 / H * 5.1 + p2)
     for i in range(k):
         t = (i + 0.5) / k; z = H * (base + (0.985 - base) * t ** 0.92); f = (z / H - base) / (1 - base)
         L = R * (min(1, f * 5 + 0.45)) * ((1 - f) ** 0.72 * (1 - round_top) + math.sqrt(max(0, 1 - f * f)) * round_top) * rnd.uniform(0.6, 1.2) + H * 0.018
-        a = i * 2.39996 + rnd.uniform(-0.4, 0.4); el = -0.22 + f * 0.95 + rnd.uniform(-0.2, 0.2); d = Vector((math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el)))
-        lay = LAYER[leaf[0] if rnd.random() < 0.6 else leaf[1]]; W = L * (0.82 if lod == 0 else 1.12) + 0.25; p = ax(z) + Vector((0, 0, z)); lo = 0.28 + 0.35 * f
-        T.spray(p, d, L * 1.08, W, lay, None, 0.18 - f * 0.2, 3 if lod == 0 else 1, rnd.uniform(-0.45, 0.45) if lod == 0 or i % 3 else rnd.uniform(0.9, 1.4), (lo, 1.0), rnd.random() < 0.5)
-        if lod == 0: T.spray(p, d, L * 0.98, W * 0.75, lay, None, 0.2 - f * 0.2, 2, 1.25 + rnd.uniform(-0.3, 0.3), (lo * 0.9, 0.92), rnd.random() < 0.5)
+        a = i * 2.39996 + rnd.uniform(-0.4, 0.4); q = lump(a, z); L *= 0.55 + 0.6 * q; el = -0.22 + f * 0.95 + rnd.uniform(-0.2, 0.2); d = Vector((math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el)))
+        lay = LAYER[leaf[0] if rnd.random() < 0.6 else leaf[1]]; W = L * (0.82 if lod == 0 else 1.12) + 0.25; p = ax(z) + Vector((0, 0, z)); lo = (0.2 + 0.3 * f) * (0.4 + 0.8 * q); hi = 0.45 + 0.55 * q
+        T.spray(p, d, L * 1.08, W, lay, None, 0.18 - f * 0.2, 3 if lod == 0 else 1, rnd.uniform(-0.45, 0.45) if lod == 0 or i % 3 else rnd.uniform(0.9, 1.4), (lo, hi), rnd.random() < 0.5)
+        if lod == 0: T.spray(p, d, L * 0.98, W * 0.75, lay, None, 0.2 - f * 0.2, 2, 1.25 + rnd.uniform(-0.3, 0.3), (lo * 0.9, hi * 0.92), rnd.random() < 0.5)
     for i in range(3 if lod == 0 else 2): a = i * 2.1; T.spray(ax(H) + Vector((0, 0, H * 0.94)), (math.cos(a) * 0.12, math.sin(a) * 0.12, 1), H * 0.075, H * 0.05, LAYER[leaf[0]], None, 0, 1, a, (0.8, 1.0))
     # 日の当たらない下枝は枯れて、短い棒になって残る
     if lod == 0:
@@ -97,22 +99,38 @@ def bamboo_clump(seed, H, lod):
             T.spray(p, (math.cos(c), math.sin(c), rnd.uniform(-0.25, 0.55)), L, L * 0.95, LAYER["bamboo"], None, 0.55, 2 if lod == 0 else 1, rnd.uniform(-0.7, 0.7), (0.45, 1.0), rnd.random() < 0.5, soft=soft, wind=lambda q: min(1.3, (q.z / 11) ** 2))
     return T
 
-def broad(seed, H, lod, leaf=("broad_a", "broad_b"), wide=1.0, low=0.42, flat=0.85, up=0.0):
-    rnd.seed(seed); T = Tree(); top = Vector((rnd.uniform(-0.4, 0.4), rnd.uniform(-0.4, 0.4), H * low)); r0 = H * 0.018
-    T.trunk([(0, 0, -0.5), (0, 0, 0.2), (top.x * 0.3, top.y * 0.3, H * low * 0.5), top], [r0 * 1.9, r0 * 1.3, r0, r0 * 0.8], 12 if lod == 0 else 6, kind=GREY, flute=0.06 if lod == 0 else 0)
-    lobes = []
-    for i in range(10):
-        a = i * math.tau / 6 + rnd.uniform(-0.4, 0.4); q = Vector((math.cos(a) * H * 0.23 * wide, math.sin(a) * H * 0.23 * wide, H * (rnd.uniform(0.48, 0.72) + up * 0.5))) if i < 6 else Vector((math.cos(a) * H * 0.12 * wide, math.sin(a) * H * 0.12 * wide, H * (rnd.uniform(0.74, 0.84) + up * 0.3))) if i < 9 else Vector((0, 0, H * (0.86 if up == 0 else 0.9))); lobes.append((q, H * rnd.uniform(0.13, 0.2)))
-        T.trunk([top * 0.9, top.lerp(q, 0.55) + Vector((0, 0, -0.2)), q], [r0 * 0.6, r0 * 0.38, r0 * 0.12], 6 if lod == 0 else 3, kind=GREY)
-        if lod == 0:
-            for j in range(3): e = q + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-0.3, 1))).normalized() * H * 0.13; T.trunk([top.lerp(q, 0.7), top.lerp(q, 0.7).lerp(e, 0.6), e], [r0 * 0.25, r0 * 0.16, r0 * 0.05], 4, kind=GREY)
-    ctr = Vector((0, 0, H * 0.6)); soft = lambda p: ((p - ctr) * Vector((1, 1, 1.1))).normalized() + Vector((0, 0, 0.25)); wind = lambda q: min(1, (q.z / 12) ** 1.5 * 0.7)
-    n = 36 if lod == 0 else 14
-    for q, r in lobes:
-        for i in range(n):
-            z = 1 - 2 * (i + 0.5) / n; a = i * 2.39996 + rnd.random(); o = Vector((math.sqrt(1 - z * z) * math.cos(a), math.sqrt(1 - z * z) * math.sin(a), z * flat))
-            p = q + o * r * rnd.uniform(0.15, 0.8); L = r * rnd.uniform(0.62, 0.95) * (1 if lod == 0 else 1.38); d = o + Vector((rnd.uniform(-0.4, 0.4), rnd.uniform(-0.4, 0.4), rnd.uniform(-0.1, 0.5)))
-            T.spray(p, d, L, L * 1.05, LAYER[leaf[0] if rnd.random() < 0.5 else leaf[1]], None, 0.15, 2 if lod == 0 else 1, rnd.uniform(-1.4, 1.4), (0.35, 1.0 if z > -0.3 else 0.6), rnd.random() < 0.5, soft=soft, wind=wind)
+def broad(seed, H, lod, leaf=("broad_a", "broad_b"), wide=0.36, low=0.3, tall=0.36, lobes=17, size=0.13, mid=0.6):
+    """広葉樹。丸い葉のかたまり（lobes 個）が集まって、もこもこした冠になる。wide と tall は冠の横と縦の半径、mid は中心の高さ（H の割合）。
+    かたまりごとに面の向きと奥の暗さを付けるので、遠くから見ても丸みが分かる。lod -1 は遠景の絵を撮るための、葉の詰まったもの。"""
+    rnd.seed(seed); T = Tree(); top = Vector((rnd.uniform(-0.4, 0.4), rnd.uniform(-0.4, 0.4), H * low)); r0 = H * 0.017; near = lod <= 0
+    T.trunk([(0, 0, -0.5), (0, 0, 0.2), (top.x * 0.3, top.y * 0.3, H * low * 0.5), top], [r0 * 1.9, r0 * 1.3, r0, r0 * 0.8], 12 if near else 6, kind=GREY, flute=0.06 if near else 0)
+    C = Vector((0, 0, H * mid)); L = []
+    for i in range(lobes):
+        z = 1 - 1.5 * (i + 0.5) / lobes; a = i * 2.39996 + rnd.uniform(-0.35, 0.35); s = math.sqrt(1 - z * z); u = rnd.uniform(0.66, 1.0)
+        # 下のほうの枝は、少し外へ広がる
+        L.append((C + Vector((math.cos(a) * s * H * wide * u, math.sin(a) * s * H * wide * u, z * H * tall * u - H * 0.02)), H * size * rnd.uniform(0.75, 1.3)))
+    # 幹は冠の中まで伸び、高さを変えて5本の太い枝が出る。葉のかたまりは、いちばん近い太枝から分かれた細い枝に付く
+    peak = C + Vector((0, 0, H * tall * 0.45)); T.trunk([top * 0.98, top.lerp(peak, 0.5) + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), 0)) * H * 0.02, peak], [r0 * 0.78, r0 * 0.45, r0 * 0.12], 8 if near else 4, kind=GREY)
+    limbs = [(top.lerp(peak, 0.08 + 0.13 * j), j * 2.39996 + rnd.uniform(-0.3, 0.3)) for j in range(5)] + [(top.lerp(peak, 0.8), None)]; group = [[] for _ in limbs]
+    for q, r in L:
+        a = math.atan2(q.y, q.x); g = 5 if q.z > C.z + H * tall * 0.5 else min(range(5), key=lambda j: abs((a - limbs[j][1] + math.pi) % math.tau - math.pi)); group[g].append((q, r))
+    for (b, _), qs in zip(limbs, group):
+        if not qs: continue
+        m = sum((q for q, r in qs), Vector()) / len(qs); fork = b.lerp(m, 0.55) - Vector((0, 0, H * 0.015)); T.trunk([b, b.lerp(fork, 0.5) - Vector((0, 0, H * 0.012)), fork], [r0 * 0.5, r0 * 0.4, r0 * 0.3], 6 if near else 3, kind=GREY)
+        for q, r in qs:
+            T.trunk([fork, fork.lerp(q, 0.55) + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), -0.5)) * H * 0.012, q], [r0 * 0.24, r0 * 0.16, r0 * 0.05], 5 if near else 3, kind=GREY)
+    wind = lambda q: min(1, (q.z / 12) ** 1.5 * 0.7); n = {-1: 170, 0: 54, 1: 15}[lod]; grow = {-1: 0.66, 0: 1.08, 1: 1.6}[lod]
+    for i, (q, r) in enumerate(L):
+        out = (q - C).normalized(); tone = rnd.uniform(0.82, 1.0)
+        soft = lambda p: ((p - q) / r * 0.75 + (p - C) / (H * wide) * 0.5 + Vector((0, 0, 0.3))).normalized()
+        for k in range(n):
+            z = 1 - 2 * (k + 0.5) / n; a = k * 2.39996 + rnd.random(); o = Vector((math.sqrt(1 - z * z) * math.cos(a), math.sqrt(1 - z * z) * math.sin(a), z * 0.9))
+            if o.dot(out) < -0.35: continue  # 冠の内側を向いた葉は見えない
+            p = q + o * r * rnd.uniform(0.1 if lod < 0 else 0.35, 0.85); e = q + o * r * 1.15
+            # ほかのかたまりに埋もれたところと、下を向いたところは暗い
+            deep = min((e - w).length / v for j, (w, v) in enumerate(L) if j != i); lit = max(0.0, min(1.0, (deep - 0.75) / 0.6)) * (0.62 + 0.38 * max(0, min(1, z + 0.75))) * (0.7 + 0.3 * max(0, min(1, (e.z / H - mid + tall) / tall))) * tone
+            S0 = r * rnd.uniform(0.62, 0.95) * grow; d = o + Vector((rnd.uniform(-0.45, 0.45), rnd.uniform(-0.45, 0.45), rnd.uniform(-0.15, 0.45)))
+            T.spray(p, d, S0, S0 * 1.05, LAYER[leaf[0] if rnd.random() < 0.5 else leaf[1]], None, 0.15, 2 if near else 1, rnd.uniform(-1.4, 1.4), (0.12 + 0.3 * lit, 0.26 + 0.74 * lit), rnd.random() < 0.5, soft=soft, wind=wind)
     return T
 
 def bush(seed, H, lod, leaf=("bush", "broad_b")):
@@ -173,18 +191,6 @@ def sasa(seed):
             T.spray(t - Vector((0, 0, rnd.uniform(0, 0.1))), (math.cos(c) * math.cos(el), math.sin(c) * math.cos(el), math.sin(el)), L, L * 0.55, LAYER["blades"], None, 0.35, 2, rnd.uniform(-0.3, 0.3), (0.6, 1.0), u0=0.0, u1=0.5, soft=soft, wind=wind)
     return T
 
-def impostor(name, H, W, top, crown):
-    """遠くの木。縦の板3枚と、上から見たときのための水平の板。crown = 水平の板の (高さ, 幅) の割合。"""
-    T = Tree(); u = W / H / 2; planes = 3
-    for k in range(planes):
-        a = k * math.pi / planes; s = Vector((math.cos(a), math.sin(a), 0)); f = Vector((-math.sin(a), math.cos(a), 0)); P = [s * -W / 2, s * W / 2, s * W / 2 + Vector((0, 0, H)), s * -W / 2 + Vector((0, 0, H))]
-        N = [(s * q + Vector((0, 0, 0.6))).normalized() for q in (-1, 1, 1, -1)]
-        T.quad(P, [(0.5 - u, 0), (0.5 + u, 0), (0.5 + u, 1), (0.5 - u, 1)], LAYER["imp_" + name], [(0.6, 0, 0, 1), (0.6, 0, 0, 1), (1, 0.6, 0, 1), (1, 0.6, 0, 1)], N)
-    for k, (z, w) in enumerate(crown):
-        r = W * w / 2; c, q = math.cos(k * 1.1), math.sin(k * 1.1); P = [Vector((x * c - y * q, x * q + y * c, H * z)) for x, y in ((-r, -r), (r, -r), (r, r), (-r, r))]
-        T.quad(P, [(0, 0), (1, 0), (1, 1), (0, 1)], LAYER["top_" + top], [(0.55 + 0.45 * k / max(1, len(crown) - 1), 0.4, 0, 1)] * 4, [Vector((0, 0, 1))] * 4)
-    return T
-
 def tex_nodes(kind):
     """木を遠景用に描くときの材質。UV1 の番号で絵を切り替える。"""
     m = bpy.data.materials.new("sm_imp_" + kind); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); N, K = nt.nodes, nt.links
@@ -201,34 +207,51 @@ def tex_nodes(kind):
         else:
             s = N.new("ShaderNodeVectorMath"); K.new(col, s.inputs[0]); K.new(v.outputs[0], s.inputs[1]); col = s.outputs[0]; q = N.new("ShaderNodeMath"); K.new(al, q.inputs[0]); K.new(a.outputs[0], q.inputs[1]); al = q.outputs[0]
     # 幹
-    b = N.new("ShaderNodeVectorMath"); b.operation = "SCALE"; b.inputs[0].default_value = (0.13, 0.085, 0.055); K.new(sp.outputs[1], b.inputs[3]); s = N.new("ShaderNodeVectorMath"); K.new(col, s.inputs[0]); K.new(b.outputs[0], s.inputs[1]); col = s.outputs[0]
+    b = N.new("ShaderNodeVectorMath"); b.operation = "SCALE"; b.inputs[0].default_value = (0.05, 0.04, 0.032); K.new(sp.outputs[1], b.inputs[3]); s = N.new("ShaderNodeVectorMath"); K.new(col, s.inputs[0]); K.new(b.outputs[0], s.inputs[1]); col = s.outputs[0]
     q = N.new("ShaderNodeMath"); K.new(al, q.inputs[0]); K.new(sp.outputs[1], q.inputs[1]); g = N.new("ShaderNodeMath"); g.operation = "GREATER_THAN"; g.inputs[1].default_value = 0.4; K.new(q.outputs[0], g.inputs[0]); K.new(g.outputs[0], mx.inputs[0])
     if kind == "color":
         vc = N.new("ShaderNodeVertexColor"); vc.layer_name = "Color"; sc = N.new("ShaderNodeSeparateColor"); K.new(vc.outputs[0], sc.inputs[0]); w = N.new("ShaderNodeVectorMath"); w.operation = "SCALE"; K.new(col, w.inputs[0]); K.new(sc.outputs[0], w.inputs[3]); K.new(w.outputs[0], em.inputs[0])
     else:
         ge = N.new("ShaderNodeNewGeometry"); t = N.new("ShaderNodeVectorTransform"); t.vector_type = "NORMAL"; t.convert_from = "WORLD"; t.convert_to = "CAMERA"; k = N.new("ShaderNodeVectorMath"); k.operation = "MULTIPLY_ADD"; k.inputs[1].default_value = (0.5, 0.5, -0.5); k.inputs[2].default_value = (0.5, 0.5, 0.5)
-        K.new(ge.outputs["Normal"], t.inputs[0]); K.new(t.outputs[0], k.inputs[0]); K.new(k.outputs[0], em.inputs[0])
+        bf = N.new("ShaderNodeMath"); bf.operation = "MULTIPLY_ADD"; bf.inputs[1].default_value = -2; bf.inputs[2].default_value = 1; K.new(ge.outputs["Backfacing"], bf.inputs[0]); fl = N.new("ShaderNodeVectorMath"); fl.operation = "SCALE"; K.new(ge.outputs["Normal"], fl.inputs[0]); K.new(bf.outputs[0], fl.inputs[3]); K.new(fl.outputs[0], t.inputs[0]); K.new(t.outputs[0], k.inputs[0]); K.new(k.outputs[0], em.inputs[0])
     return m
 
+def shoot_views(sc, o, name, H, W):
+    """遠くの木の絵。横4方向 × 見下ろす角度4段（0、26、52、78度）を、平行投影で撮る。並べて1枚にするのは pack_foliage.py。
+    枠は、横が W、縦が H cos + W sin。foliage.wesl の stand() と同じ式で、同じ大きさの板に貼る。"""
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam); sc.camera = cam; cam.data.type = "ORTHO"; cam.data.clip_end = 200
+    r = sc.render; ids = [e.identifier for e in r.bl_rna.properties["engine"].enum_items]; r.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in ids else "BLENDER_EEVEE_NEXT"
+    r.film_transparent = True; r.image_settings.file_format = "PNG"; r.image_settings.color_mode = "RGBA"; r.image_settings.color_depth = "8"; sc.view_settings.view_transform = "Raw"; sc.eevee.taa_render_samples = 16
+    for kind in ("color", "normal"):
+        o.data.materials.clear(); o.data.materials.append(tex_nodes(kind))
+        for e in range(4):
+            for a in range(4):
+                el, az = math.radians(e * 26), a * math.pi / 2; size = (W, H * math.cos(el) + W * math.sin(el)); z = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el))); x = Vector((0, 0, 1)).cross(z).normalized(); y = z.cross(x)
+                cam.data.ortho_scale = max(size); cam.matrix_world = Matrix.Translation(Vector((0, 0, H / 2)) + z * 50) @ Matrix((x, y, z)).transposed().to_4x4()
+                r.resolution_x = max(4, round(512 * size[0] / max(size))); r.resolution_y = max(4, round(512 * size[1] / max(size))); r.filepath = os.path.join(DST, "views", f"{name}_{e}{a}_{kind}.png"); bpy.ops.render.render(write_still=True)
+    bpy.data.objects.remove(cam)
+
+# 名前: (作り方, 高さ, 絵の枠の幅)
 TREES = {
-    "cedar": (lambda l: cedar(3, 18.0, 0.22, 2.5, l), 18.0, 7.0, "cedar"), "cedar_tall": (lambda l: cedar(8, 24.0, 0.42, 2.7, l), 24.0, 8.0, "cedar"), "broad": (lambda l: broad(5, 10.0, l), 10.0, 9.6, "broad"),
-    "cedar_old": (lambda l: cedar(14, 18.0, 0.46, 2.3, l, dead=26, dens=0.72), 18.0, 7.0, "cedar"), "hinoki": (lambda l: cedar(19, 18.0, 0.3, 2.5, l, ("cedar_b", "cedar_a"), 0.75, 10), 18.0, 7.2, "cedar"),
-    "konara": (lambda l: broad(12, 10.0, l, ("broad_b", "broad_b"), 0.72, 0.38, 1.0, 0.16), 10.0, 8.0, "broad"), "maple": (lambda l: broad(23, 10.0, l, ("maple", "maple"), 1.3, 0.3, 0.5, -0.1), 10.0, 10.0, "broad"),
-    "pine": (lambda l: pine_tree(33, 10.0, l), 10.0, 8.6, "broad"), "bamboo": (lambda l: bamboo_clump(27, 10.0, l), 10.0, 9.4, "broad")}
-CROWN = {"cedar": [(0.42, 0.72), (0.58, 0.6), (0.76, 0.4), (0.92, 0.18)], "broad": [(0.5, 0.86), (0.68, 0.8), (0.84, 0.5)]}
+    "cedar": (lambda l: cedar(3, 18.0, 0.18, 3.0, l, round_top=0.25), 18.6, 8.4), "cedar_tall": (lambda l: cedar(8, 24.0, 0.36, 3.2, l, round_top=0.2), 24.6, 9.0),
+    "cedar_old": (lambda l: cedar(14, 18.0, 0.42, 2.8, l, dead=26, dens=0.8, round_top=0.35), 18.6, 8.0), "hinoki": (lambda l: cedar(19, 18.0, 0.26, 2.9, l, ("cedar_b", "cedar_a"), 0.8, 10), 18.8, 8.6),
+    "broad": (lambda l: broad(5, 10.0, l), 10.8, 10.4), "konara": (lambda l: broad(12, 10.0, l, ("broad_b", "broad_b"), 0.29, 0.34, 0.35, 14, 0.12, 0.64), 11.0, 8.8),
+    "maple": (lambda l: broad(23, 10.0, l, ("maple", "maple"), 0.42, 0.24, 0.26, 17, 0.13, 0.54), 9.4, 12.0), "shii": (lambda l: broad(41, 10.0, l, ("broad_a", "bush"), 0.4, 0.2, 0.42, 24, 0.13, 0.52), 10.8, 11.4),
+    "pine": (lambda l: pine_tree(33, 10.0, l), 10.6, 9.0), "bamboo": (lambda l: bamboo_clump(27, 10.0, l), 10.4, 9.8), "bush": (lambda l: bush(4, 1.7, l), 2.2, 3.0)}
 only = [a for a in ARGS if a != "mesh"]; mesh = "mesh" in ARGS or not ARGS  # mesh だけを渡すと、絵は描かずに立体だけ作る
 # 1. 遠景用の絵
-for name, (f, H, W, top) in TREES.items():
+for name, (f, H, W) in TREES.items():
     if ARGS and name not in only: continue
-    sc = scene("imp"); o = f(0).obj(name, sc)
-    shoot(sc, [o], "imp_" + name, (0, 0, H / 2), (H, H), (0, -1, 0), (0, 0, 1), mats=tex_nodes)
-    if name in CROWN: shoot(sc, [o], "top_" + name, (0, 0, H / 2), (W, W), (0, 0, 1), (0, 1, 0), mats=tex_nodes, res=512)
+    os.makedirs(os.path.join(DST, "views"), exist_ok=True)
+    sc = scene("imp"); Tree.rough = 0.6; T = f(-1 if name in ("broad", "konara", "maple", "shii") else 0); r = sorted(math.hypot(v[0], v[1]) for v in T.v); print(name, "半径", round(r[-1], 2), "高さ", round(max(v[2] for v in T.v), 2))
+    shoot_views(sc, T.obj(name, sc), "imp_" + name, H, W)
 # 2. 立体
 if mesh:
+    Tree.rough = 0.35
     sc = scene("trees"); objs = []
     def add(name, T): o = T.obj(name, sc); o.data.materials.append(mat("foliage", (1, 1, 1), 0.8, double=True) if "foliage" not in MATS else MATS["foliage"]); objs.append(o); print(name, sum(len(p.vertices) - 2 for p in o.data.polygons), end="  ")
-    for name, (f, H, W, top) in TREES.items(): add(name + "_0", f(0)); add(name + "_1", f(1)); add(name + "_2", impostor(name, H, W, top, CROWN[top]))
-    for l in (0, 1): add(f"bush_{l}", bush(4, 1.7, l)); add(f"bush2_{l}", bush(17, 1.5, l, ("maple", "broad_a")))
+    for name, (f, H, W) in TREES.items(): add(name + "_0", f(0)); add(name + "_1", f(1))
+    for l in (0, 1): add(f"bush2_{l}", bush(17, 1.5, l, ("maple", "broad_a")))
     add("fern_0", ferns(6)); add("grass_0", grass(9, 46, 0.42, 0.016, 0.34, 0.6)); add("grass_1", grass(12, 34, 0.75, 0.02, 0.3, 0.45)); add("rice_0", grass(15, 30, 0.6, 0.02, 0.13, 0.35)); add("sasa_0", sasa(21)); add("herb_0", herbs(51)); add("seedling_0", seedling(53)); add("susuki_0", susuki_clump(55))
     export("plants", objs)
 finish(None)

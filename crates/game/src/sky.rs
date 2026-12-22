@@ -92,8 +92,8 @@ fn humid_air() -> ScatteringMedium {
     let mut terms: Vec<ScatteringTerm> = earth.terms.into_iter().collect();
     // もや。低いところほど濃い
     terms.push(ScatteringTerm {
-        absorption: Vec3::splat(4.0e-6),
-        scattering: Vec3::new(5.4e-5, 5.8e-5, 6.4e-5),
+        absorption: Vec3::splat(2.0e-6),
+        scattering: Vec3::new(2.4e-5, 2.6e-5, 3.0e-5),
         falloff: Falloff::Exponential { scale: 1.0 / 60.0 },
         phase: PhaseFunction::Mie { asymmetry: 0.6 },
     });
@@ -256,7 +256,8 @@ fn fog_follow(
     for (mut t, mut f) in &mut fogs {
         t.translation = Vec3::new(eye.translation.x, 60.0, eye.translation.z);
         t.scale = Vec3::new(260.0, 130.0, 260.0);
-        f.density_factor = 0.0003 + sky.mist * 0.0035;
+        // 薄いところは控えめに。昼の山がかすまず、近くの林の葉の陰がはっきり見える
+        f.density_factor = 0.00006 + sky.mist.powi(3) * 0.0036;
         f.scattering = 0.6;
         f.absorption = 0.02;
         f.scattering_asymmetry = 0.55;
