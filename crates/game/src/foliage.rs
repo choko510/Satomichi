@@ -12,8 +12,8 @@ use bevy::{
     camera::visibility::VisibilityRange,
     gltf::{Gltf, GltfMesh},
     light::NotShadowCaster,
-    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
-    pbr::{ExtendedMaterial, MaterialExtension},
+    mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey},
     prelude::*,
     render::render_resource::*,
     shader::ShaderRef,
@@ -56,6 +56,24 @@ impl MaterialExtension for LeafExt {
     }
     fn prepass_fragment_shader() -> ShaderRef {
         SHADER.into()
+    }
+    /// 深さだけ先に描いてあるので、色を塗るときは「同じ深さの画素」だけを塗る。
+    /// 葉は何枚も重なるため、見えない葉の光を計算しないことが効く。
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        d: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let prepass = d.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into());
+        if !prepass
+            && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
+            && let Some(ds) = &mut d.depth_stencil
+        {
+            ds.depth_compare = Some(CompareFunction::Equal);
+            ds.depth_write_enabled = Some(false);
+        }
+        Ok(())
     }
 }
 

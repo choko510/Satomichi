@@ -180,6 +180,7 @@ fn ready(
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<ground::GroundMat>>,
     mut ui: ResMut<ui::Ui>,
+    mut local: ResMut<player::Local>,
 ) {
     let Some((s, tex)) = block_on(poll_once(&mut making.0)) else { return };
     commands.remove_resource::<Making>();
@@ -191,17 +192,17 @@ fn ready(
     if args.staged() {
         commands.insert_resource(demo::stage(&s, &mut fleet));
         commands.insert_resource(demo::belt(&s));
-        commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
+        *local = player::Local { auto: true, id: 99, ..default() };
         players = vec![demo::operator(&fleet)];
         ui.page = ui::Page::Play;
         ui.hidden = true;
         placed = None;
     } else if args.replay.is_some() {
-        commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
+        *local = player::Local { auto: true, id: 99, ..default() };
         ui.page = ui::Page::Play;
         placed = None;
     } else if args.bot.is_some() {
-        commands.insert_resource(player::Local { auto: true, id: 0, captured: true, ..default() });
+        *local = player::Local { auto: true, id: 0, captured: true, ..default() };
         ui.page = ui::Page::Play;
     } else {
         ui.page = ui::first_page(&args);

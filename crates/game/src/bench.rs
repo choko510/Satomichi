@@ -16,8 +16,11 @@ const MEASURE: f32 = 4.0;
 pub struct BenchPlugin(pub Option<String>);
 impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(RenderDiagnosticsPlugin)
-            .insert_resource(Bench { only: self.0.clone(), vram0: vram(), size: size(), ..default() })
+        // 段ごとの内訳を取ると、それ自体が数ms重い。コマの時間を測るときは `--bench` だけで、内訳は BENCH_DETAIL=1 で見る
+        if std::env::var_os("BENCH_DETAIL").is_some() {
+            app.add_plugins(RenderDiagnosticsPlugin);
+        }
+        app.insert_resource(Bench { only: self.0.clone(), vram0: vram(), size: size(), ..default() })
             .add_systems(PostUpdate, run.before(TransformSystems::Propagate))
             .add_systems(FixedPreUpdate, crate::demo::sweep);
     }
@@ -35,6 +38,7 @@ struct Bench {
     /// 描画の段ごとの GPU 時間の合計と回数
     passes: std::collections::BTreeMap<String, (f64, u32)>,
     rows: Vec<(String, [f32; 5])>,
+    detail: String,
     all: std::collections::BTreeMap<String, (f64, u32)>,
     vram0: Option<u32>,
     size: UVec2,
@@ -136,6 +140,12 @@ fn run(
         let gpu = b.passes.iter().filter(|(n, _)| !n.starts_with("cpu:")).map(|(_, v)| v).map(|(s, n)| s / *n as f64).sum::<f64>() as f32;
         let row = [mean, worst(&mut b.frames), step, worst(&mut b.steps), gpu];
         info!("計測 {} 平均{:.1}ms 遅い1%{:.1}ms", v.name, row[0], row[1]);
+        let mut top: Vec<_> = b.passes.iter().map(|(n, (s, c))| (s / *c as f64, n)).filter(|(ms, _)| *ms > 0.15).collect();
+        top.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !top.is_empty() {
+            let list: Vec<String> = top.iter().map(|(ms, n)| format!("{n} {ms:.2}")).collect();
+            b.detail += &format!("\n- {}: {}", v.name, list.join("、"));
+        }
         b.rows.push((v.name.to_string(), row));
         b.frames.clear();
         b.steps.clear();
@@ -155,11 +165,14 @@ fn report(b: &Bench, gpu: &str, size: UVec2) -> String {
     for (n, r) in &b.rows {
         let _ = writeln!(s, "| {n} | {:.1} | {:.1} | {:.0} | {:.2} | {:.2} | {:.1} |", r[0], r[1], 1000.0 / r[0], r[2], r[3], r[4]);
     }
+    if b.all.is_empty() {
+        return s;
+    }
     let mut v: Vec<_> = b.all.iter().map(|(n, (s, c))| (n, s / (*c).max(1) as f64)).collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     let _ = writeln!(s, "\n| 描画の段（全視点の平均） | ms |\n|---|---|");
     for (n, ms) in v.iter().take(24) {
         let _ = writeln!(s, "| {n} | {ms:.2} |");
     }
-    s
+    s + "\n視点ごとの重い段（GPU ms）:\n" + &b.detail + "\n"
 }

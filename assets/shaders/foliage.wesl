@@ -7,6 +7,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions,
     mesh_view_bindings::view,
+    mesh_view_types,
 };
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::{io::{Vertex, VertexOutput, FragmentOutput, decompress_vertex}, bindings as prepass_bindings};
@@ -16,8 +17,16 @@ import bevy_render::globals::Globals;
 import bevy_pbr::render::{
     forward_io::{Vertex, VertexOutput, FragmentOutput, decompress_vertex},
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    mesh_view_bindings as view_bindings,
     mesh_view_bindings::globals,
+    pbr_lighting as lighting,
+    clustered_forward as clustering,
+    shadows,
 };
+@if(!PREPASS_PIPELINE)
+import bevy_pbr::atmosphere::functions::{calculate_visible_sun_ratio, clamp_to_surface};
+@if(!PREPASS_PIPELINE)
+import bevy_render::maths::{PI, quat_rotate};
 @if(PREPASS_PIPELINE)
 @group(0) @binding(1) var<uniform> globals: Globals;
 
@@ -88,9 +97,44 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     return o;
 }
 
+// 頂点の出力。中身と番号は Bevy の VertexOutput と同じで、位置に @invariant を付けたところだけが違う。
+// 付けないと、深さを先に描く段と色を塗る段で位置がわずかにずれる。真横を向いた葉の板は深さの傾きが急なので、
+// 深さの比較に落ちて何も塗られず、背景の黒が筋になって見えてしまう
+@if(PREPASS_PIPELINE)
+struct Vary {
+    @builtin(position) @invariant position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) uv_b: vec2<f32>,
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS)
+    @location(2) world_normal: vec3<f32>,
+    @location(4) world_position: vec4<f32>,
+    @if(MOTION_VECTOR_PREPASS)
+    @location(5) previous_world_position: vec4<f32>,
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
+    @location(6) unclipped_depth: f32,
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX)
+    @location(7) @interpolate(flat) instance_index: u32,
+    @location(8) color: vec4<f32>,
+    @if(VISIBILITY_RANGE_DITHER)
+    @location(9) @interpolate(flat) visibility_range_dither: i32,
+}
+@if(!PREPASS_PIPELINE)
+struct Vary {
+    @builtin(position) @invariant position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) uv_b: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX)
+    @location(6) @interpolate(flat) instance_index: u32,
+    @if(VISIBILITY_RANGE_DITHER)
+    @location(7) @interpolate(flat) visibility_range_dither: i32,
+}
+
 @vertex
-fn vertex(vertex_in: Vertex) -> VertexOutput {
-    var out: VertexOutput;
+fn vertex(vertex_in: Vertex) -> Vary {
+    var out: Vary;
     let v = decompress_vertex(vertex_in, vertex_in.instance_index);
 @if(PREPASS_PIPELINE && !NORMAL_PREPASS_OR_DEFERRED_PREPASS)
     let nor = vec3(0.0, 1.0, 0.0);
@@ -124,6 +168,8 @@ fn cut(uv: vec2<f32>, layer: f32, sharp: f32) -> vec4<f32> {
     let code = u32(layer + 0.5);
     if (code >= 16u) { return vec4(1.0); }
     let c = textureSample(leaf_a, leaf_samp, uv, code);
+    // 色を塗る段では、抜く画素は深さの比較で先に落ちている
+    @if(PREPASS_PIPELINE || !DEPTH_PREPASS)
     if (c.a < 0.5) { discard; }
     return c;
 }
@@ -162,10 +208,54 @@ fn fragment(in: VertexOutput) {
     let c = cut(in.uv, in.uv_b.x, 0.0);
 }
 
+// 空から届く光。汎用の計算と同じ画像を、同じ向きの決まりで読む
+@if(!PREPASS_PIPELINE)
+fn sky_light(n: vec3<f32>) -> vec3<f32> {
+    var d = quat_rotate(view_bindings::light_probes.view_rotation, n);
+    d.z = -d.z;
+    let i = view_bindings::light_probes.view_cubemap_index;
+    if (i < 0) { return vec3(0.0); }
+@if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+    let c = textureSampleLevel(view_bindings::diffuse_environment_maps[i], view_bindings::environment_map_sampler, d, 0.0).rgb;
+@else
+    let c = textureSampleLevel(view_bindings::diffuse_environment_map, view_bindings::environment_map_sampler, d, 0.0).rgb;
+    return c * view_bindings::light_probes.intensity_for_view;
+}
+
+// 遠くの葉だけの、軽い光の計算。日光、影、空の光、裏から透ける光を1回ずつ足す。
+// 汎用の計算は影を2回、空を4回読むので、葉が何枚も重なる森では3倍以上重い
+@if(!PREPASS_PIPELINE)
+fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, through: f32, occ: vec3<f32>, z: f32, xy: vec2<f32>) -> vec3<f32> {
+    let front = color * (1.0 - through);
+    let back = color * through;
+    let v = normalize(view.world_position.xyz - p.xyz);
+    // 葉の表面に映る空（0.016 は葉の反射率、0.8 は隠れの補正。汎用の計算と同じ値になる）
+    let shine = lighting::F_AB(0.62, saturate(dot(n, v)) + 0.0001);
+    var sum = sky_light(n) * (front + (0.016 * shine.x + shine.y) * 0.8) * occ + sky_light(-n) * back;
+    for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
+        let light = &view_bindings::lights.directional_lights[i];
+        let l = (*light).direction_to_light.xyz;
+        let d = dot(n, l);
+        var e = (*light).color.rgb * (front * saturate(d) + back * saturate(-d)) / PI;
+@if(ATMOSPHERE) {
+        let a = view_bindings::atmosphere;
+        let q = clamp_to_surface(a, (a.world_to_atmosphere * vec4(p.xyz, 1.0)).xyz);
+        let r = length(q);
+        let mu = dot(l, q / r);
+        e *= lighting::sample_transmittance_lut(r, mu) * calculate_visible_sun_ratio(a, r, mu, (*light).sun_disk_angular_size);
+}
+        if (any(e > vec3(0.0)) && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            e *= shadows::fetch_directional_shadow(i, p, side * select(-1.0, 1.0, dot(side, l) >= 0.0), z, xy);
+        }
+        sum += e;
+    }
+    return sum * view.exposure;
+}
+
 @if(!PREPASS_PIPELINE)
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
-@if(VISIBILITY_RANGE_DITHER)
+@if(VISIBILITY_RANGE_DITHER && !DEPTH_PREPASS)
     pbr_functions::visibility_range_dither(in.position, in.visibility_range_dither);
     let code = u32(in.uv_b.x + 0.5);
     var pbr = pbr_input_from_standard_material(in, front);
@@ -211,11 +301,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     pbr.world_normal = normalize(in.world_normal);
     pbr.N = n;
     var out: FragmentOutput;
-    out.color = apply_pbr_lighting(pbr);
-    // ごくまれに、真横を向いた葉で値が壊れる（NaN か無限大）。残像をならす処理が抱え込むと、
-    // 葉が真っ黒なまま何秒も残るので、ここで見つけて近い暗さに置き換える
-    if (any((bitcast<vec3<u32>>(out.color.rgb) & vec3(0x7f800000u)) == vec3(0x7f800000u))) {
-        out.color = vec4(color * 0.12, 1.0);
+    let away = distance(in.world_position.xyz, view.world_position.xyz);
+    let view_z = dot(vec4(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
+    // 作業灯が届く場所では、遠くてもきちんと計算する
+    let near_lamps = clustering::unpack_clusterable_object_index_ranges(clustering::view_fragment_cluster_index(in.position.xy, view_z, false));
+    let lamps = near_lamps.first_reflection_probe_index_offset > near_lamps.first_point_light_index_offset;
+    if (away + hash21(floor(in.position.xy)) * 10.0 > 35.0 && !lamps) {
+        out.color = vec4(far_leaf(in.world_position, n, pbr.world_normal, color, pbr.material.diffuse_transmission,
+            pbr.diffuse_occlusion, view_z, in.position.xy), 1.0);
+    } else {
+        out.color = apply_pbr_lighting(pbr);
     }
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
