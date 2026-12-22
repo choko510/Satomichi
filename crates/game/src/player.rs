@@ -174,6 +174,7 @@ impl Plugin for PlayerPlugin {
             .init_resource::<Local>()
             .init_resource::<Placed>()
             .add_message::<Notice>()
+            .add_message::<Site>()
             .insert_resource(Time::<Fixed>::from_hz(60.0))
             .add_systems(PreUpdate, read_input.after(bevy::input::InputSystems).run_if(resource_exists::<Sim>))
             .add_systems(FixedUpdate, (sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>))
@@ -435,10 +436,17 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
     }
 }
 
+/// 計算からの知らせ（崩落の予告など）。音、粒子、画面表示が読む。
+#[derive(Message, Clone, Copy)]
+pub struct Site(pub sim_core::SimEvent);
+
 /// 計算を1刻み進め、1回だけ効く入力を消す。
-fn tick(mut sim: ResMut<Sim>, mut players: ResMut<Players>) {
+fn tick(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut out: MessageWriter<Site>) {
     if !sim.paused && !sim.replay_done() {
         sim.step();
+    }
+    for e in sim.events.drain(..) {
+        out.write(Site(e));
     }
     for p in &mut players.0 {
         p.input.pressed = false;

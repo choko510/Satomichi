@@ -145,7 +145,7 @@ pub fn stage(sim: &Sim, fleet: &mut crate::machines::Machines) -> crate::player:
     for m in &mut fleet.0 {
         m.driver = Some(100 + m.kind as u8);
         match m.kind {
-            crate::machines::Kind::Digger => m.place(floor(l.at(face - 6.0)), yaw),
+            crate::machines::Kind::Digger => m.place(floor(l.at(face - 5.2)), yaw),
             crate::machines::Kind::Shovel => m.place(floor(l.at(33.0) + r * 5.5), yaw + 0.5),
             crate::machines::Kind::Dozer => m.place(floor(l.at(26.0) - r * 4.0), yaw + 2.9),
             crate::machines::Kind::Paver => m.place(floor(l.at(36.0) - r * 8.0), yaw + 0.3),
@@ -175,4 +175,25 @@ pub fn belt(sim: &Sim) -> crate::site::Belt {
     let mut b = crate::site::Belt::default();
     b.path = path;
     b
+}
+
+/// 撮影用に、掘削機を動かし続ける人。
+pub fn operator(fleet: &crate::machines::Machines) -> crate::player::Player {
+    let mut p = crate::player::Player::new(100, fleet.0[0].pose.pos, 0.0);
+    p.on = Some(0);
+    p.yaw = -0.35;
+    p.pitch = 0.05;
+    p.input.primary = true;
+    p.input.go.y = 0.3;
+    p
+}
+
+/// 切羽（いちばん奥の面）をなでるように、ドラムを動かし続ける。
+pub fn sweep(mut players: ResMut<crate::player::Players>, sim: Option<Res<Sim>>) {
+    let Some(sim) = sim else { return };
+    let t = sim.world.tick as f32 / 60.0;
+    for p in players.0.iter_mut().filter(|p| p.on == Some(0)) {
+        p.yaw = (t * 0.55).sin() * 0.62;
+        p.pitch = 0.16 + (t * 0.83).sin() * 0.34;
+    }
 }

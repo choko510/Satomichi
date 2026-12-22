@@ -32,7 +32,8 @@ pub struct ShotsPlugin(pub Option<String>);
 impl Plugin for ShotsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Shots { only: self.0.clone(), views: vec![], i: 0, frames: 0, since: 0.0, taken: false })
-            .add_systems(Update, run);
+            .add_systems(Update, run)
+            .add_systems(FixedPreUpdate, crate::demo::sweep);
     }
 }
 
@@ -53,7 +54,7 @@ fn views(sim: &Sim) -> Vec<View> {
     let v = |name, eye, look, hour, ev, mist| View { name, eye, look, hour, ev, mist };
     let face = l.len() * 0.72;
     vec![
-        v("digger", l.at(face - 15.0) + Vec3::Y * 1.8 - r * 1.8, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
+        v("digger", l.at(face - 12.5) + Vec3::Y * 2.0 - r * 1.7, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
         v("yard", l.at(20.0) + Vec3::Y * 2.4 + r * 6.0, l.at(33.0) + Vec3::Y * 1.2 - r * 1.0, 14.6, 0.0, 0.2),
         v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
         v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),

@@ -416,8 +416,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let q = dot(p, vec3(0.31, 1.0, 0.17)) * 9.0 + vnoise3(p * 2.1) * 2.4;
         let groove = sin(q * 6.283) * 0.5 + 0.5;
         let near = 1.0 - smoothstep(12.0, 30.0, t.dist);
-        s.normal += normalize(vec3(0.31, 1.0, 0.17)) * cos(q * 6.283) * 0.22 * near * (1.0 - in.color.r);
-        s.color *= mix(1.0, 0.86 + groove * 0.2, near);
+        s.normal += normalize(vec3(0.31, 1.0, 0.17)) * cos(q * 6.283) * 0.09 * near * (1.0 - in.color.r);
+        s.color *= mix(1.0, 0.95 + groove * 0.07, near);
         if (in.color.g > 0.02) {
             var r = sample_layer(7u, t, 1.7);
             r.color *= vec3(0.8, 0.7, 0.6);

@@ -81,7 +81,8 @@ pub struct Belt {
     /// 描いたときの道と出口
     drawn: (Vec<Vec3>, Option<[i32; 3]>),
     parts: Vec<Entity>,
-    scroll: Vec<(Entity, Vec3, Vec3)>,
+    /// 出口から掘削機までの、ベルト上面の折れ線
+    line: Vec<Vec3>,
     phase: f32,
     lift: f32,
 }
@@ -115,19 +116,18 @@ fn belt(
     sim: Res<Sim>,
     models: Res<Models>,
     time: Res<Time>,
-    mut at: Query<&mut Transform>,
 ) {
     let belt = &mut *belt;
     let outlet = sim.world.conveyor.outlet;
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);
-    belt.phase = (belt.phase + time.delta_secs() * 2.2 * belt.lift).rem_euclid(PITCH);
+    belt.phase = (belt.phase + time.delta_secs() * 2.2 * belt.lift).rem_euclid(3000.0);
     if belt.drawn.0 != belt.path || belt.drawn.1 != outlet {
         belt.drawn = (belt.path.clone(), outlet);
         for e in belt.parts.drain(..) {
             commands.entity(e).despawn();
         }
-        belt.scroll.clear();
+        belt.line.clear();
         if let (Some(o), false) = (outlet, belt.path.is_empty()) {
             let end = from_g(o);
             // 道の右端に寄せて置く
@@ -153,9 +153,7 @@ fn belt(
                     t.scale.z = a.distance(b) / PITCH;
                     t.translation -= t.up() * 1.0;
                     belt.parts.push(models.spawn(&mut commands, "conveyor", t));
-                    let b2 = models.spawn(&mut commands, "conveyor_belt", t);
-                    belt.parts.push(b2);
-                    belt.scroll.push((b2, t.translation, t.forward().as_vec3()));
+                    belt.parts.push(models.spawn(&mut commands, "conveyor_belt", t));
                 }
             }
             if let Some(next) = line.get(1) {
@@ -164,14 +162,56 @@ fn belt(
                 t.translation -= Vec3::Y * 1.0;
                 belt.parts.push(models.spawn(&mut commands, "conveyor_head", t));
             }
+            belt.line = line;
         }
     }
-    let _ = (&belt.scroll, &mut at);
 }
 
 /// ベルトの上を流れる土の位置を求めるための、道の長さと進み。
 impl Belt {
+    /// 0 = 止まっている、1 = 動いている
     pub fn moving(&self) -> f32 {
         self.lift
+    }
+    /// 動き始めてから流れた距離（m）
+    pub fn travel(&self) -> f32 {
+        self.phase
+    }
+    /// 出口の向き
+    pub fn end_dir(&self) -> Vec3 {
+        match &self.line[..] {
+            [a, b, ..] => (*a - *b).with_y(0.0).normalize_or(Vec3::NEG_Z),
+            _ => Vec3::NEG_Z,
+        }
+    }
+    /// 掘削機側から `s` m 進んだベルトの上と、横の向き
+    pub fn along(&self, s: f32) -> Option<(Vec3, Vec3)> {
+        let mut s = s;
+        if s < 0.0 {
+            return None;
+        }
+        for w in self.line.windows(2).rev() {
+            let l = w[0].distance(w[1]);
+            if s <= l {
+                let d = (w[0] - w[1]) / l.max(1e-3);
+                return Some((w[1] + d * s, d.cross(Vec3::Y).normalize_or_zero()));
+            }
+            s -= l;
+        }
+        None
+    }
+    /// いちばん近いところまでの、掘削機側からの距離
+    pub fn nearest(&self, p: Vec3) -> f32 {
+        let (mut best, mut at, mut s) = (f32::MAX, 0.0, 0.0);
+        for w in self.line.windows(2).rev() {
+            let l = w[0].distance(w[1]);
+            let t = ((p - w[1]).dot(w[0] - w[1]) / (l * l).max(1e-4)).clamp(0.0, 1.0);
+            let d = p.distance(w[1].lerp(w[0], t));
+            if d < best {
+                (best, at) = (d, s + t * l);
+            }
+            s += l;
+        }
+        at
     }
 }

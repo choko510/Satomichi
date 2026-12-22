@@ -4,6 +4,7 @@
 mod cavelight;
 mod demo;
 mod foliage;
+mod fx;
 mod ground;
 mod machines;
 mod mesher;
@@ -56,7 +57,7 @@ fn main() {
                 ..default()
             }),
     );
-    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin, props::PropsPlugin, machines::MachinesPlugin, player::PlayerPlugin, site::SitePlugin));
+    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin, props::PropsPlugin, machines::MachinesPlugin, player::PlayerPlugin, site::SitePlugin, fx::FxPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -90,6 +91,7 @@ fn load(
         commands.insert_resource(placed);
         commands.insert_resource(demo::belt(&s));
         commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
+        commands.insert_resource(player::Players(vec![demo::operator(&fleet)]));
     }
     commands.insert_resource(fleet);
     commands.insert_resource(s);

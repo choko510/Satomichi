@@ -81,6 +81,15 @@ impl Models {
         commands.entity(ids[0]).insert(parts);
         ids[0]
     }
+    /// 色と汚れを変えた素材を作る。
+    pub fn tinted(&self, name: &str, color: Color, mats: &mut Assets<PropMat>) -> Handle<PropMat> {
+        let mut m = mats.get(&self.mesh(name).1).expect("素材").clone();
+        m.base.base_color = color;
+        m.extension.params.base = color.to_linear().to_vec4();
+        m.extension.params.kind.y = 0.0;
+        m.extension.params.kind.z = 0.0;
+        mats.add(m)
+    }
     /// 1つのメッシュと素材だけを取り出す（たくさん並べるもの用）。
     pub fn mesh(&self, name: &str) -> (Handle<Mesh>, Handle<PropMat>) {
         let p = &self.defs[name][0].prims[0];
@@ -133,7 +142,7 @@ struct Loading(Vec<Handle<Gltf>>);
 
 /// 光の格子の位置などを、全部の素材に一度に渡すための小さなテクスチャ。
 #[derive(Resource)]
-struct Info(Handle<Image>);
+pub struct Info(pub Handle<Image>);
 
 pub struct PropsPlugin;
 impl Plugin for PropsPlugin {
