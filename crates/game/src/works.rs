@@ -747,11 +747,36 @@ impl Grid {
             let g = |dx: f32, dz: f32| h(p.x + dx, p.z + dz);
             Vec3::new(g(-0.8, 0.0) - g(0.8, 0.0), 1.6, g(0.0, -0.8) - g(0.0, 0.8)).normalize()
         };
+        // 高さを変えずに、斜面の表面まで横へ動かす
+        let hug = |mut p: Vec3| {
+            for _ in 0..8 {
+                let g = Vec2::new(h(p.x + 0.3, p.z) - h(p.x - 0.3, p.z), h(p.x, p.z + 0.3) - h(p.x, p.z - 0.3)) / 0.6;
+                let d = g * ((h(p.x, p.z) - p.y) / g.length_squared().max(0.05));
+                let d = d.clamp_length_max(0.4);
+                (p.x, p.z) = (p.x - d.x, p.z - d.y);
+            }
+            p
+        };
         let mut beams = Vec::new();
         let mut add = |pts: Vec<Option<Vec3>>| {
-            for run in pts.split(|p| p.is_none()).filter(|r| r.len() >= 3) {
+            for run in pts.split(|p| p.is_none()).filter(|r| r.len() >= 7) {
                 let mut p: Vec<Vec3> = run.iter().flatten().copied().collect();
                 relax(&mut p);
+                // なめらかにすると、谷折りの角をまたいで宙に浮く。1点ずつ斜面へ寄せ、間が開いたら足す
+                p.iter_mut().for_each(|q| *q = hug(*q));
+                let mut k = 0;
+                while k + 1 < p.len() && p.len() < 4000 {
+                    let (a, b) = (p[k], p[k + 1]);
+                    let m = hug((a + b) / 2.0);
+                    // 直線から外れる（角になっている）ところも、細かく分ける
+                    let bend = m.distance((a + b) / 2.0);
+                    let l = a.distance(b);
+                    if l > 0.7 || l > 0.2 && bend > 0.05 {
+                        p.insert(k + 1, m);
+                    } else {
+                        k += 1;
+                    }
+                }
                 let n = p.len();
                 // 1マスごとに分けておき、足元が崩れたところだけ外せるようにする
                 let frames: Vec<Frame> = (0..n)
@@ -801,7 +826,21 @@ fn frames(mut commands: Commands, mut works: ResMut<Works>, sim: Res<Sim>, groun
         return;
     }
     g.since = 0.0;
-    let now: Vec<bool> = g.beams.iter().map(|b| b.path.iter().zip(&b.base).all(|(f, h)| (-0.6..0.4).contains(&(sim.surface(f.0.x, f.0.z) - h)))).collect();
+    let sound: Vec<bool> = g.beams.iter().map(|b| b.path.iter().zip(&b.base).all(|(f, h)| (-0.35..0.35).contains(&(sim.surface(f.0.x, f.0.z) - h)))).collect();
+    // まわりが外れて短く残った切れ端は、宙に浮いて見えるので外す
+    let joined = |a: usize, b: usize| g.beams[a].path[g.beams[a].path.len() - 1].0.distance(g.beams[b].path[0].0) < 0.01;
+    let mut now = sound.clone();
+    let mut k = 0;
+    while k < sound.len() {
+        let mut e = k + 1;
+        while sound[k] && e < sound.len() && sound[e] && joined(e - 1, e) {
+            e += 1;
+        }
+        if e - k < 3 {
+            now[k..e].fill(false);
+        }
+        k = e;
+    }
     if now == g.alive {
         return;
     }

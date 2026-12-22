@@ -66,8 +66,9 @@ fn at_brow(eye: Transform) -> Transform {
 #[derive(Component)]
 pub struct Beam(pub u8);
 
-const SHADOWED: usize = 3;
+const SHADOWED: usize = 2;
 fn near_shadows(
+    mut commands: Commands,
     sim: Res<Sim>,
     sky: Res<crate::sky::Sky>,
     cams: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
@@ -92,6 +93,8 @@ fn near_shadows(
         let on = near.iter().any(|n| n.2 == e);
         if l.shadow_maps_enabled != on {
             l.shadow_maps_enabled = on;
+            // 木の影は、影だけの層にある
+            commands.entity(e).insert(bevy::camera::visibility::RenderLayers::from_layers(&[0, crate::foliage::SHADOW_LAYER]));
         }
     }
 }

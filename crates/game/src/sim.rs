@@ -32,6 +32,8 @@ pub struct Sim {
     pub trees: Trees,
     /// 建物など、通り抜けられない箱
     pub solids: Vec<Solid>,
+    /// `solids` のうち、はじめの何個が動かせない家か
+    pub houses: usize,
 }
 
 /// 向きのある箱。
@@ -192,6 +194,7 @@ impl Sim {
             epoch: 0,
             trees: Trees::default(),
             solids: Vec::new(),
+            houses: 0,
         };
         s.solids = s
             .feat
@@ -207,11 +210,7 @@ impl Sim {
                 }
             })
             .collect();
-        let yard = feature_point(s.feat.yard);
-        for (_, at, yaw, half) in crate::yard::SOLID {
-            let p = yard + Vec3::new(at[0], 0.0, at[1]);
-            s.solids.push(Solid { at: p.with_y(s.surface(p.x, p.z) + half[1]), yaw, half: Vec3::from_array(half) });
-        }
+        s.houses = s.solids.len();
         s.trees = Trees::new(&s.feat.trees, &s.base);
         s.trees.refresh(&s.world.terrain, true);
         s

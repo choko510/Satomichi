@@ -158,10 +158,9 @@ fn vertex(vertex_in: Vertex) -> Vary {
     let q = place(v.position, nor, v.uv_b, v.color, vertex_in.instance_index);
     // 影だけは風で揺らさない。影の画像は粗いので、揺らすと地面に黒いもやが這って見える
 @if(PREPASS_PIPELINE && !MOTION_VECTOR_PREPASS)
-    let amp = 0.0;
+    let p = q.p;
 @else
-    let amp = v.color.g;
-    let p = q.p + sway(q.p, amp, v.color.b, globals.time);
+    let p = q.p + sway(q.p, v.color.g, v.color.b, globals.time);
     out.world_position = vec4(p, 1.0);
     out.position = position_world_to_clip(p);
     out.uv = v.uv;
@@ -174,7 +173,7 @@ fn vertex(vertex_in: Vertex) -> Vary {
     out.position.z = min(out.position.z, 1.0);
 }
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS)
-    out.previous_world_position = vec4(q.p + sway(q.p, amp, v.color.b, globals.time - globals.delta_time), 1.0);
+    out.previous_world_position = vec4(q.p + sway(q.p, v.color.g, v.color.b, globals.time - globals.delta_time), 1.0);
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = vertex_in.instance_index;
 @if(VISIBILITY_RANGE_DITHER)
@@ -265,7 +264,7 @@ fn sky_light(n: vec3<f32>) -> vec3<f32> {
 // 遠くの葉だけの、軽い光の計算。日光、影、空の光、裏から透ける光を1回ずつ足す。
 // 汎用の計算は影を2回、空を4回読むので、葉が何枚も重なる森では3倍以上重い
 @if(!PREPASS_PIPELINE)
-fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, through: f32, occ: vec3<f32>, z: f32, xy: vec2<f32>) -> vec3<f32> {
+fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, through: f32, occ: vec3<f32>, z: f32, xy: vec2<f32>, lift: f32) -> vec3<f32> {
     let front = color * (1.0 - through);
     let back = color * through;
     let v = normalize(view.world_position.xyz - p.xyz);
@@ -285,7 +284,7 @@ fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, throu
         e *= lighting::sample_transmittance_lut(r, mu) * calculate_visible_sun_ratio(a, r, mu, (*light).sun_disk_angular_size);
 }
         if (any(e > vec3(0.0)) && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            e *= shadows::fetch_directional_shadow(i, p, side * select(-1.0, 1.0, dot(side, l) >= 0.0), z, xy);
+            e *= shadows::fetch_directional_shadow(i, p + vec4(l * lift, 0.0), side * select(-1.0, 1.0, dot(side, l) >= 0.0), z, xy);
         }
         sum += e;
     }
@@ -353,6 +352,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // 葉の集まりは互いに隠し合うので、縁に映る空は1枚の板よりずっと弱い。
         // 弱めないと、夕暮れに森全体が白く粉をふいたように見える
         pbr.specular_occlusion *= ao * 0.38;
+        // すすきの穂は、遠くでは白い点に見えてしまうので、草の色になじませる
+        if (code == 14u) { color = mix(color, vec3(0.15, 0.15, 0.055), smoothstep(50.0, 150.0, distance(in.world_position.xyz, view.world_position.xyz)) * 0.75); }
         // 裏から光が当たった葉は黄色く透ける
         color *= vec3(1.0, 1.0, 0.92);
     }
@@ -368,7 +369,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let lamps = near_lamps.first_reflection_probe_index_offset > near_lamps.first_point_light_index_offset;
     if (away + hash21(floor(in.position.xy)) * 10.0 > 35.0 && !lamps) {
         out.color = vec4(far_leaf(in.world_position, n, pbr.world_normal, color, pbr.material.diffuse_transmission,
-            pbr.diffuse_occlusion, view_z, in.position.xy), 1.0);
+            pbr.diffuse_occlusion, view_z, in.position.xy,
+            // 遠くの木は、葉の形ではなく単純な立体で影を落とす（foliage.rs の HULL）。葉が自分の立体に隠れないよう、太陽の側へずらして調べる
+            2.4 * smoothstep(36.0, 60.0, away) * f32(code < 28u)), 1.0);
     } else {
         out.color = apply_pbr_lighting(pbr);
     }

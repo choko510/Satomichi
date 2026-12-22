@@ -69,6 +69,20 @@ impl Plugin for SkyPlugin {
             .insert_resource(ClearColor(Color::BLACK))
             .add_systems(Startup, setup)
             .add_systems(Update, (advance, fog_follow));
+        if let Some(r) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            use bevy::render::{Render, RenderSystems};
+            r.add_systems(Render, rest_probe.after(RenderSystems::PrepareBindGroups).before(RenderSystems::Render));
+        }
+    }
+}
+
+/// 空の映り込みの画像は、4コマに1回だけ作り直す。空はゆっくりしか変わらないのに、毎コマ作ると約0.7msかかる。
+fn rest_probe(mut commands: Commands, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>) {
+    *n = n.wrapping_add(1);
+    if *n > 300 && !n.is_multiple_of(4) {
+        for e in &probes {
+            commands.entity(e).remove::<bevy::pbr::generate::GeneratorBindGroups>();
+        }
     }
 }
 
@@ -118,7 +132,7 @@ pub fn camera_bundle() -> impl Bundle {
                 constant_object_thickness: 0.5,
                 ..default()
             },
-            ContactShadows { length: 0.35, ..default() },
+            ContactShadows { length: 0.35, linear_steps: 8, ..default() },
             ShadowFilteringMethod::Temporal,
             VolumetricFog { ambient_intensity: 0.0, step_count: 48, jitter: 0.6, ..default() },
         ),
@@ -132,6 +146,7 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
     commands.spawn(air);
     commands.spawn((
         Sun,
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, crate::foliage::SHADOW_LAYER]),
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
             shadow_maps_enabled: true,
@@ -141,7 +156,7 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
             ..default()
         },
         CascadeShadowConfigBuilder {
-            num_cascades: 4,
+            num_cascades: 3,
             minimum_distance: 0.1,
             maximum_distance: 420.0,
             first_cascade_far_bound: 14.0,
@@ -149,11 +164,13 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
         }
         .build(),
         VolumetricLight,
-        SunDisk::EARTH,
+        // 実物の2.2倍。実物どおりだと、画面では点のように小さく見える
+        SunDisk { angular_size: SunDisk::EARTH.angular_size * 2.2, intensity: 1.0 },
         Transform::default(),
     ));
     commands.spawn((
         Moon,
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, crate::foliage::SHADOW_LAYER]),
         DirectionalLight {
             illuminance: 0.0,
             color: Color::srgb(0.86, 0.91, 1.0),

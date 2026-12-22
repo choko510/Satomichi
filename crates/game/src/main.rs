@@ -218,6 +218,7 @@ fn ready(
     let (at, yaw) = save::spawn_point(&s);
     let mut players = vec![player::Player::new(0, at, yaw)];
     let mut fleet = machines::park(&s);
+    commands.insert_resource(yard::Yard::new(&s));
     let mut placed = Some(player::Placed::new(&s));
     if args.staged() && args.world.is_some() {
         // 保存した世界をそのまま眺める

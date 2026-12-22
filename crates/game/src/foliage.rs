@@ -9,7 +9,7 @@ use crate::sky::MainCamera;
 use crate::textures;
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::VisibilityRange,
+    camera::visibility::{RenderLayers, VisibilityRange},
     gltf::{Gltf, GltfMesh},
     light::NotShadowCaster,
     mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues},
@@ -96,8 +96,13 @@ pub struct LeafTextures(pub [Vec<u8>; 2]);
 /// 木の区画の大きさ（m）。
 const CHUNK: f32 = 32.0;
 /// 1本ずつ置く距離と、近景・中景の境目（m）。
-const NEAR: f32 = 44.0;
-const MID: f32 = 92.0;
+const NEAR: f32 = 64.0;
+const MID: f32 = 118.0;
+/// これより近い区画では、板ではなく中景の形で影を落とす（m）。
+const SHADE: f32 = 34.0;
+/// 影だけを落とすものの層。カメラには映らず、太陽、月、作業灯にだけ見える。
+/// 細かい葉の形で影の画像を何段も描くと、画面を描くより重くなるため、影は軽い形に任せる
+pub const SHADOW_LAYER: usize = 2;
 
 #[derive(Clone)]
 struct Tree {
@@ -114,14 +119,19 @@ struct Tree {
 #[derive(Default)]
 struct Chunk {
     trees: Vec<Tree>,
-    far: Option<Entity>,
+    /// 板の木をまとめたもの：見える側と、影だけを落とす側
+    far: Option<[Entity; 2]>,
     near: Vec<(usize, [Option<Entity>; 2])>,
+    /// 近くの木の影だけを落とす、軽い形（木の番号と）
+    shade: Vec<(usize, Entity)>,
     dirty: bool,
 }
 
 #[derive(Resource)]
 pub struct Forest {
     mat: Handle<LeafMat>,
+    /// 影だけを落とす立体の素材
+    plain: Handle<StandardMaterial>,
     chunks: Vec<Chunk>,
     n: i32,
     lods: BTreeMap<u8, [Handle<Mesh>; 2]>,
@@ -192,6 +202,52 @@ impl Merge {
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, self.uv1)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+}
+
+/// 遠くの木が影を落とすときの輪郭。名前、木の高さ（m）、下から順の [高さ, 半径]（木の高さを1とする）。`tools/hull.py` で絵から測った。
+/// 板の木は絵の7割が透明で、影の画像を何段も塗ると重い。穴のない形なら、ほとんど手間がかからない
+#[allow(clippy::type_complexity)]
+const HULL: [(&str, f32, [[f32; 2]; 8]); 9] = [
+    ("cedar", 18.0, [[0.000, 0.013], [0.164, 0.013], [0.203, 0.074], [0.388, 0.101], [0.572, 0.081], [0.758, 0.051], [0.942, 0.026], [1.000, 0.002]]),
+    ("cedar_tall", 24.0, [[0.000, 0.010], [0.379, 0.010], [0.409, 0.045], [0.546, 0.081], [0.684, 0.077], [0.820, 0.049], [0.957, 0.023], [1.000, 0.002]]),
+    ("broad", 10.0, [[0.000, 0.020], [0.309, 0.020], [0.343, 0.064], [0.495, 0.278], [0.647, 0.311], [0.800, 0.263], [0.952, 0.129], [1.000, 0.002]]),
+    ("cedar_old", 18.0, [[0.000, 0.010], [0.411, 0.010], [0.439, 0.048], [0.569, 0.085], [0.700, 0.079], [0.830, 0.053], [0.960, 0.026], [1.000, 0.002]]),
+    ("hinoki", 18.0, [[0.000, 0.011], [0.259, 0.011], [0.294, 0.067], [0.457, 0.120], [0.621, 0.101], [0.785, 0.077], [0.949, 0.051], [1.000, 0.002]]),
+    ("konara", 10.0, [[0.000, 0.019], [0.332, 0.019], [0.364, 0.042], [0.512, 0.245], [0.659, 0.258], [0.807, 0.232], [0.954, 0.159], [1.000, 0.002]]),
+    ("maple", 10.0, [[0.000, 0.019], [0.266, 0.019], [0.300, 0.060], [0.463, 0.239], [0.625, 0.391], [0.787, 0.252], [0.949, 0.118], [1.000, 0.002]]),
+    ("pine", 10.0, [[0.000, 0.015], [0.463, 0.015], [0.489, 0.054], [0.604, 0.134], [0.718, 0.113], [0.832, 0.095], [0.946, 0.050], [0.981, 0.002]]),
+    ("bamboo", 10.0, [[0.000, 0.055], [0.034, 0.055], [0.071, 0.053], [0.247, 0.051], [0.424, 0.188], [0.600, 0.221], [0.776, 0.174], [0.831, 0.002]]),
+];
+const SIDES: u32 = 6;
+
+/// 影だけを落とす立体をためる。
+#[derive(Default)]
+struct Hulls {
+    pos: Vec<[f32; 3]>,
+    idx: Vec<u32>,
+}
+impl Hulls {
+    fn add(&mut self, look: u8, t: Transform) {
+        let Some((_, tall, rings)) = HULL.iter().find(|h| h.0 == LOOKS[look as usize]) else { return };
+        let base = self.pos.len() as u32;
+        for [y, r] in rings {
+            for k in 0..SIDES {
+                let a = Vec2::from_angle(k as f32 / SIDES as f32 * std::f32::consts::TAU) * *r;
+                self.pos.push(t.transform_point(Vec3::new(a.x, *y, a.y) * *tall).to_array());
+            }
+        }
+        for (j, k) in (0..rings.len() as u32 - 1).flat_map(|j| (0..SIDES).map(move |k| (j, k))) {
+            let q = |j: u32, k: u32| base + j * SIDES + k % SIDES;
+            self.idx.extend([q(j, k), q(j + 1, k + 1), q(j, k + 1), q(j, k), q(j + 1, k), q(j + 1, k + 1)]);
+        }
+    }
+    fn mesh(self) -> Mesh {
+        let up = vec![[0.0, 1.0, 0.0]; self.pos.len()];
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, up)
             .with_inserted_indices(Indices::U32(self.idx))
     }
 }
@@ -295,7 +351,7 @@ fn prepare(
     gmeshes: Res<Assets<GltfMesh>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
-    mut mats: ResMut<Assets<LeafMat>>,
+    (mut mats, mut plains): (ResMut<Assets<LeafMat>>, ResMut<Assets<StandardMaterial>>),
     sim: Option<Res<Sim>>,
     ground: Option<Res<GroundMaterials>>,
     tex: Option<ResMut<LeafTextures>>,
@@ -367,7 +423,8 @@ fn prepare(
     let _ = images.insert(&e.leaf_a, textures::to_image(a, true, true));
     let _ = images.insert(&e.leaf_b, textures::to_image(b, true, false));
 
-    outer_forest(&mut commands, &sim, &cards, &mat, &mut meshes);
+    let plain = plains.add(StandardMaterial::default());
+    outer_forest(&mut commands, &sim, &cards, &mat, &plain, &mut meshes);
     let n = (sim.world.terrain.size as f32 / 4.0 / CHUNK) as i32;
     let mut chunks: Vec<Chunk> = (0..n * n).map(|_| Chunk { dirty: true, ..default() }).collect();
     let g = sim_core::METER_G as f32;
@@ -400,6 +457,7 @@ fn prepare(
         .collect();
     commands.insert_resource(Forest {
         mat,
+        plain,
         chunks,
         n,
         lods: lod_meshes.into_iter().map(|(k, m)| (k, m.map(|m| meshes.add(m)))).collect(),
@@ -414,7 +472,7 @@ fn prepare(
 }
 
 /// 遊ぶ範囲の外の森。近づけないので、板の木だけをまとめて並べる。
-fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, mat: &Handle<LeafMat>, meshes: &mut Assets<Mesh>) {
+fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, mat: &Handle<LeafMat>, plain: &Handle<StandardMaterial>, meshes: &mut Assets<Mesh>) {
     const AREA: i32 = 128;
     let play = sim.world.terrain.size as f32 / 4.0;
     let h = |x: f32, z: f32| macro_at(&sim.feat.macro_h, x, z) / sim_core::METER as f32;
@@ -444,6 +502,10 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, 
     let seed = sim.world.cfg.seed;
     for (az, ax) in (lo..=hi).flat_map(|z| (lo..=hi).map(move |x| (z, x))) {
         let mut m = Merge::default();
+        let mut hulls = Hulls::default();
+        // 影が届くのは、遊ぶ範囲のまわりだけ
+        let far = |a: i32| a < -1 || a > (play as i32) / AREA;
+        let shade = !far(ax) && !far(az);
         // 遊ぶ範囲からの、区画の距離
         let away = |a: i32| (-a * AREA - AREA).max(a * AREA - play as i32).max(0) as f32;
         let thin = away(ax).max(away(az)) > OUTER - 60.0;
@@ -472,15 +534,18 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, 
                 .with_rotation(Quat::from_rotation_y(rnd(gx, gz, 16) * std::f32::consts::TAU))
                 .with_scale(Vec3::new(s * wide, s, s * wide));
             let r = rnd(gx, gz, 17);
-            m.add(&if thin { &light } else { cards }[&look(kind, Vec3::new(x, y, z), seed)], t, |_, c| c[2] = r);
+            let look = look(kind, Vec3::new(x, y, z), seed);
+            m.add(&if thin { &light } else { cards }[&look], t, |_, c| c[2] = r);
+            if shade {
+                hulls.add(look, t);
+            }
         }
         if m.idx.is_empty() {
             continue;
         }
-        let e = commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(mat.clone()), Transform::default())).id();
-        let far = |a: i32| a < -1 || a > (play as i32) / AREA;
-        if far(ax) || far(az) {
-            commands.entity(e).insert(NotShadowCaster);
+        commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(mat.clone()), Transform::default(), NotShadowCaster));
+        if shade {
+            commands.spawn((Mesh3d(meshes.add(hulls.mesh())), MeshMaterial3d(plain.clone()), Transform::default(), RenderLayers::layer(SHADOW_LAYER)));
         }
     }
 }
@@ -496,7 +561,7 @@ fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<Res
         commands.entity(e).despawn();
     }
     for c in &mut f.chunks {
-        for e in c.near.drain(..).flat_map(|n| n.1).flatten() {
+        for e in c.near.drain(..).flat_map(|n| n.1).flatten().chain(c.shade.drain(..).map(|s| s.1)) {
             commands.entity(e).despawn();
         }
         for t in &mut c.trees {
@@ -520,12 +585,15 @@ fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<R
         let Some(i) = c.trees.iter().position(|t| t.id == id && t.alive) else { continue };
         c.trees[i].alive = false;
         c.dirty = true;
+        if let Some(k) = c.shade.iter().position(|(j, _)| *j == i) {
+            commands.entity(c.shade.swap_remove(k).1).despawn();
+        }
         if let Some(k) = c.near.iter().position(|(j, _)| *j == i) {
             let (_, es) = c.near.swap_remove(k);
             let axis = Vec3::Y.cross(Vec3::new(dir.x, 0.0, dir.y)).normalize_or(Vec3::Z);
             for e in es.into_iter().flatten() {
                 let rot = at.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
-                commands.entity(e).insert(Falling { t: 0.0, axis, rot });
+                commands.entity(e).insert(Falling { t: 0.0, axis, rot }).remove::<NotShadowCaster>();
             }
         }
     }
@@ -581,32 +649,51 @@ fn stream_trees(
                 }
                 budget -= 1;
                 c.dirty = false;
-                if let Some(e) = c.far.take() {
+                for e in c.far.take().into_iter().flatten() {
                     commands.entity(e).despawn();
                 }
                 let mut m = Merge::default();
+                let mut hulls = Hulls::default();
                 for t in c.trees.iter().filter(|t| t.alive) {
                     let Some(card) = f.cards.get(&t.look) else { continue };
                     let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
                     let r = rnd(t.pos.x as i32, t.pos.z as i32, 3);
                     m.add(card, q, |_, col| col[2] = r);
+                    hulls.add(t.look, q);
                 }
                 if !m.idx.is_empty() {
-                    c.far = Some(commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(f.mat.clone()), Transform::default(), Visibility::Hidden)).id());
+                    c.far = Some([
+                        commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(f.mat.clone()), Transform::default(), Visibility::Hidden, NotShadowCaster)).id(),
+                        commands.spawn((Mesh3d(meshes.add(hulls.mesh())), MeshMaterial3d(f.plain.clone()), Transform::default(), Visibility::Hidden, RenderLayers::layer(SHADOW_LAYER))).id(),
+                    ]);
                 }
             }
-            if let Some(mut v) = c.far.and_then(|e| shown.get_mut(e).ok()) {
-                v.set_if_neq(if near { Visibility::Hidden } else { Visibility::Visible });
+            let close = d < SHADE || !c.shade.is_empty() && d < SHADE + 6.0;
+            for (e, hide) in c.far.into_iter().flatten().zip([near, close]) {
+                if let Ok(mut v) = shown.get_mut(e) {
+                    v.set_if_neq(if hide { Visibility::Hidden } else { Visibility::Visible });
+                }
+            }
+            if close && c.shade.is_empty() {
+                for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {
+                    let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
+                    let e = commands.spawn((Mesh3d(f.lods[&t.look][1].clone()), MeshMaterial3d(f.mat.clone()), q, RenderLayers::layer(SHADOW_LAYER))).id();
+                    c.shade.push((i, e));
+                }
+            } else if !close {
+                for (_, e) in c.shade.drain(..) {
+                    commands.entity(e).despawn();
+                }
             }
             if near && c.near.is_empty() {
                 for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {
                     let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
                     let m = &f.lods[&t.look];
                     let bush = LOOKS[t.look as usize].starts_with("bush");
-                    let split = if bush { 28.0 } else { NEAR };
-                    let mut one = |k: usize, r: VisibilityRange| commands.spawn((Mesh3d(m[k].clone()), MeshMaterial3d(f.mat.clone()), q, r)).id();
+                    let split = if bush { 36.0 } else { NEAR };
+                    let mut one = |k: usize, r: VisibilityRange| commands.spawn((Mesh3d(m[k].clone()), MeshMaterial3d(f.mat.clone()), q, r, NotShadowCaster)).id();
                     let a = one(0, range(0.0, split));
-                    let b = one(1, range(split, if bush { 80.0 } else { 400.0 }));
+                    let b = one(1, range(split, if bush { 110.0 } else { 400.0 }));
                     c.near.push((i, [Some(a), Some(b)]));
                 }
             } else if !near && !c.near.is_empty() && d > MID + 16.0 {

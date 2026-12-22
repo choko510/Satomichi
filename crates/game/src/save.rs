@@ -22,6 +22,9 @@ struct Meta {
     hour: f32,
     mist: f32,
     belt: Vec<Vec3>,
+    /// 現場の小物。無い保存（古い版）では、はじめの並べ方にする
+    #[serde(default)]
+    yard: Option<std::collections::BTreeMap<u32, crate::yard::Thing>>,
 }
 #[derive(Serialize, Deserialize)]
 struct Who {
@@ -53,6 +56,7 @@ pub struct Everything<'w> {
     pub mission: ResMut<'w, Mission>,
     pub sky: ResMut<'w, Sky>,
     pub belt: ResMut<'w, Belt>,
+    pub yard: ResMut<'w, crate::yard::Yard>,
 }
 
 impl Everything<'_> {
@@ -70,6 +74,7 @@ impl Everything<'_> {
             hour: self.sky.hour,
             mist: self.sky.mist,
             belt: self.belt.path.clone(),
+            yard: Some(self.yard.things.clone()),
         };
         let head = ron::to_string(&meta).map_err(|e| e.to_string())?;
         let mut b = MAGIC.to_vec();
@@ -97,6 +102,8 @@ impl Everything<'_> {
         let meta: Meta = ron::from_str(head).map_err(|e| e.to_string())?;
         let world = World::load(&b[8 + n..], (*self.sim.base).clone())?;
         self.sim.swap(world);
+        let things = meta.yard.unwrap_or_else(|| crate::yard::Yard::new(&self.sim).things);
+        self.yard.swap(things);
         *self.placed = meta.placed;
         *self.mission = meta.mission;
         self.sky.hour = meta.hour;
@@ -131,6 +138,8 @@ impl Everything<'_> {
         let Some(mut w) = fresh else { return };
         w.cfg = cfg;
         self.sim.swap(w);
+        let things = crate::yard::Yard::new(&self.sim).things;
+        self.yard.swap(things);
         *self.placed = Placed::new(&self.sim);
         *self.mission = Mission::default();
         self.belt.path.clear();

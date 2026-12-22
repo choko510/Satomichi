@@ -196,6 +196,8 @@ struct Tri {
     v: vec3<f32>,
     l: vec3<f32>,
     deep: f32,
+    // 画素とコマごとに変わる、0〜1の乱れ
+    jit: f32,
 }
 
 struct Tap { a: vec4<f32>, b: vec4<f32>, sun: f32 }
@@ -204,13 +206,15 @@ struct Tap { a: vec4<f32>, b: vec4<f32>, sun: f32 }
 const DEPTH = array<f32, 18>(0.11, 0.09, 0.09, 0.09, 0.035, 0.03, 0.045, 0.085, 0.03, 0.04, 0.055, 0.007, 0.022, 0.035, 0.03, 0.01, 0.01, 0.05);
 
 // 高さの画像をたどり、目に見える点までのずれを求める（視差）。`vt` は、面に沿った目の向き ÷ 面に垂直な成分。
-fn dig_in(layer: u32, uv: vec2<f32>, vt: vec2<f32>, depth: f32, lod: f32) -> vec3<f32> {
-    let n = 9.0 + min(length(vt), 3.0) * 5.0;
+// `px` は1画素の大きさ（uv の単位）。ずれが数画素しかない遠くでは、その分だけ荒く調べる
+fn dig_in(layer: u32, uv: vec2<f32>, vt: vec2<f32>, depth: f32, lod: f32, px: f32, jit: f32) -> vec3<f32> {
+    let n = min(7.0 + min(length(vt), 3.0) * 3.5, ceil(3.0 + length(vt) * depth / px * 0.6));
     let step = 1.0 / n;
     let d = -vt * depth * step;
     // 平均の高さがもとの面に重なるよう、少し浮かせたところから始める
-    var q = uv + vt * depth * 0.45;
-    var ray = 1.0;
+    // 始まりをコマごとに少しずらし、石の側面に出る段を、残像をならす処理に消してもらう
+    var q = uv + vt * depth * 0.45 - d * jit;
+    var ray = 1.0 + step * jit;
     var h = textureSampleLevel(tex_a, tex_samp, q, layer, lod).a;
     var last = h;
     for (var k = 0; k < 26 && h < ray; k++) {
@@ -238,7 +242,7 @@ fn self_shade(layer: u32, uv: vec2<f32>, h: f32, lt: vec2<f32>, depth: f32, lod:
 
 // 繰り返し模様を崩すため、場所ごとにずらした2枚をまぜる。
 // `vt` と `lt` は面に沿った目と太陽の向き、`depth` は凹凸の深さ（uv の単位、0 なら平ら）。
-fn tap(layer: u32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, vt: vec2<f32>, lt: vec2<f32>, depth: f32) -> Tap {
+fn tap(layer: u32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, vt: vec2<f32>, lt: vec2<f32>, depth: f32, jit: f32) -> Tap {
     var uv = uv0;
     let k = vnoise2(uv * 0.31 + f32(layer) * 7.3) * 6.0;
     let i = floor(k);
@@ -250,9 +254,12 @@ fn tap(layer: u32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, vt: vec2<f32>, 
     if (depth > 0.0) {
         let o = select(o1, o2, f > 0.5);
         let lod = max(log2(max(dot(dx, dx), dot(dy, dy)) * 4194304.0) * 0.5 - 0.5, 0.0);
-        let r = dig_in(layer, uv + o, vt, depth, lod);
+        let px = sqrt(max(dot(dx, dx), dot(dy, dy))) + 1e-7;
+        let r = dig_in(layer, uv + o, vt, depth, lod, px, jit);
         uv += r.xy;
-        t.sun = self_shade(layer, uv + o, r.z, lt, depth, lod);
+        // 粒の影が1画素より短くなる遠くでは、調べない
+        let far = smoothstep(1.0, 2.5, length(lt) * depth / px);
+        if (far > 0.0) { t.sun = mix(1.0, self_shade(layer, uv + o, r.z, lt, depth, lod), far); }
     }
     if (f < 0.99) {
         t.a = textureSampleGrad(tex_a, tex_samp, uv + o1, layer, dx, dy);
@@ -284,7 +291,7 @@ fn sample_layer(layer: u32, t: Tri, scale: f32) -> Surface {
         if (w <= 0.01) { continue; }
         let q = tap(layer, side_uv(ax, t.p) * k, side_uv(ax, t.dx) * k, side_uv(ax, t.dy) * k,
             // 見下ろす角度が浅いと、ずれが大きくなりすぎるので止める
-            side_uv(ax, t.v) / max(abs(t.v[ax]), 0.22), side_uv(ax, t.l) / max(abs(t.l[ax]), 0.2), select(0.0, depth, w > 0.35));
+            side_uv(ax, t.v) / max(abs(t.v[ax]), 0.22), side_uv(ax, t.l) / max(abs(t.l[ax]), 0.2), select(0.0, depth, w > 0.35), t.jit);
         a += q.a * w;
         rao += q.b.ba * w;
         sun += q.sun * w;
@@ -558,6 +565,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     t.v = normalize(view.world_position.xyz - p);
     t.l = lights.directional_lights[0].direction_to_light;
     t.deep = 1.0 - smoothstep(9.0, 20.0, t.dist);
+    let grain = in.position.xy + 5.588238 * f32(globals.frame_count % 64u);
+    t.jit = fract(52.9829189 * fract(dot(grain, vec2(0.06711056, 0.00583715))));
 
     var geo = normalize(in.world_normal);
     var is_top = 1.0;

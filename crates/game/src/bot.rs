@@ -45,6 +45,12 @@ enum Step {
     Eye(Vec3, Vec3),
     /// 上から見る。もう一度で戻る
     Above,
+    /// 小物の種類を選ぶ
+    Pick(usize),
+    /// 点を見る
+    Aim(Vec3),
+    /// 指している小物を消す
+    Remove,
     /// 画面を開く（見た目の確認用）
     Page(crate::ui::Page),
 }
@@ -137,6 +143,15 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         for n in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
             s.extend([Shot(n), Wait(0.35)]);
         }
+    } else if what == "props" {
+        // 小物を置く、つかんで動かす、消す
+        let yard = feature_point(sim.feat.yard);
+        let at = |x: f32, z: f32| yard + Vec3::new(x, 0.0, z);
+        s = vec![Wait(2.0), Look(-1.5, -0.25), Use(Tool::Prop), Pick(12), Aim(at(-6.0, 3.0)), Wait(1.0), Shot("a"), Click(at(-6.0, 3.0)), Pick(0)];
+        for k in 0..5 {
+            s.push(Click(at(-9.0, 0.5 + k as f32 * 1.1)));
+        }
+        s.extend([Aim(at(-9.0, 1.6) + Vec3::Y * 0.3), Wait(0.5), Shot("b"), Click(at(-9.0, 1.6) + Vec3::Y * 0.3), Aim(at(-10.5, 1.0)), Wait(1.0), Shot("c"), Click(at(-10.5, 1.0)), Aim(at(-6.0, 1.7) + Vec3::Y * 1.2), Wait(0.5), Remove, Wait(0.8), Shot("d"), Wait(0.5)]);
     } else if what == "push" {
         // 履帯の跡、押される土の粒、上から見る視点を撮る
         let yard = feature_point(sim.feat.yard);
@@ -276,6 +291,18 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         }
         Step::Use(t) => {
             p.tool = t;
+            next = true;
+        }
+        Step::Pick(k) => {
+            p.hand.pick = k;
+            next = true;
+        }
+        Step::Aim(at) => {
+            look_at(p, 0.0, at);
+            next = bot.t > 0.3;
+        }
+        Step::Remove => {
+            p.input.remove = true;
             next = true;
         }
         Step::Click(at) => {

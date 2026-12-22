@@ -56,6 +56,7 @@ pub fn views(sim: &Sim) -> Vec<View> {
     // 里の道ばた。電線、家、並木を近くで見る
     let road: Vec<Vec3> = sim.feat.roads[2].points.iter().map(|p| Vec3::new(p[0] as f32 / 1024.0, p[2] as f32 / 1e5, p[1] as f32 / 1024.0)).collect();
     let k = road.len() / 2;
+    let yard = crate::sim::feature_point(sim.feat.yard);
     vec![
         v("road", road[k] + Vec3::Y * 1.7, road[k + 4] + Vec3::Y * 5.0, 15.0, 0.0, 0.2),
         v("digger", l.at(face - 12.5) + Vec3::Y * 2.0 - r * 1.7, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
@@ -69,6 +70,9 @@ pub fn views(sim: &Sim) -> Vec<View> {
         v("village", g(326.0, 316.0, 9.0), g(372.0, 300.0, 1.0), 16.6, 0.0, 0.3),
         v("dusk", g(326.0, 316.0, 9.0), g(372.0, 300.0, 3.0), 19.2, 0.0, 0.3),
         v("night", g(326.0, 316.0, 9.0), g(372.0, 300.0, 5.0), 21.5, 0.0, 0.3),
+        // 法面が折れる角。枠が浮いていないかを見る
+        v("corner", yard + Vec3::new(4.0, 2.0, 2.0), yard + Vec3::new(20.0, 5.0, -14.0), 14.6, 0.0, 0.2),
+        v("sun", road[k] + Vec3::Y * 3.0, road[k] + Vec3::Y * 3.0 + crate::sky::sun_direction(16.8) * 50.0 - Vec3::Y * 9.0, 16.8, 0.0, 0.2),
         v("spoil", l.at(2.0) + r * 9.0 + Vec3::Y * 4.0, l.at(12.0) + Vec3::Y * 0.0, 9.0, 0.0, 0.2),
     ]
 }

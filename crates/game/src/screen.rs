@@ -26,6 +26,8 @@ use bevy::{
 struct Grade {
     pixels: f32,
     scale: f32,
+    /// 上限より細かい画面では、さらにこの割合まで減らす
+    over: f32,
     fog: u32,
     shadow: usize,
     ao: ScreenSpaceAmbientOcclusionQualityLevel,
@@ -33,9 +35,10 @@ struct Grade {
 fn grade(quality: u8) -> Grade {
     use ScreenSpaceAmbientOcclusionQualityLevel::*;
     match quality {
-        0 => Grade { pixels: 1440.0 * 810.0, scale: 0.75, fog: 16, shadow: 1536, ao: Low },
-        1 => Grade { pixels: 1920.0 * 1080.0, scale: 0.75, fog: 24, shadow: 2048, ao: Medium },
-        _ => Grade { pixels: 3840.0 * 2160.0, scale: 1.0, fog: 48, shadow: 2048, ao: High },
+        0 => Grade { pixels: 1440.0 * 810.0, scale: 0.75, over: 1.0, fog: 16, shadow: 1536, ao: Low },
+        1 => Grade { pixels: 1920.0 * 1080.0, scale: 0.75, over: 1.0, fog: 20, shadow: 2048, ao: Medium },
+        // 1440p の画面ではそのままの細かさ、4K の画面では6割あまりで描いて引き伸ばす。4K の全画素を塗ると、この環境では30fps前後に落ちる
+        _ => Grade { pixels: 2560.0 * 1440.0, scale: 1.0, over: 0.88, fog: 20, shadow: 2048, ao: Medium },
     }
 }
 
@@ -96,7 +99,8 @@ fn fit(
     }
     let quality = args.quality.unwrap_or(if args.auto() { 1 } else { set.quality });
     let g = grade(quality);
-    let s = g.scale.min((g.pixels / (full.x * full.y) as f32).sqrt());
+    let all = (full.x * full.y) as f32;
+    let s = if all <= g.pixels { g.scale } else { g.scale.min((g.pixels * g.over / all).sqrt()) };
     let size = (full.as_vec2() * s).round().as_uvec2().max(UVec2::splat(16));
     if *last == (full, size, quality) {
         return;

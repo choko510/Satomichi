@@ -175,3 +175,68 @@ fn 坑内からは真上の木に当たらない() {
     assert!(hits(y));
     assert!(!hits(y - 8.0));
 }
+
+/// 小物の道具だけを、1刻みずつ動かす。
+fn hand(app: &mut App, look: Vec3, edit: impl Fn(&mut Player)) {
+    app.world_mut().resource_scope(|w, mut all: Mut<Players>| {
+        let sim = w.resource::<Sim>();
+        let p = &mut all.0[0];
+        p.input = crate::player::Input { eye: p.pos + Vec3::Y * 1.62, ..default() };
+        p.input.look = (look - p.input.eye).normalize();
+        let hit = crate::machines::ray(sim, p.input.eye, p.input.look, 60.0);
+        p.input.hit = hit.is_some();
+        p.input.aim = hit.unwrap_or(look);
+        edit(p);
+    });
+    app.update();
+}
+
+#[test]
+fn 小物を置いて動かして消せる() {
+    use crate::yard::{KINDS, Yard, handle};
+    let sim = start();
+    let yard = feature_point(sim.feat.yard);
+    let at = |x: f32, z: f32| {
+        let p = yard + Vec3::new(x, 0.0, z);
+        p.with_y(sim.surface(p.x, p.z))
+    };
+    let (stand, a, b) = (at(0.0, 0.0), at(-4.0, 1.0), at(-3.0, -4.0));
+    let mut list = Yard::new(&sim);
+    // まわりに何もないところで試す
+    list.things.retain(|_, t| t.pos.distance(stand) > 9.0);
+    let n = list.things.len();
+    let mut p = Player::new(0, stand, 0.0);
+    p.tool = crate::player::Tool::Prop;
+    p.hand.pick = KINDS.iter().position(|k| k.model == "tank").unwrap();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_message::<crate::player::Notice>().insert_resource(Players(vec![p])).insert_resource(Machines::default()).insert_resource(list).insert_resource(sim).add_systems(Update, handle);
+    let count = |app: &App| app.world().resource::<Yard>().things.len();
+    let blocked = |app: &App, p: Vec3| app.world().resource::<Sim>().solids.iter().any(|s| s.hits(p + Vec3::Y * 0.5, 0.1));
+    hand(&mut app, a, |_| {});
+    assert!(!blocked(&app, a));
+    // 置く。同じ刻みで、ぶつかる判定にも入る
+    hand(&mut app, a, |p| p.input.pressed = true);
+    assert_eq!(count(&app), n + 1);
+    assert!(blocked(&app, a), "置いたものを通り抜けてしまう");
+    // つかんで、別の場所へ
+    hand(&mut app, a + Vec3::Y * 0.6, |p| p.input.pressed = true);
+    assert!(app.world().resource::<Players>().0[0].hand.held.is_some(), "つかめない");
+    hand(&mut app, b, |_| {});
+    // 途中でやめると、元の場所に残る
+    hand(&mut app, b, |p| p.input.cancel = true);
+    assert!(blocked(&app, a) && !blocked(&app, b));
+    hand(&mut app, a + Vec3::Y * 0.6, |p| p.input.pressed = true);
+    hand(&mut app, b, |p| p.input.pressed = true);
+    assert_eq!(count(&app), n + 1);
+    assert!(blocked(&app, b) && !blocked(&app, a), "動かした後の判定が古い");
+    // 保存の形にしても、同じ並びに戻る
+    let things = app.world().resource::<Yard>().things.clone();
+    let text = ron::to_string(&things).unwrap();
+    let back: std::collections::BTreeMap<u32, crate::yard::Thing> = ron::from_str(&text).unwrap();
+    assert_eq!(format!("{things:?}"), format!("{back:?}"));
+    // 消す
+    hand(&mut app, b + Vec3::Y * 0.6, |_| {});
+    hand(&mut app, b + Vec3::Y * 0.6, |p| p.input.remove = true);
+    assert_eq!(count(&app), n);
+    assert!(!blocked(&app, b), "消したものにぶつかる");
+}

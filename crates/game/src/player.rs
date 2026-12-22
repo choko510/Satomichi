@@ -39,6 +39,10 @@ pub struct Input {
     pub belt: bool,
     pub lamp: bool,
     pub level: bool,
+    /// 小物の道具：向きを変える（押している間）、消す、やめる
+    pub turn: bool,
+    pub remove: bool,
+    pub cancel: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -48,11 +52,13 @@ pub enum Tool {
     Spray,
     Lamp,
     Outlet,
+    /// 現場の小物を置く、動かす、消す
+    Prop,
 }
 impl Tool {
-    pub const ALL: [Tool; 4] = [Tool::Drill, Tool::Spray, Tool::Lamp, Tool::Outlet];
+    pub const ALL: [Tool; 5] = [Tool::Drill, Tool::Spray, Tool::Lamp, Tool::Outlet, Tool::Prop];
     pub fn name(self) -> &'static str {
-        ["削岩機", "吹き付け", "作業灯", "ベルトの出口"][self as usize]
+        ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物"][self as usize]
     }
 }
 
@@ -80,6 +86,7 @@ pub struct Player {
     pub lamp_on: bool,
     /// 目の前にある、乗れる重機
     pub near: Option<usize>,
+    pub hand: crate::yard::Hand,
 }
 
 pub const EYE: f32 = 1.62;
@@ -106,6 +113,7 @@ impl Player {
             drilling: None,
             lamp_on: false,
             near: None,
+            hand: default(),
         }
     }
     pub fn teleport(&mut self, pos: Vec3) {
@@ -258,7 +266,7 @@ pub fn steps(app: &mut App) {
         .add_message::<Notice>()
         .add_message::<Site>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
@@ -311,7 +319,10 @@ fn read_input(
     p.input.belt |= keys.just_pressed(KeyCode::KeyB);
     p.input.lamp |= keys.just_pressed(KeyCode::KeyL);
     p.input.level |= keys.just_pressed(KeyCode::KeyR);
-    for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4].into_iter().zip(Tool::ALL) {
+    p.input.turn = keys.pressed(KeyCode::KeyR);
+    p.input.remove |= keys.just_pressed(KeyCode::KeyX);
+    p.input.cancel |= mouse.just_pressed(MouseButton::Right);
+    for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].into_iter().zip(Tool::ALL) {
         if keys.just_pressed(key) {
             p.tool = t;
         }
@@ -662,6 +673,7 @@ fn tick(
         p.input.pressed = false;
         p.input.wheel = 0.0;
         (p.input.board, p.input.belt, p.input.lamp, p.input.level) = (false, false, false, false);
+        (p.input.remove, p.input.cancel) = (false, false);
     }
 }
 
@@ -706,13 +718,13 @@ fn camera(
 }
 
 /// 道具の当たる場所を、地面に輪で示す。
-fn cursor(players: Res<Players>, local: Res<Local>, mut look: ResMut<GroundLook>) {
+fn cursor(players: Res<Players>, yard: Option<Res<crate::yard::Yard>>, local: Res<Local>, mut look: ResMut<GroundLook>) {
     let mut c = Vec4::ZERO;
     if let Some(p) = players.0.iter().find(|p| p.id == local.id)
         && p.on.is_none()
         && local.captured
         && local.fly.is_none()
-        && p.input.hit
+        && (p.input.hit || p.tool == Tool::Prop)
     {
         let far = p.input.eye.distance(p.input.aim);
         let (r, max) = match p.tool {
@@ -720,9 +732,23 @@ fn cursor(players: Res<Players>, local: Res<Local>, mut look: ResMut<GroundLook>
             Tool::Spray => (p.radius + 0.6, 9.0),
             Tool::Lamp => (0.35, 6.0),
             Tool::Outlet => (1.6, 45.0),
+            Tool::Prop => (0.0, 0.0),
         };
         if far < max {
             c = p.input.aim.extend(r);
+        }
+        // 小物は、指しているものか、置く場所を輪で囲む
+        if p.tool == Tool::Prop
+            && let Some((at, half)) = yard.as_ref().and_then(|y| {
+                let thing = |k: u32| y.things.get(&k);
+                match (p.hand.point.and_then(thing), p.hand.spot) {
+                    (Some(t), _) => Some((t.pos, t.kind().half)),
+                    (None, Some((at, _))) => Some((at, p.hand.held.and_then(thing).map_or(&crate::yard::KINDS[p.hand.pick], |t| t.kind()).half)),
+                    _ => None,
+                }
+            })
+        {
+            c = at.extend(half[0].max(half[2]) + 0.15);
         }
     }
     if look.cursor != c {

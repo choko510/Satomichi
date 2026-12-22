@@ -516,7 +516,8 @@ fn pages(
                     ("Tab", "上から見る。W A S D と Space、Ctrl で飛び、ホイールで近づく"),
                     ("L", "灯り"),
                     ("R", "ブルドーザーの自動ならしの入と切"),
-                    ("1 2 3 4", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口"),
+                    ("1 2 3 4 5", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物"),
+                    ("小物を持っているとき", "左 置く・つかむ　右 やめる　ホイール 種類　R 向き　X 片づける"),
                     ("F5 / H / F10 / F11", "保存 / 案内 / 画面の文字 / 全画面"),
                 ] {
                     p.spawn(Node { align_items: AlignItems::Center, ..default() }).with_children(|r| {
@@ -771,7 +772,7 @@ fn hud(
     machines: Res<Machines>,
     players: Res<Players>,
     local: Res<Local>,
-    placed: Res<crate::player::Placed>,
+    (placed, yard): (Res<crate::player::Placed>, Option<Res<crate::yard::Yard>>),
     mut labels: Query<(&Label, &mut Text)>,
     mut fill: Query<&mut Node, With<BarFill>>,
     mut huds: Boxes<Hud, Without<PromptBox>>,
@@ -818,13 +819,26 @@ fn hud(
             let g = match p.tool {
                 Tool::Drill | Tool::Spray => format!("大きさ　{:.1} m", p.radius * 2.0),
                 Tool::Lamp => "指したところに置く、片づける".into(),
+                Tool::Prop => {
+                    let h = &p.hand;
+                    let of = |k: Option<u32>| k.and_then(|k| yard.as_ref()?.things.get(&k)).map(|t| t.kind().label);
+                    let line = match (of(h.held), of(h.point)) {
+                        (Some(n), _) => format!("{n}を運んでいる"),
+                        (_, Some(n)) => format!("{n}（置いてある）"),
+                        _ => format!("{}　{} / {}", crate::yard::KINDS[h.pick].label, h.pick + 1, crate::yard::KINDS.len()),
+                    };
+                    h.snag.map_or(line.clone(), |s| format!("{line}\n{s}"))
+                }
                 Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
             };
             let k = match p.tool {
-                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　L 灯り　E 乗る　Tab 上から見る　H 案内を消す",
-                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜4 道具　L 灯り",
-                Tool::Lamp => "左 置く　1〜4 道具　L 灯り",
-                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜4 道具　L 灯り",
+                Tool::Drill => "左 掘る　ホイール 大きさ　1〜5 道具　L 灯り　E 乗る　Tab 上から見る　H 案内を消す",
+                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜5 道具　L 灯り",
+                Tool::Lamp => "左 置く　1〜5 道具　L 灯り",
+                Tool::Prop if p.hand.held.is_some() => "左 置く　R 向き　X 片づける　右 やめる",
+                Tool::Prop if p.hand.point.is_some() => "左 つかむ　X 片づける　ホイール 種類　1〜5 道具",
+                Tool::Prop => "左 置く　ホイール 種類　R 向き　1〜5 道具",
+                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜5 道具　L 灯り",
             };
             (p.tool.name().to_string(), g, k)
         }
