@@ -126,9 +126,12 @@ pub struct Forest {
     n: i32,
     lods: BTreeMap<u8, [Handle<Mesh>; 2]>,
     cards: BTreeMap<u8, Mesh>,
-    carpets: [Handle<Mesh>; 3],
-    rice: [Handle<Mesh>; 2],
-    shown: BTreeMap<(i32, i32), (u8, Entity)>,
+    carpets: [Handle<Mesh>; 4],
+    rice: [Handle<Mesh>; 4],
+    /// 敷いた草のタイル。（段、横、縦、稲か）
+    shown: BTreeMap<(usize, i32, i32, bool), Entity>,
+    /// 前に敷き直したときの目の位置
+    laid: Vec3,
     paddy: BTreeSet<(i32, i32)>,
     pub ready: bool,
 }
@@ -222,10 +225,47 @@ fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
     }
 }
 
-/// 4m 四方の敷物。`step` が大きいほど株が少なく、そのぶん大きい。
-fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], seed: i32, grid: bool) -> Mesh {
+/// 草の段ごとの、タイルの大きさ（4m の何倍か）と、敷く範囲（m）。株が伸び縮みする距離は `foliage.wesl` の `reach` と合わせる。
+const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 10.0, 34.0), (2, 26.0, 78.0), (4, 62.0, 215.0)];
+
+/// 葉を `every` 本に1本だけ残し、`wide` 倍に太らせた軽い株。遠くの草に使う。
+fn thin(m: &Mesh, every: usize, wide: f32) -> Mesh {
+    let (p, n, u, l, c) = (floats3(m, Mesh::ATTRIBUTE_POSITION), floats3(m, Mesh::ATTRIBUTE_NORMAL), floats2(m, Mesh::ATTRIBUTE_UV_0), floats2(m, Mesh::ATTRIBUTE_UV_1), colors(m));
+    let i: Vec<usize> = m.indices().expect("番号").iter().collect();
     let mut out = Merge::default();
+    let mut blade = 0;
+    for quad in i.chunks(6) {
+        let mut id = quad.to_vec();
+        id.sort_unstable();
+        id.dedup();
+        // 根元（絵の下端）から始まる板で、新しい葉に移る
+        blade += id.iter().any(|k| u[*k][1] > 0.999) as usize;
+        if !blade.is_multiple_of(every) {
+            continue;
+        }
+        let base = out.pos.len() as u32;
+        for k in &id {
+            // 同じ高さの向かい側の点から、外へ広げる
+            let twin = id.iter().find(|o| **o != *k && (u[**o][1] - u[*k][1]).abs() < 1e-4).unwrap_or(k);
+            let (a, b) = (Vec3::from(p[*k]), Vec3::from(p[*twin]));
+            out.pos.push(((a + b) / 2.0 + (a - b) / 2.0 * wide).to_array());
+            out.nor.push(n[*k]);
+            out.uv.push(u[*k]);
+            out.uv1.push(l[*k]);
+            out.col.push(c[*k]);
+        }
+        out.idx.extend(quad.iter().map(|k| base + id.binary_search(k).unwrap_or(0) as u32));
+    }
+    out.mesh()
+}
+
+/// 草の敷物。`kinds` は（株、種類、間隔、大きさ）。`ring` は [`RINGS`] の番号。
+/// 株の根元は 4m 四方の中の位置で持ち、大きいタイルは置くときに横へ引き伸ばす。そのぶん、株の横幅は縮めておく。
+fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32, grid: bool) -> Mesh {
+    let mut out = Merge::default();
+    let big = RINGS[ring].0 as f32;
     for (k, (m, class, gap, scale)) in kinds.iter().enumerate() {
+        let gap = gap / big;
         let n = (4.0 / gap).round() as i32;
         for z in 0..n {
             for x in 0..n {
@@ -236,7 +276,12 @@ fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], seed: i32, grid: bool) -> Mesh 
                 let t = Transform::from_xyz(root.x, 0.0, root.y)
                     .with_rotation(Quat::from_rotation_y(rnd(x, z, seed + 5) * std::f32::consts::TAU))
                     .with_scale(Vec3::splat(scale * (0.85 + 0.3 * rnd(x, z, seed + 6))));
-                out.add(m, t, |u, _| *u = [u[0] + 32.0 * *class as f32, q.x * 256.0 + q.y]);
+                let from = out.pos.len();
+                out.add(m, t, |u, _| *u = [u[0] + 32.0 * *class as f32 + 256.0 * ring as f32, q.x * 256.0 + q.y]);
+                for (p, n) in out.pos[from..].iter_mut().zip(&mut out.nor[from..]) {
+                    *p = [root.x + (p[0] - root.x) / big, p[1], root.y + (p[2] - root.y) / big];
+                    *n = [n[0] / big, n[1], n[2] / big];
+                }
             }
         }
     }
@@ -282,12 +327,21 @@ fn prepare(
     else {
         return;
     };
-    let carpets = [
-        carpet_mesh(&[(&gr, 1, 0.42, 1.0), (&gr2, 1, 1.3, 1.0), (&fern, 2, 0.8, 1.0), (&sasa, 3, 0.62, 1.0), (&tall, 5, 1.0, 1.0), (&herb, 6, 0.5, 1.0), (&young, 7, 1.3, 1.0)], 3, false),
-        carpet_mesh(&[(&gr, 1, 0.8, 1.7), (&fern, 2, 1.0, 1.15), (&sasa, 3, 1.0, 1.4), (&tall, 5, 1.0, 1.0), (&herb, 6, 1.0, 1.6), (&young, 7, 1.3, 1.0)], 4, false),
-        carpet_mesh(&[(&gr, 1, 1.6, 2.6), (&fern, 2, 1.6, 1.6), (&sasa, 3, 1.6, 2.0), (&tall, 5, 1.33, 1.15)], 5, false),
-    ];
-    let rice_m = [carpet_mesh(&[(&rice, 4, 0.25, 1.0)], 6, true), carpet_mesh(&[(&rice, 4, 0.5, 1.7)], 6, true)];
+    let far = |m: &Mesh, k| thin(m, [1, 1, 4, 9][k], [1.0, 1.0, 2.4, 4.2][k]);
+    let carpets = [0, 1, 2, 3].map(|k| {
+        let [gr, gr2, fern, sasa, herb, young] = [&gr, &gr2, &fern, &sasa, &herb, &young].map(|m| far(m, k));
+        // 穂が白く目立つので、太らせすぎない
+        let tall = thin(&tall, [1, 1, 2, 4][k], [1.0, 1.0, 1.35, 1.9][k]);
+        let kinds: &[_] = match k {
+            0 => &[(&gr, 1, 0.42, 1.0), (&gr2, 1, 1.3, 1.0), (&fern, 2, 0.8, 1.0), (&sasa, 3, 0.62, 1.0), (&tall, 5, 1.0, 1.0), (&herb, 6, 0.5, 1.0), (&young, 7, 1.3, 1.0)],
+            1 => &[(&gr, 1, 0.8, 1.7), (&fern, 2, 1.0, 1.15), (&sasa, 3, 1.0, 1.4), (&tall, 5, 1.0, 1.0), (&herb, 6, 1.0, 1.6), (&young, 7, 1.3, 1.0)],
+            2 => &[(&gr, 1, 0.9, 1.7), (&fern, 2, 1.6, 1.6), (&sasa, 3, 1.4, 1.7), (&tall, 5, 1.0, 1.0), (&young, 7, 1.6, 1.0)],
+            _ => &[(&gr, 1, 1.45, 2.0), (&sasa, 3, 2.3, 2.0), (&tall, 5, 1.45, 1.15)],
+        };
+        carpet_mesh(kinds, k, 3 + k as i32, false)
+    });
+    let rice_m = [(0.25, 1.0), (0.5, 1.7), (0.5, 1.7), (0.8, 1.9)];
+    let rice_m = [0, 1, 2, 3].map(|k| carpet_mesh(&[(&thin(&rice, [1, 1, 3, 5][k], [1.0, 1.0, 2.2, 3.4][k]), 4, rice_m[k].0, rice_m[k].1)], k, 6, true));
     let mat = mats.add(LeafMat {
         base: StandardMaterial {
             alpha_mode: AlphaMode::Mask(0.5),
@@ -353,6 +407,7 @@ fn prepare(
         carpets: carpets.map(|m| meshes.add(m)),
         rice: rice_m.map(|m| meshes.add(m)),
         shown: BTreeMap::new(),
+        laid: Vec3::MAX,
         paddy,
         ready: false,
     });
@@ -563,52 +618,69 @@ fn stream_trees(
     }
 }
 
-/// カメラのまわりに下草の敷物を敷く。
+/// カメラのまわりに下草の敷物を敷く。近いほど細かい。どの段も、株が距離で少しずつ伸び縮みするので、境目は見えない。
 fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>) {
     let (Some(mut f), Some(eye), Some(sim)) = (forest, cams.iter().next(), sim) else { return };
-    let f = &mut *f;
     let eye = eye.translation;
-    let high = eye.y - sim.surface(eye.x, eye.z);
-    let mut want: BTreeMap<(i32, i32), u8> = BTreeMap::new();
-    let (cx, cz) = ((eye.x / 4.0).floor() as i32, (eye.z / 4.0).floor() as i32);
-    let max = sim.world.terrain.size as i32 / 16;
-    if high.abs() < 45.0 {
-        for z in cz - 17..=cz + 17 {
-            for x in cx - 17..=cx + 17 {
-                if x < 0 || z < 0 || x >= max || z >= max {
-                    continue;
-                }
-                let d = Vec2::new(x as f32 * 4.0 + 2.0 - eye.x, z as f32 * 4.0 + 2.0 - eye.z).length().max(high.abs() * 0.8);
-                let rice = f.paddy.contains(&(x, z));
-                let lod = if d < 13.0 { 0 } else if d < 30.0 { 1 } else if d < 64.0 { 2 } else { continue };
-                want.insert((x, z), if rice { 3 + lod.min(1) } else { lod });
+    // 1m 動くごとに敷き直す。その分は、範囲を広げておく
+    if eye.distance(f.laid) < 1.0 {
+        return;
+    }
+    let f = &mut *f;
+    f.laid = eye;
+    let t = &sim.world.terrain;
+    let max = t.size as i32 / 16;
+    let mut want: BTreeSet<(usize, i32, i32, bool)> = BTreeSet::new();
+    for (k, (big, lo, hi)) in RINGS.iter().enumerate() {
+        let side = *big as f32 * 4.0;
+        let (cx, cz, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 1);
+        for (z, x) in (cz - r..=cz + r).flat_map(|z| (cx - r..=cx + r).map(move |x| (z, x))) {
+            if x < 0 || z < 0 || x * big >= max || z * big >= max {
+                continue;
+            }
+            let at = Vec3::new((x as f32 + 0.5) * side, 0.0, (z as f32 + 0.5) * side);
+            let gap = (at - eye).with_y(eye.y - sim.surface(at.x, at.z));
+            let (d, half) = (gap.length(), side * 0.75 + 1.0);
+            if d - half > *hi || d + half < *lo {
+                continue;
+            }
+            let wet = (0..*big).flat_map(|j| (0..*big).map(move |i| (i, j))).filter(|(i, j)| f.paddy.contains(&(x * big + i, z * big + j))).count() as i32;
+            if wet > 0 {
+                want.insert((k, x, z, true));
+            }
+            if wet < big * big {
+                want.insert((k, x, z, false));
             }
         }
     }
-    f.shown.retain(|k, (l, e)| {
-        let keep = want.get(k) == Some(l);
+    f.shown.retain(|k, e| {
+        let keep = want.contains(k);
         if !keep {
             commands.entity(*e).despawn();
         }
         keep
     });
-    for (k, l) in want {
-        if f.shown.contains_key(&k) {
+    for key in want {
+        if f.shown.contains_key(&key) {
             continue;
         }
-        let m = if l >= 3 { &f.rice[l as usize - 3] } else { &f.carpets[l as usize] };
-        let (x, z) = (k.0 as f32 * 4.0, k.1 as f32 * 4.0);
-        let y = sim.surface(x + 2.0, z + 2.0);
+        let (k, x, z, rice) = key;
+        let big = RINGS[k].0 as f32;
+        let m = if rice { &f.rice[k] } else { &f.carpets[k] };
+        let (x, z) = (x as f32 * big * 4.0, z as f32 * big * 4.0);
+        let y = sim.surface(x + 2.0 * big, z + 2.0 * big);
+        // 斜面では、タイルの中の高低差がタイルの幅と同じくらいになる
+        let tall = 3.0 * big + 2.0;
         let e = commands
             .spawn((
                 Mesh3d(m.clone()),
                 MeshMaterial3d(f.mat.clone()),
-                Transform::from_xyz(x, y, z),
+                Transform::from_xyz(x, y, z).with_scale(Vec3::new(big, 1.0, big)),
                 NotShadowCaster,
-                bevy::camera::primitives::Aabb::from_min_max(Vec3::new(-0.5, -4.0, -0.5), Vec3::new(4.5, 5.0, 4.5)),
+                bevy::camera::primitives::Aabb::from_min_max(Vec3::new(-0.5, -tall, -0.5), Vec3::new(4.5, tall, 4.5)),
                 bevy::camera::visibility::NoAutoAabb,
             ))
             .id();
-        f.shown.insert(k, (l, e));
+        f.shown.insert(key, e);
     }
 }

@@ -118,6 +118,10 @@ fn main() {
                 ..default()
             }),
     );
+    if auto {
+        // 標準では、窓が裏に回ると1秒60回に抑えられ、計測がいつも 16.7ms になってしまう
+        app.insert_resource(bevy::winit::WinitSettings::continuous());
+    }
     app.add_plugins((
         ground::GroundPlugin,
         voxels::VoxelPlugin,

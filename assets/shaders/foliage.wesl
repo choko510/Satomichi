@@ -57,12 +57,24 @@ fn sway(p: vec3<f32>, amount: f32, phase: f32, t: f32) -> vec3<f32> {
     return vec3(wind.x, 0.0, wind.y) * (gust - 0.25 + s * 0.4) * a + vec3(0.0, s * 0.18 * a, 0.0);
 }
 
+// 草の段（近いほど細かい）ごとに、株が現れて消える距離。隣の段と入れ替わりに伸び縮みする。距離は株ごとに少しずつ違う。
+// 敷く範囲は `foliage.rs` の RINGS と合わせる
+fn reach(ring: u32, d: f32, r: f32) -> f32 {
+    var a = vec4(-2.0, -1.0, 10.0, 14.0);
+    if (ring == 1u) { a = vec4(10.0, 14.0, 26.0, 34.0); }
+    if (ring == 2u) { a = vec4(26.0, 34.0, 62.0, 78.0); }
+    if (ring == 3u) { a = vec4(62.0, 78.0, 120.0, 212.0); }
+    let s = (a.yw - a.xz) * 0.35;
+    let e = mix(a.xz, a.yw - s, r);
+    return saturate((d - e.x) / s.x) * (1.0 - saturate((d - e.y) / s.y));
+}
+
 struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32 }
 
 fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, instance: u32) -> Placed {
     let m = mesh_functions::get_world_from_local(instance);
     let code = u32(uv1.x + 0.5);
-    let kind = code >> 5u;
+    let kind = (code >> 5u) & 7u;
     var o: Placed;
     o.p = (m * vec4(pos, 1.0)).xyz;
     o.n = normalize((m * vec4(nor, 0.0)).xyz);
@@ -85,6 +97,7 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.6, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
     if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.6, 0.72, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
     if (kind == 7u) { grow = f32(cell.r == 0u) * step(r, 0.42) * mix(0.6, 1.5, r * 2.0); }
+    grow *= reach(code >> 8u, distance(view.lod_view_world_position, vec3(root.x, height_lerp(root), root.y)), hash21(root * 5.3));
     // 新しい土と踏み固めた土には生えない
     grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0);
     if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
