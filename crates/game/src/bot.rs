@@ -383,8 +383,24 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                     bot.k = 1;
                 }
             } else {
+                // 人と同じように、向きを変えるあいだは敷かない。引っかかったら、少し前後に動く
                 let ahead = start + line * (s + 9.0);
-                go(p, machines, ahead, true, false);
+                let head = f32::atan2(-line.x, -line.z);
+                let off = wrap(head - mc.pose.yaw).abs();
+                bot.stuck = if bot.zone.0 <= 0.0 && (off - bot.best).abs() < 0.002 && off > 0.5 { bot.stuck + dt } else { 0.0 };
+                bot.best = off;
+                if bot.stuck > 1.0 {
+                    (bot.stuck, bot.k) = (0.0, bot.k + 1);
+                    bot.zone.0 = 1.2;
+                    info!("向きを変えられない。前後に動く {}", mc.why(sim));
+                }
+                if bot.zone.0 > 0.0 {
+                    bot.zone.0 -= dt;
+                    p.input.primary = false;
+                    p.input.go = Vec2::new(0.0, if bot.k.is_multiple_of(2) { 1.0 } else { -1.0 });
+                } else {
+                    go(p, machines, ahead, off < 0.5, false);
+                }
             }
             if sim.world.tick % 1200 == 0 {
                 info!("舗装 {:.0}m {:?} 途切れ {:?} {}", s, m.stage, m.gap, machines.0[i].why(sim));

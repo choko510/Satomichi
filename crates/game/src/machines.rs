@@ -888,7 +888,8 @@ fn at_rot(rot: &BTreeMap<&str, Quat>, n: &str) -> Quat {
 /// 起点の近くに4台を並べる。
 pub fn park(sim: &Sim) -> Machines {
     let y = crate::sim::feature_point(sim.feat.yard);
-    let list = [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -10.0), (Kind::Paver, -1.0, -12.5)];
+    // 乗ってすぐ前へ出られるよう、ほかの重機の正面には置かない
+    let list = [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -7.5), (Kind::Paver, -1.0, -12.5)];
     Machines(
         list.map(|(k, x, z)| {
             let p = Vec3::new(y.x + x, 0.0, y.z + z);
@@ -896,4 +897,51 @@ pub fn park(sim: &Sim) -> Machines {
         })
         .into(),
     )
+}
+
+/// いろいろな場所と向きに重機を置き、前後左右のどの操作でも動けない姿勢を集める。返すのは、試した数と動けない姿勢。
+#[cfg(test)]
+pub fn stuck_poses(sim: &mut Sim, near: Vec3, step: f32) -> (usize, Vec<(Kind, Vec3, f32)>) {
+    let (mut n, mut all) = (0, vec![]);
+    let gos = [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::Y, Vec2::NEG_Y];
+    for kind in [Kind::Digger, Kind::Shovel, Kind::Dozer, Kind::Paver] {
+        for k in 0..13 * 13 * 12 {
+            let (ix, iz, iy) = (k % 13 - 6, k / 13 % 13 - 6, k / 169);
+            let at = near + Vec3::new(ix as f32, 0.0, iz as f32) * step;
+            let mut m = Machine::new(kind, at.with_y(sim.surface(at.x, at.z)), iy as f32 * std::f32::consts::TAU / 12.0);
+            for _ in 0..60 {
+                travel(sim, &mut m, &Input::default(), &[], 9);
+            }
+            if m.blocked(sim, &m.pose) {
+                continue; // はじめから埋まっている置き方は数えない
+            }
+            n += 1;
+            let from = m.pose;
+            let mut free = false;
+            for go in gos {
+                (m.pose, m.speed, m.turn, m.fall) = (from, 0.0, 0.0, 0.0);
+                for _ in 0..90 {
+                    travel(sim, &mut m, &Input { go, ..default() }, &[], 9);
+                }
+                free |= m.pose.pos.distance(from.pos) > 0.3 || wrap(m.pose.yaw - from.yaw).abs() > 0.2;
+            }
+            if !free {
+                all.push((kind, from.pos, from.yaw));
+            }
+        }
+    }
+    (n, all)
+}
+
+/// 置き場の `i` 番目の重機をまっすぐ走らせ、前へ進めた距離と、よけて横へそれた距離を返す。
+#[cfg(test)]
+pub fn drive_off(sim: &mut Sim, i: usize) -> (f32, f32) {
+    let mut all = park(sim).0;
+    let spots: Vec<_> = all.iter().enumerate().map(|(k, m)| (m.pose.pos, k)).collect();
+    let (from, f) = (all[i].pose.pos, all[i].forward());
+    for _ in 0..60 * 4 {
+        travel(sim, &mut all[i], &Input { go: Vec2::Y, ..default() }, &spots, i);
+    }
+    let d = all[i].pose.pos - from;
+    (d.dot(f), d.dot(f.cross(Vec3::Y)).abs())
 }

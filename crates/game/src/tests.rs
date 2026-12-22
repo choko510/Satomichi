@@ -116,3 +116,26 @@ fn 見本の記録が最後まで一致する() {
     }
     assert_eq!(Some(s.world.checksum()), want, "計算が変わった。意図した変更なら tools/bot.sh dig 4 --record replays/tunnel.ron で作り直す");
 }
+
+#[test]
+fn 重機が抜け出せない姿勢がない() {
+    let mut sim = start();
+    let yard = feature_point(sim.feat.yard);
+    let road = feature_point(sim.feat.start);
+    // 岩壁のそばの作業場、起点の道ばた、沢の斜面
+    for near in [yard + Vec3::X * 8.0, road, yard.lerp(road, 0.6)] {
+        let (n, stuck) = crate::machines::stuck_poses(&mut sim, near, 1.0);
+        assert!(n > 1000, "試せた姿勢が少なすぎる：{n}");
+        assert!(stuck.is_empty(), "{n} 通りのうち {} 通りで動けない：{:?}", stuck.len(), &stuck[..stuck.len().min(5)]);
+    }
+}
+
+#[test]
+fn 置き場の重機は乗ってすぐ走り出せる() {
+    let mut sim = start();
+    let all = park(&sim);
+    for i in 0..all.0.len() {
+        let (gone, side) = crate::machines::drive_off(&mut sim, i);
+        assert!(gone > 6.0 && side < 0.1, "{}：前へ {gone:.1}m、横へ {side:.1}m", all.0[i].kind.name());
+    }
+}
