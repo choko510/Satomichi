@@ -21,6 +21,8 @@ enum Step {
     /// 道具を1回使う
     Click(Vec3),
     Hold(f32),
+    /// 壁に手が届くところまで、点へ向かって歩く
+    Walk(Vec3),
     Board(Kind),
     Leave,
     Outside(bool),
@@ -28,7 +30,6 @@ enum Step {
     Tunnel,
     /// 点へ走る。刃や舗装を使うかどうか
     Drive(Vec3, bool),
-    Back(Vec3),
     /// 道の形になるまで、押してならす
     Shape,
     Pave,
@@ -37,6 +38,8 @@ enum Step {
     Save,
     Load,
     Shot(&'static str),
+    /// 画面を開く（見た目の確認用）
+    Page(crate::ui::Page),
 }
 
 #[derive(Resource)]
@@ -98,6 +101,18 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         for n in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
             s.extend([Shot(n), Wait(6.0)]);
         }
+    } else if what == "hands" {
+        // 手持ちの道具を一通り使う。壁を掘り、吹き付け、灯りを置き、夜にする
+        let wall = start + line * 52.0 + line.cross(Vec3::Y) * 6.0 + Vec3::Y * 1.2;
+        let floor = start + line * 41.0 + line.cross(Vec3::Y) * 5.0;
+        s = vec![Wait(3.0), Walk(wall), Use(Tool::Drill), Hold(6.0), Shot("a"), Use(Tool::Spray), Hold(3.0), Shot("b"), Use(Tool::Lamp), Click(floor)];
+        s.extend([Wait(0.5), Use(Tool::Outlet), Click(start + line * 8.0), Wait(1.0), Look(-1.45, -0.05), Hour(20.5), Wait(4.0), Shot("c")]);
+    } else if what == "pages" {
+        use crate::ui::Page as P;
+        s = vec![Wait(1.0), Page(P::Title), Wait(5.0), Shot("a"), Wait(0.5)];
+        for (n, p) in [("b", P::Settings), ("c", P::Help), ("d", P::Pause)] {
+            s.extend([Page(p), Wait(1.0), Shot(n), Wait(0.5)]);
+        }
     } else if what == "pave" {
         s = vec![Load, Wait(1.0), Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")];
     } else if what != "dig" {
@@ -130,8 +145,14 @@ fn finish(
     exit.write(AppExit::Success);
 }
 
-fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Everything) {
+fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Everything, mut ui: ResMut<crate::ui::Ui>, mut local: ResMut<crate::player::Local>) {
     let bot = &mut *bot;
+    if let Some(Step::Page(page)) = bot.steps.front() {
+        ui.page = *page;
+        local.auto = false;
+        bot.steps.pop_front();
+        return;
+    }
     if let Some(s @ (Step::Save | Step::Load)) = bot.steps.front() {
         let r = if matches!(s, Step::Save) { all.save() } else { all.load() };
         if let Err(e) = r {
@@ -186,6 +207,14 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             (p.yaw, p.pitch) = (y, x);
             next = true;
         }
+        Step::Walk(to) => {
+            look_at(p, 0.0, to);
+            p.input.go.y = 1.0;
+            next = p.pos.distance(to) < 2.0 || p.input.hit && p.input.eye.distance(p.input.aim) < 2.6 || bot.t > 30.0;
+            if next {
+                info!("歩いた先 {:.1} 狙いまで {:.1}m", p.pos, p.input.eye.distance(p.input.aim));
+            }
+        }
         Step::Use(t) => {
             p.tool = t;
             next = true;
@@ -223,6 +252,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             next = true;
         }
+        Step::Page(_) => {}
         Step::Shot(name) => {
             let _ = std::fs::create_dir_all("shots/work");
             info!("撮影 {name} {:.1}分 {:?}", sim.world.tick as f32 / 3600.0, m.stage);
@@ -274,7 +304,6 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 info!("移動 {:.0}秒 残り{:.1}m {}", bot.t, machines.0[i].pose.pos.distance(to), if bot.t > 60.0 { machines.0[i].why(sim) } else { String::new() });
             }
         }
-        Step::Back(to) => next = go(p, machines, to, false, true) || bot.t > 60.0,
         Step::Shape => {
             let Some(i) = p.on else { return };
             let mc = &mut machines.0[i];
@@ -317,7 +346,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 bot.stuck = 0.0;
                 bot.tidy += tidy as usize;
             }
-            next = bot.tidy >= 9 && bot.k % 2 == 0 || bot.t > 900.0;
+            next = bot.tidy >= 9 && bot.k.is_multiple_of(2) || bot.t > 900.0;
         }
         Step::Pave => {
             let Some(i) = p.on else { return };

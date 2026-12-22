@@ -71,6 +71,7 @@ fn block_holes(w: &World, k: Key) -> BTreeSet<[i16; 2]> {
 }
 
 /// 地表をボクセルで描く列の一覧。
+#[cfg(test)]
 pub fn find_holes(w: &World) -> BTreeSet<[i16; 2]> {
     w.voxels.blocks.keys().flat_map(|k| block_holes(w, *k)).collect()
 }

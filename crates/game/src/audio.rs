@@ -235,7 +235,7 @@ impl Synth {
         }
     }
     fn frame(&mut self) -> (f32, f32) {
-        if self.n % 64 == 0 {
+        if self.n.is_multiple_of(64) {
             self.control();
         }
         self.n += 1;

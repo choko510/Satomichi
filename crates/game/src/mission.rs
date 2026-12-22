@@ -127,22 +127,6 @@ fn stand(w: &World, x: i16, z: i16, y_ref: i32, paved: bool) -> Option<i32> {
     Some(y)
 }
 
-/// 調べもの用：点のまわりの高さと、立てるかどうか。
-pub fn explain(sim: &Sim, at: Vec3) -> String {
-    let w = &sim.world;
-    let mut s = String::new();
-    for z in -4..=4 {
-        for x in -3..=6 {
-            let (i, j) = (at.x as i16 + x, at.z as i16 + z);
-            let y = w.ground(cell(i), cell(j), (at.y * METER as f32) as i32 + METER);
-            let ok = stand(w, i, j, y, false).is_some();
-            s += &format!("{:7.2}{}", y as f32 / METER as f32 - at.y, if ok { ' ' } else { 'x' });
-        }
-        s += "\n";
-    }
-    s
-}
-
 impl Search {
     fn new(sim: &Sim, paved: bool) -> Option<Self> {
         let m = |p: [i64; 3]| [(p[0] / 1024) as i32, (p[1] / 1024) as i32];
@@ -316,7 +300,7 @@ fn progress(sim: Res<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter<Notice
         m.ticks += 1;
     }
     match m.stage {
-        Stage::Portal | Stage::Through if w.tick % 90 == 0 => {
+        Stage::Portal | Stage::Through if w.tick.is_multiple_of(90) => {
             let (n, mouths) = cavity(w);
             if m.stage == Stage::Portal && n >= 90 && !mouths.is_empty() {
                 next(&mut m, Stage::Through);

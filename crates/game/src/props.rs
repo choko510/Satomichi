@@ -5,9 +5,9 @@ use crate::sim::Sim;
 use crate::sky::{Sky, sun_direction};
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::VisibilityRange,
     gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode},
     light::NotShadowCaster,
+    mesh::{Indices, PrimitiveTopology},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::*,
@@ -292,14 +292,16 @@ fn send_info(
 }
 
 /// 里の建物と、道沿いの小物を置く。
-fn village(mut commands: Commands, models: Res<Models>, sim: Option<Res<Sim>>) {
+fn village(
+    mut commands: Commands,
+    models: Res<Models>,
+    sim: Option<Res<Sim>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
     let Some(sim) = sim else { return };
     let m = |v: i64| v as f32 / METER_G as f32;
     let at = |x: f32, z: f32, yaw: f32| Transform::from_xyz(x, sim.surface(x, z), z).with_rotation(Quat::from_rotation_y(yaw));
-    let far = |e: Entity, c: &mut Commands, d: f32| {
-        c.entity(e).insert(VisibilityRange { start_margin: 0.0..0.0, end_margin: d - 10.0..d, use_aabb: false });
-    };
-    let _ = far;
     for h in &sim.feat.houses {
         let (x, z) = (h.x as f32 / METER_G as f32, h.z as f32 / METER_G as f32);
         let yaw = h.yaw as f32 / 256.0 * std::f32::consts::TAU;
@@ -352,7 +354,11 @@ fn village(mut commands: Commands, models: Res<Models>, sim: Option<Res<Sim>>) {
         });
         poles.push(row);
     }
-    commands.insert_resource(Wires(poles));
+    let wire = mats.add(StandardMaterial { base_color: Color::srgb(0.05, 0.05, 0.055), perceptual_roughness: 0.6, ..default() });
+    for row in poles.iter().filter(|r| r.len() > 1) {
+        // 細い線の影は、影の画像の細かさでは出せずにちらつくので付けない
+        commands.spawn((Mesh3d(meshes.add(wires(row))), MeshMaterial3d(wire.clone()), NotShadowCaster));
+    }
     let put = |c: &mut Commands, name: &str, line: &[Vec3], k: usize, side: f32, face: f32| {
         let (a, b) = (line[k], line[k + 1]);
         let d = (b - a).with_y(0.0).normalize();
@@ -369,6 +375,42 @@ fn village(mut commands: Commands, models: Res<Models>, sim: Option<Res<Sim>>) {
     put(&mut commands, "sign_guide", &main, k, -4.2, PI);
 }
 
-/// 電線。電柱のあいだに、たるんだ線を張る。
-#[derive(Resource)]
-pub struct Wires(pub Vec<Vec<Transform>>);
+/// 電線。電柱の碍子（がいし）のあいだに、たるんだ線を張る。
+fn wires(row: &[Transform]) -> Mesh {
+    /// 碍子の位置（電柱のモデルの座標）
+    const PINS: [[f32; 2]; 6] = [[-0.8, 9.3], [0.15, 9.3], [0.8, 9.3], [-0.6, 8.5], [0.15, 8.5], [0.6, 8.5]];
+    const N: usize = 14;
+    /// 実物（直径約1cm）より太い。細いままだと、少し離れただけで1画素に届かず消える
+    const R: f32 = 0.024;
+    let (mut pos, mut nor, mut idx) = (Vec::<Vec3>::new(), Vec::<Vec3>::new(), Vec::<u32>::new());
+    for w in row.windows(2) {
+        for [x, y] in PINS {
+            let q = Vec3::new(x, y, -0.13);
+            let (a, b) = (w[0].transform_point(q), w[1].transform_point(q));
+            let d = (b - a).normalize_or(Vec3::X);
+            let r = d.cross(Vec3::Y).normalize_or(Vec3::X);
+            // 下の低圧線のほうが、わずかに深くたるむ
+            let sag = a.distance(b).powi(2) * if y > 9.0 { 0.00042 } else { 0.00052 };
+            let base = pos.len() as u32;
+            for i in 0..=N {
+                let t = i as f32 / N as f32;
+                let c = a.lerp(b, t) - Vec3::Y * sag * 4.0 * t * (1.0 - t);
+                for k in 0..3 {
+                    let n = Quat::from_axis_angle(d, k as f32 * std::f32::consts::TAU / 3.0) * r;
+                    pos.push(c + n * R);
+                    nor.push(n);
+                }
+            }
+            for i in 0..N as u32 {
+                for k in 0..3 {
+                    let (p, q) = (base + i * 3 + k, base + i * 3 + (k + 1) % 3);
+                    idx.extend([p, q, p + 3, q, q + 3, p + 3]);
+                }
+            }
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_indices(Indices::U32(idx))
+}

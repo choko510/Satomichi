@@ -53,7 +53,11 @@ pub fn views(sim: &Sim) -> Vec<View> {
     let r = d.cross(Vec3::Y);
     let v = |name, eye, look, hour, ev, mist| View { name, eye, look, hour, ev, mist };
     let face = l.len() * 0.72;
+    // 里の道ばた。電線、家、並木を近くで見る
+    let road: Vec<Vec3> = sim.feat.roads[2].points.iter().map(|p| Vec3::new(p[0] as f32 / 1024.0, p[2] as f32 / 1e5, p[1] as f32 / 1024.0)).collect();
+    let k = road.len() / 2;
     vec![
+        v("road", road[k] + Vec3::Y * 1.7, road[k + 4] + Vec3::Y * 5.0, 15.0, 0.0, 0.2),
         v("digger", l.at(face - 12.5) + Vec3::Y * 2.0 - r * 1.7, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
         v("yard", l.at(20.0) + Vec3::Y * 2.4 + r * 6.0, l.at(33.0) + Vec3::Y * 1.2 - r * 1.0, 14.6, 0.0, 0.2),
         v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),

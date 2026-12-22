@@ -176,8 +176,16 @@ fn cut(uv: vec2<f32>, layer: f32, sharp: f32) -> vec4<f32> {
 
 @if(PREPASS_PIPELINE)
 fn dither_range(in: VertexOutput) {
-@if(VISIBILITY_RANGE_DITHER)
-    pbr_functions::visibility_range_dither(in.position, in.visibility_range_dither);
+@if(VISIBILITY_RANGE_DITHER) {
+    var p = in.position;
+    // 近景と遠景が入れ替わる網目を、コマごとに1つずつずらす。残像をならす処理が混ぜて、なめらかな入れ替わりになる。
+    // 影の画像では混ざらないので、ずらさない
+@if(MOTION_VECTOR_PREPASS) {
+    let k = globals.frame_count * 7u;
+    p += vec4(f32(k & 3u), f32((k >> 2u) & 3u), 0.0, 0.0);
+}
+    pbr_functions::visibility_range_dither(p, in.visibility_range_dither);
+}
 }
 
 @if(PREPASS_PIPELINE && PREPASS_FRAGMENT)

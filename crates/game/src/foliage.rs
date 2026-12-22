@@ -208,7 +208,7 @@ fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], seed: i32, grid: bool) -> Mesh 
                 let q = (r * 64.0).floor();
                 let root = q / 64.0;
                 let t = Transform::from_xyz(root.x, 0.0, root.y)
-                    .with_rotation(Quat::from_rotation_y(rnd(x, z, seed + 5) * 6.283))
+                    .with_rotation(Quat::from_rotation_y(rnd(x, z, seed + 5) * std::f32::consts::TAU))
                     .with_scale(Vec3::splat(scale * (0.85 + 0.3 * rnd(x, z, seed + 6))));
                 out.add(m, t, |u, _| *u = [u[0] + 32.0 * *class as f32, q.x * 256.0 + q.y]);
             }
@@ -358,7 +358,7 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, 
             let kind = if wood < -6000 { tree::BROADLEAF } else if rnd(gx, gz, 14) < 0.25 { tree::CEDAR_TALL } else { tree::CEDAR };
             let s = (0.85 + 0.4 * rnd(gx, gz, 15)) * if kind == tree::BROADLEAF { 1.25 } else { 1.0 };
             let t = Transform::from_xyz(x, y - 0.4, z)
-                .with_rotation(Quat::from_rotation_y(rnd(gx, gz, 16) * 6.283))
+                .with_rotation(Quat::from_rotation_y(rnd(gx, gz, 16) * std::f32::consts::TAU))
                 .with_scale(Vec3::new(s * 1.15, s, s * 1.15));
             let r = rnd(gx, gz, 17);
             m.add(&cards[&kind], t, |_, c| c[2] = r);

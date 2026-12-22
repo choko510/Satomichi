@@ -16,7 +16,7 @@ fn rough(size: usize, seed: u32) -> Terrain {
             let h = hash3(x, z, 0, seed);
             t.bedrock[i] =
                 50 * METER + (big * 20 * METER as i64 >> 16) as i32 + if x % 50 > 40 { 90 * METER } else { 0 };
-            t.soil[i] = if h % 5 == 0 { 0 } else { (h >> 8) % (4 * METER as u32) };
+            t.soil[i] = if h.is_multiple_of(5) { 0 } else { (h >> 8) % (4 * METER as u32) };
             t.meta[i] = pack((h % 8) as u8, (h >> 4) as u8, (h >> 12) as u8, (h >> 20) as u8);
         }
     }

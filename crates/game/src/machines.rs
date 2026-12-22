@@ -23,7 +23,6 @@ pub enum Kind {
     Paver,
 }
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Digger, Kind::Shovel, Kind::Dozer, Kind::Paver];
     pub fn model(self) -> &'static str {
         ["digger", "shovel", "dozer", "paver"][self as usize]
     }
@@ -392,7 +391,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
         } else if let Some(q) = slide(&next) {
             next = q;
             m.speed *= 0.97;
-        } else if let Some(q) = Some(&turn).filter(|_| m.turn != 0.0).and_then(slide) {
+        } else if let Some(q) = if m.turn != 0.0 { slide(&turn) } else { None } {
             next = q;
             m.speed *= 0.7;
         } else if m.speed != 0.0 && !bad(sim, &go) {
@@ -501,7 +500,7 @@ fn digger(sim: &mut Sim, m: &mut Machine, input: &Input, who: u8, id: u8) {
         let d = (c - o).normalize();
         if let Some(p) = ray(sim, c, d, 9.0) {
             m.spraying = Some(p);
-            if sim.world.tick % 3 == 0 {
+            if sim.world.tick.is_multiple_of(3) {
                 sim.push(who, id, EditKind::Shotcrete { at: to_g(p), radius: len_g(1.7) });
             }
         }

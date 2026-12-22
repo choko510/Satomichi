@@ -462,7 +462,7 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
                     busy = true;
                     if i.hit && far < 9.0 {
                         p.spraying = Some(i.aim);
-                        if sim.world.tick % 3 == 0 {
+                        if sim.world.tick.is_multiple_of(3) {
                             sim.push(p.id, 200, EditKind::Shotcrete { at: to_g(i.aim), radius: len_g(p.radius + 0.6) });
                         }
                     }
@@ -480,8 +480,8 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
                         placed.lamps.push((i.aim.with_y(y), p.yaw));
                     }
                 }
-                Tool::Outlet if i.pressed => {
-                    if i.hit && far < 45.0 {
+                Tool::Outlet if i.pressed
+                    && i.hit && far < 45.0 => {
                         let k = placed.outlet;
                         placed.outlets[k] = i.aim + Vec3::Y * [4.2, 7.0][k];
                         if k == 0 {
@@ -490,11 +490,9 @@ fn use_tool(mut sim: ResMut<Sim>, mut players: ResMut<Players>, mut placed: ResM
                         }
                         notice.write(Notice(format!("{}の出口を動かしました", Placed::NAMES[k])));
                     }
-                }
                 _ => {}
             }
         }
-        let _ = &sim;
         p.working += (busy as u8 as f32 - p.working) * 0.2;
     }
 }
@@ -515,7 +513,7 @@ fn tick(
     if !sim.paused && !sim.replay_done() {
         // 重機の動きも、見た目の再生用に残す
         let now = sim.world.tick;
-        if now % 6 == 0
+        if now.is_multiple_of(6)
             && let Some(r) = &mut sim.record
         {
             for (i, m) in machines.0.iter().enumerate().filter(|(_, m)| m.driver.is_some()) {
@@ -528,7 +526,7 @@ fn tick(
         if at != Vec3::ZERO && sim.world.conveyor.outlet != Some(to_g(at)) {
             sim.push(players.0.first().map_or(0, |p| p.id), 200, EditKind::Outlet { at: to_g(at) });
         }
-        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick % 60 == 0 && placed.filled(&sim) {
+        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick.is_multiple_of(60) && placed.filled(&sim) {
             placed.told = true;
             notice.write(Notice("沢が埋まりました。B で、ベルトの出口を捨て場へ".into()));
         }

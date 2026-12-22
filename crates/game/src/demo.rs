@@ -1,6 +1,6 @@
 //! 見本の工事。撮影、計測、記録の見本に使う。遊ぶときと同じ命令だけで地形を変える。
 
-use crate::sim::{Sim, dir_g, dir2_g, feature_point, len_g, to_g};
+use crate::sim::{Sim, dir_g, feature_point, len_g, to_g};
 use bevy::prelude::*;
 use sim_core::{EditKind, Shape, Sink, World};
 
@@ -78,28 +78,10 @@ pub fn dig_tunnel(sim: &mut Sim, to: f32, shotcrete: bool) {
     }
     // 残りのずりを出し切る
     while sim.world.conveyor.queue > 0 {
-        if sim.world.tick % 20 == 0 {
+        if sim.world.tick.is_multiple_of(20) {
             move_outlet(sim);
         }
         sim.step();
-    }
-}
-
-/// 土を盛り、ならして、舗装する。
-pub fn build_road(sim: &mut Sim) {
-    let l = Line::new(sim);
-    let d = l.dir();
-    let dir = dir2_g(Vec2::new(d.x, d.z).normalize());
-    let mut s = -2.0;
-    while s < l.len() + 2.0 {
-        let p = l.at(s);
-        sim.push(
-            0,
-            3,
-            EditKind::Pave { at: to_g(p), dir, half: [len_g(2.6), len_g(0.6)], grade: (d.y * 1024.0) as i16 },
-        );
-        sim.step();
-        s += 0.5;
     }
 }
 

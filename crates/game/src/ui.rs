@@ -558,10 +558,11 @@ fn title_view(ui: Res<Ui>, sim: Option<Res<Sim>>, time: Res<Time>, local: Res<Lo
     }
     let Some(sim) = sim.filter(|_| !local.auto) else { return };
     let t = time.elapsed_secs() * 0.012;
-    let eye = Vec3::new(286.0 + t.sin() * 14.0, 0.0, 372.0);
-    let eye = eye.with_y(sim.surface(eye.x, eye.z).max(56.0) + 24.0);
+    // 田んぼの上から、里と山をながめる。開けた場所なので、木の中に入り込まない
+    let eye = Vec3::new(322.0 + t.sin() * 9.0, 0.0, 318.0);
+    let eye = eye.with_y(sim.surface(eye.x, eye.z) + 15.0);
     for mut c in &mut cams {
-        *c = Transform::from_translation(eye).looking_at(Vec3::new(352.0 + t.sin() * 40.0, 56.0, 262.0), Vec3::Y);
+        *c = Transform::from_translation(eye).looking_at(Vec3::new(362.0 + t.sin() * 14.0, eye.y - 5.0, 288.0 + t.cos() * 8.0), Vec3::Y);
     }
 }
 
@@ -682,15 +683,11 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
 }
 
 /// 今、向かうべきところ。
-fn target(sim: &Sim, m: &Mission, eye: Vec3) -> Option<(Vec3, &'static str)> {
+fn target(sim: &Sim, m: &Mission) -> Option<(Vec3, &'static str)> {
     let (a, b) = markers(sim);
     match m.stage {
         Stage::Portal => Some((a + Vec3::Y * 2.5, "坑口")),
-        Stage::Through => {
-            // 掘っている側から見て、遠いほうの口
-            let far = if eye.distance(a) < eye.distance(b) || eye.x < (a.x + b.x) / 2.0 { b } else { b };
-            Some((far + Vec3::Y * 2.5, "集落の側"))
-        }
+        Stage::Through => Some((b + Vec3::Y * 2.5, "集落の側")),
         Stage::Shape => m.gap.map(|g| (g + Vec3::Y * 1.0, "ここから先へ進めない")),
         Stage::Pave => m.gap.map(|g| (g + Vec3::Y * 1.0, "舗装の先端")),
         _ => None,
@@ -714,7 +711,7 @@ fn marker(
         (Some(w), Some(v)) if v.x > 0.0 => w.width() / v.x,
         _ => 1.0,
     };
-    let goal = target(&sim, &m, eye).filter(|_| ui.page == Page::Play && !ui.hidden);
+    let goal = target(&sim, &m).filter(|_| ui.page == Page::Play && !ui.hidden);
     for (mut n, mut v) in &mut marks {
         let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p * k / scale.0);
         match at {

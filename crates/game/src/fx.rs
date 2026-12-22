@@ -360,7 +360,7 @@ fn bits(
             if b.pos.y < g {
                 b.pos.y = g;
                 b.still = b.vel.length() < 0.8;
-                b.vel = b.vel * Vec3::new(0.45, -0.22, 0.45);
+                b.vel *= Vec3::new(0.45, -0.22, 0.45);
                 b.spin *= 0.4;
             }
         }
