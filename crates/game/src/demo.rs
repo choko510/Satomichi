@@ -1,8 +1,8 @@
 //! 見本の工事。撮影、計測、記録の見本に使う。遊ぶときと同じ命令だけで地形を変える。
 
-use crate::sim::{Sim, dir_g, dir2_g, feature_point, from_g, len_g, to_g};
+use crate::sim::{Sim, dir_g, dir2_g, feature_point, len_g, to_g};
 use bevy::prelude::*;
-use sim_core::*;
+use sim_core::{EditKind, Shape, Sink, World};
 
 /// 道の中心線を、起点から `s` m 進んだところ。
 pub struct Line {
@@ -36,15 +36,29 @@ pub fn bore(p: Vec3, dir: Vec3) -> Shape {
     }
 }
 
+/// コンベアの出口を、起点と置き場の間の沢でいちばん低いところへ動かす。埋まったら横の捨て場へ。
+fn move_outlet(sim: &mut Sim) {
+    let l = Line::new(sim);
+    let mut best = (0.0, None);
+    for i in 0..12 {
+        for j in -3..=3 {
+            let p = l.at(3.0 + i as f32 * 2.0) + Vec3::Z * j as f32 * 1.6;
+            let d = p.y - 0.4 - sim.surface(p.x, p.z);
+            if d > best.0 {
+                best = (d, Some(p));
+            }
+        }
+    }
+    let p = best.1.unwrap_or(l.at(8.0) + Vec3::Z * 26.0);
+    sim.push(0, 0, EditKind::Outlet { at: to_g(Vec3::new(p.x, sim.surface(p.x, p.z) + 3.0, p.z)) });
+}
+
 /// 起点から `to` m の割合まで掘り進める。
 pub fn dig_tunnel(sim: &mut Sim, to: f32, shotcrete: bool) {
     let l = Line::new(sim);
     let d = l.dir();
     let end = l.len() * to;
-    // 出口は、起点の横の沢。掘った土で埋め立てる
-    let side = feature_point(sim.feat.start) + Vec3::new(10.0, 0.0, 0.0);
-    sim.push(0, 0, EditKind::Outlet { at: to_g(Vec3::new(side.x, sim.surface(side.x, side.z) + 6.0, side.z)) });
-    let mut s = 4.0;
+    let mut s = 24.0;
     while s < end {
         let p = l.at(s);
         if sim.surface(p.x, p.z) > p.y + 0.3 {
@@ -56,10 +70,18 @@ pub fn dig_tunnel(sim: &mut Sim, to: f32, shotcrete: bool) {
                 for h in [1.5, 4.5] {
                     sim.push(0, 0, EditKind::Shotcrete { at: to_g(p - d * 5.0 + Vec3::Y * h), radius: len_g(4.6) });
                 }
-                sim.step();
             }
         }
+        move_outlet(sim);
+        sim.step();
         s += 0.8;
+    }
+    // 残りのずりを出し切る
+    while sim.world.conveyor.queue > 0 {
+        if sim.world.tick % 20 == 0 {
+            move_outlet(sim);
+        }
+        sim.step();
     }
 }
 
@@ -90,7 +112,24 @@ pub fn settle(sim: &mut Sim, max: u32) {
     }
 }
 
-#[allow(unused)]
-pub fn show(p: [i32; 3]) -> Vec3 {
-    from_g(p)
+/// 見本の工事を終えた世界。撮影のたびに計算しないよう、結果を保存しておく。
+/// 計算を変えたときは `--fresh` で作り直す。
+pub fn finished(world: World, feat: sim_core::worldgen::Features, fresh: bool) -> Sim {
+    let path = std::path::Path::new("shots/work/demo.sav");
+    let base = world.terrain.clone();
+    if !fresh && let Ok(b) = std::fs::read(path) {
+        match World::load(&b, base) {
+            Ok(mut w) => {
+                w.terrain.dirty.fill(true);
+                return Sim::new(w, feat);
+            }
+            Err(e) => warn!("見本を読めないので作り直します: {e}"),
+        }
+    }
+    let mut s = Sim::new(world, feat);
+    dig_tunnel(&mut s, 0.72, true);
+    settle(&mut s, 3000);
+    let _ = std::fs::create_dir_all("shots/work");
+    let _ = std::fs::write(path, s.world.save());
+    s
 }

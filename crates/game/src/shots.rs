@@ -52,14 +52,14 @@ fn views(sim: &Sim) -> Vec<View> {
     let r = d.cross(Vec3::Y);
     let v = |name, eye, look, hour, ev, mist| View { name, eye, look, hour, ev, mist };
     vec![
-        v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 7.5, 0.2),
-        v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 9.0, 0.2),
-        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 9.0, 13.0, 0.3),
-        v("valley", g(60.0, 40.0, 60.0), Vec3::new(330.0, 40.0, 330.0), 7.2, 13.0, 0.5),
-        v("rock", l.at(s + 14.0) + Vec3::Y * 1.6 + r * 1.0, l.at(s + 16.0) - r * 3.5 + Vec3::Y * 1.8, 9.0, 7.0, 0.0),
-        v("forest", g(240.0, 330.0, 1.7), g(262.0, 345.0, 4.5), 9.5, 11.5, 0.4),
-        v("village", g(318.0, 330.0, 9.0), g(372.0, 300.0, 1.0), 16.6, 13.0, 0.3),
-        v("spoil", l.at(2.0) + r * 9.0 + Vec3::Y * 4.0, l.at(12.0) + Vec3::Y * 0.0, 9.0, 13.0, 0.2),
+        v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
+        v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
+        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 9.0, 0.0, 0.3),
+        v("valley", g(60.0, 40.0, 60.0), Vec3::new(330.0, 40.0, 330.0), 7.2, 0.0, 0.5),
+        v("rock", l.at(s + 14.0) + Vec3::Y * 1.6 + r * 1.0, l.at(s + 16.0) - r * 3.5 + Vec3::Y * 1.8, 9.0, 0.0, 0.0),
+        v("forest", g(240.0, 330.0, 1.7), g(262.0, 345.0, 4.5), 9.5, 0.0, 0.4),
+        v("village", g(326.0, 316.0, 9.0), g(372.0, 300.0, 1.0), 16.6, 0.0, 0.3),
+        v("spoil", l.at(2.0) + r * 9.0 + Vec3::Y * 4.0, l.at(12.0) + Vec3::Y * 0.0, 9.0, 0.0, 0.2),
     ]
 }
 
@@ -71,6 +71,7 @@ fn run(
     mut shots: ResMut<Shots>,
     sim: Option<Res<Sim>>,
     voxels: Res<VoxelView>,
+    forest: Option<Res<crate::foliage::Forest>>,
     mut sky: ResMut<Sky>,
     mut cams: Query<&mut Transform, With<MainCamera>>,
     pending: Query<(), With<Screenshot>>,
@@ -80,10 +81,21 @@ fn run(
     let Some(sim) = sim else { return };
     if shots.views.is_empty() {
         let only = shots.only.clone();
-        shots.views = views(&sim)
+        // 調べもの用：「名前:目の位置3つ:見る先3つ:時刻」を直接指定できる
+        if let Some(o) = only.as_ref().filter(|o| o.contains(':')) {
+            for one in o.split(',') {
+                let f: Vec<f32> = one.split(':').skip(1).filter_map(|v| v.parse().ok()).collect();
+                if let [a, b, c, d, e, g, h] = f[..] {
+                    let name: &'static str = Box::leak(one.split(':').next().unwrap_or("view").to_string().into_boxed_str());
+                    shots.views.push(View { name, eye: Vec3::new(a, b, c), look: Vec3::new(d, e, g), hour: h, ev: 0.0, mist: 0.2 });
+                }
+            }
+        }
+        let named: Vec<View> = views(&sim)
             .into_iter()
             .filter(|v| only.as_ref().is_none_or(|o| o.split(',').any(|p| p == v.name)))
             .collect();
+        shots.views.extend(named);
     }
     if shots.i >= shots.views.len() {
         if pending.is_empty() {
@@ -98,8 +110,9 @@ fn run(
     }
     sky.hour = v.hour;
     sky.ev = v.ev;
+    sky.instant = true;
     sky.mist = v.mist;
-    if !voxels.is_idle() {
+    if !voxels.is_idle() || !forest.as_ref().is_some_and(|f| f.ready) {
         shots.frames = 0;
         shots.since = time.elapsed_secs();
         return;

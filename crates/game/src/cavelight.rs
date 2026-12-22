@@ -1,0 +1,364 @@
+//! 坑内の光。カメラのまわりの格子に「空がどれだけ見えるか」と「照明の照り返し」を求め、
+//! シェーダーから読む。計算は別スレッドで行い、描画は待たない。見た目だけのもの。
+
+use crate::ground::{GroundLook, GroundMaterials, Uploads, VOL, VOL_STEP, half};
+use crate::sim::Sim;
+use crate::sky::{MainCamera, Sky};
+use bevy::{
+    camera::Exposure,
+    pbr::AtmosphereSettings,
+    prelude::*,
+    tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
+};
+use sim_core::{BLOCK, CELL};
+use std::collections::VecDeque;
+
+pub struct CaveLightPlugin;
+impl Plugin for CaveLightPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<CaveLight>().add_systems(Update, (run, expose).chain());
+    }
+}
+
+const NX: usize = VOL[0] as usize;
+const NY: usize = VOL[1] as usize;
+const NZ: usize = VOL[2] as usize;
+/// 格子1つが何マスか。
+const STEP: i32 = 3;
+const _: () = assert!(STEP as f32 / 4.0 == VOL_STEP);
+
+/// 計算に渡す写し。
+struct Input {
+    /// 格子の始まり（マス）
+    origin: [i32; 3],
+    heights: Vec<i32>,
+    blocks: Vec<([i32; 3], Box<[i8]>)>,
+    lamps: Vec<Lamp>,
+}
+struct Lamp {
+    pos: Vec3,
+    dir: Vec3,
+    /// 全方向なら π
+    half_angle: f32,
+    /// 光度（カンデラ）と色
+    candela: Vec3,
+}
+
+pub struct Volume {
+    origin: [i32; 3],
+    data: Vec<[f32; 4]>,
+}
+
+#[derive(Resource, Default)]
+pub struct CaveLight {
+    task: Option<Task<Volume>>,
+    pub now: Option<Volume>,
+    last: f32,
+    /// 今の明るさ（EV）
+    ev: Option<f32>,
+}
+
+impl CaveLight {
+    /// 位置 `p` の光。x〜z = 照り返し（lux）、w = 空の見え方。
+    pub fn sample(&self, p: Vec3) -> Vec4 {
+        let Some(v) = &self.now else { return Vec4::W };
+        let q = (p * 4.0 - Vec3::new(v.origin[0] as f32, v.origin[1] as f32, v.origin[2] as f32)) / STEP as f32;
+        let q = q.floor();
+        if q.cmplt(Vec3::ZERO).any() || q.x >= NX as f32 || q.y >= NY as f32 || q.z >= NZ as f32 {
+            return Vec4::W;
+        }
+        Vec4::from(v.data[at(q.x as usize, q.y as usize, q.z as usize)])
+    }
+    pub fn ready(&self) -> bool {
+        self.now.is_some()
+    }
+}
+
+#[inline]
+fn at(x: usize, y: usize, z: usize) -> usize {
+    (z * NY + y) * NX + x
+}
+
+fn compute(i: Input) -> Volume {
+    let n = NX * NY * NZ;
+    let o = i.origin;
+    // 0 = 岩、1 = 坑内、2 = 外
+    let mut kind = vec![0u8; n];
+    for z in 0..NZ {
+        for x in 0..NX {
+            let h = i.heights[z * NX + x];
+            for y in 0..NY {
+                if (o[1] + y as i32 * STEP) * CELL > h {
+                    kind[at(x, y, z)] = 2;
+                }
+            }
+        }
+    }
+    for (b, c) in &i.blocks {
+        let lo = [0, 1, 2].map(|k| ((b[k] - o[k]).max(0) + STEP - 1) / STEP);
+        let hi = [0, 1, 2].map(|k| (b[k] + BLOCK - o[k] + STEP - 1).div_euclid(STEP).min([NX, NY, NZ][k] as i32));
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    let l = [x, y, z].map(|v| v * STEP);
+                    let (cx, cy, cz) = (o[0] + l[0] - b[0], o[1] + l[1] - b[1], o[2] + l[2] - b[2]);
+                    let k = &mut kind[at(x as usize, y as usize, z as usize)];
+                    if *k == 0 && c[((cy * BLOCK + cz) * BLOCK + cx) as usize] < 4 {
+                        *k = 1;
+                    }
+                }
+            }
+        }
+    }
+    let cave: Vec<usize> = (0..n).filter(|k| kind[*k] == 1).collect();
+    let mut sky: Vec<f32> = kind.iter().map(|k| if *k == 2 { 1.0 } else { 0.0 }).collect();
+    let xyz = |k: usize| (k % NX, k / NX % NY, k / NX / NY);
+    let near = |k: usize| {
+        let (x, y, z) = xyz(k);
+        [
+            (x > 0).then(|| k - 1),
+            (x + 1 < NX).then(|| k + 1),
+            (y > 0).then(|| k - NX),
+            (y + 1 < NY).then(|| k + NX),
+            (z > 0).then(|| k - NX * NY),
+            (z + 1 < NZ).then(|| k + NX * NY),
+        ]
+    };
+    // 外の光を、坑口から奥へ広げる。はじめは距離の2乗に近い速さで弱まる
+    let mut q: VecDeque<usize> = VecDeque::new();
+    let mut dist = vec![f32::MAX; n];
+    for &k in &cave {
+        if near(k).iter().flatten().any(|j| kind[*j] == 2) {
+            dist[k] = 1.0;
+            q.push_back(k);
+        }
+    }
+    let diag: Vec<(i32, i32, i32, f32)> = (-1..=1)
+        .flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| (x, y, z, ((x * x + y * y + z * z) as f32).sqrt()))))
+        .filter(|d| d.3 > 0.0)
+        .collect();
+    while let Some(k) = q.pop_front() {
+        let (x, y, z) = xyz(k);
+        for (dx, dy, dz, l) in &diag {
+            let (a, b, c) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+            if a < 0 || b < 0 || c < 0 || a >= NX as i32 || b >= NY as i32 || c >= NZ as i32 {
+                continue;
+            }
+            let j = at(a as usize, b as usize, c as usize);
+            if kind[j] == 1 && dist[k] + l < dist[j] - 1e-3 {
+                dist[j] = dist[k] + l;
+                q.push_back(j);
+            }
+        }
+    }
+    for &k in &cave {
+        if dist[k] < f32::MAX {
+            let m = dist[k] * VOL_STEP;
+            sky[k] = 0.75 / (1.0 + (m / 4.5).powi(2)) * (-m / 26.0).exp();
+        }
+    }
+
+    // 照明：光線を飛ばし、当たったところの手前に照り返しを置く
+    let mut lit = vec![Vec3::ZERO; n];
+    let of = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32);
+    for l in &i.lamps {
+        const RAYS: usize = 420;
+        let (x, y) = l.dir.any_orthonormal_pair();
+        let cos = l.half_angle.cos();
+        let solid = std::f32::consts::TAU * (1.0 - cos) / RAYS as f32;
+        for r in 0..RAYS {
+            let c = 1.0 - (r as f32 + 0.5) / RAYS as f32 * (1.0 - cos);
+            let (s, a) = ((1.0 - c * c).sqrt(), r as f32 * 2.399963);
+            let d = x * s * a.cos() + y * s * a.sin() + l.dir * c;
+            let mut last = None;
+            let mut p = (l.pos * 4.0 - of) / STEP as f32;
+            for _ in 0..150 {
+                p += d * 0.7;
+                if p.cmplt(Vec3::ZERO).any() || p.x >= NX as f32 || p.y >= NY as f32 || p.z >= NZ as f32 {
+                    last = None;
+                    break;
+                }
+                let k = at(p.x as usize, p.y as usize, p.z as usize);
+                match kind[k] {
+                    0 => break,
+                    1 => last = Some(k),
+                    _ => {
+                        last = None; // 外へ抜けた光は照り返さない
+                        break;
+                    }
+                }
+            }
+            if let Some(k) = last {
+                lit[k] += l.candela * solid * Vec3::new(0.32, 0.29, 0.25);
+            }
+        }
+    }
+    if !i.lamps.is_empty() {
+        for _ in 0..14 {
+            let mut next = vec![Vec3::ZERO; n];
+            for &k in &cave {
+                let mut s = lit[k] * 2.0;
+                let mut w = 2.0;
+                for j in near(k).into_iter().flatten() {
+                    if kind[j] == 1 {
+                        s += lit[j];
+                        w += 1.0;
+                    } else if kind[j] == 2 {
+                        w += 1.0; // 外へ逃げる
+                    } else {
+                        w += 0.06; // 岩に吸われる分
+                    }
+                }
+                next[k] = s / w;
+            }
+            lit = next;
+        }
+    }
+    // 光束を照度に直す。1つの格子の面の広さで割り、何度もはね返る分を足す
+    let gain = 1.0 / (VOL_STEP * VOL_STEP) * 1.25;
+    let mut data: Vec<[f32; 4]> = (0..n).map(|k| (lit[k] * gain).extend(sky[k]).to_array()).collect();
+    // 岩の中へ値を広げる。境目を補間したときに暗くにじまないようにするため
+    for _ in 0..2 {
+        let mut add = Vec::new();
+        for k in 0..n {
+            if kind[k] != 0 {
+                continue;
+            }
+            let mut s = Vec4::ZERO;
+            let mut w = 0.0;
+            for j in near(k).into_iter().flatten() {
+                if kind[j] != 0 {
+                    s += Vec4::from(data[j]);
+                    w += 1.0;
+                }
+            }
+            if w > 0.0 {
+                add.push((k, s / w));
+            }
+        }
+        for (k, v) in add {
+            data[k] = v.to_array();
+            kind[k] = 3;
+        }
+    }
+    Volume { origin: o, data }
+}
+
+fn run(
+    mut cave: ResMut<CaveLight>,
+    sim: Option<Res<Sim>>,
+    time: Res<Time<Real>>,
+    cams: Query<&GlobalTransform, With<MainCamera>>,
+    spots: Query<(&GlobalTransform, &SpotLight, &InheritedVisibility)>,
+    points: Query<(&GlobalTransform, &PointLight, &InheritedVisibility)>,
+    mats: Option<Res<GroundMaterials>>,
+    mut up: ResMut<Uploads>,
+    mut look: ResMut<GroundLook>,
+) {
+    let (Some(sim), Some(mats), Some(cam)) = (sim, mats, cams.iter().next()) else { return };
+    if let Some(t) = &mut cave.task {
+        let Some(v) = block_on(poll_once(t)) else { return };
+        cave.task = None;
+        let bytes: Vec<u8> = v.data.iter().flat_map(|p| p.map(|c| half(c.min(60_000.0)).to_le_bytes())).flatten().collect();
+        up.push(&mats.light, [0; 3], VOL, VOL[0] * 8, bytes);
+        look.vol_origin = Vec3::new(v.origin[0] as f32, v.origin[1] as f32, v.origin[2] as f32) / 4.0 - VOL_STEP / 2.0;
+        cave.now = Some(v);
+    }
+    if time.elapsed_secs() - cave.last < 0.06 {
+        return;
+    }
+    cave.last = time.elapsed_secs();
+    let ahead = cam.translation() + cam.forward() * 14.0;
+    let snap = |v: f32, n: usize| ((v * 4.0 / (STEP * 4) as f32).round() as i32) * STEP * 4 - n as i32 * STEP / 2;
+    let o = [snap(ahead.x, NX), snap(cam.translation().y + 3.0, NY), snap(ahead.z, NZ)];
+    let end = [o[0] + NX as i32 * STEP, o[1] + NY as i32 * STEP, o[2] + NZ as i32 * STEP];
+    let w = &sim.world;
+    let blocks: Vec<_> = w
+        .voxels
+        .blocks
+        .iter()
+        .map(|(k, b)| (k.map(|v| v as i32 * BLOCK), b))
+        .filter(|(b, _)| (0..3).all(|k| b[k] < end[k] && b[k] + BLOCK > o[k]))
+        .map(|(b, d)| (b, d.c.clone()))
+        .collect();
+    let heights = (0..NZ as i32)
+        .flat_map(|z| (0..NX as i32).map(move |x| (x, z)))
+        .map(|(x, z)| w.terrain.height_clamped(o[0] + x * STEP, o[2] + z * STEP))
+        .collect();
+    let rgb = |c: Color| {
+        let l = c.to_linear();
+        Vec3::new(l.red, l.green, l.blue)
+    };
+    let four_pi = 4.0 * std::f32::consts::PI;
+    let mut lamps: Vec<Lamp> = spots
+        .iter()
+        .filter(|s| s.2.get())
+        .map(|(t, s, _)| Lamp { pos: t.translation(), dir: *t.forward(), half_angle: s.outer_angle * 0.8, candela: rgb(s.color) * s.intensity / four_pi })
+        .chain(points.iter().filter(|s| s.2.get()).map(|(t, s, _)| Lamp {
+            pos: t.translation(),
+            dir: Vec3::NEG_Y,
+            half_angle: std::f32::consts::PI,
+            candela: rgb(s.color) * s.intensity / four_pi,
+        }))
+        .collect();
+    let eye = cam.translation();
+    lamps.retain(|l| l.pos.distance(eye) < 60.0 && l.candela.max_element() > 1.0);
+    lamps.sort_by(|a, b| a.pos.distance_squared(eye).total_cmp(&b.pos.distance_squared(eye)));
+    lamps.truncate(16);
+    let input = Input { origin: o, heights, blocks, lamps };
+    cave.task = Some(AsyncComputeTaskPool::get().spawn(async move { compute(input) }));
+}
+
+/// 目の慣れ。見ている先の明るさに、ゆっくり露出を合わせる。
+fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLook>, sim: Option<Res<Sim>>, time: Res<Time<Real>>, mut cams: Query<(&GlobalTransform, &mut Exposure, &mut AtmosphereSettings), With<MainCamera>>) {
+    let Some(sim) = sim else { return };
+    let sun_up = crate::sky::sun_direction(sky.hour).y;
+    // 空の明るさ（lux）。日が沈むと急に暗くなる
+    let day = 11_000.0 * smooth(-0.12, 0.35, sun_up).powf(1.6) + 1.2;
+    if (look.sky_lux - day).abs() > day * 0.01 {
+        look.sky_lux = day;
+    }
+    let mut want = 0.0;
+    let mut n = 0.0;
+    for (t, ..) in &cams {
+        for (k, d) in [0.5, 3.0, 7.0, 13.0, 21.0].iter().enumerate() {
+            let p = t.translation() + t.forward() * *d;
+            if sim.world.solid(crate::sim::to_g(p)) && k > 0 {
+                break;
+            }
+            let l = cave.sample(p);
+            let lux = (l.x + l.y + l.z) / 3.0 + l.w * day * if l.w > 0.98 { 2.2 } else { 1.0 };
+            want += (lux.max(0.8) / 2.5).log2();
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        return;
+    }
+    let target = (want / n - 0.35).clamp(1.0, 13.4) + sky.ev;
+    let k = 1.0 - (-time.delta_secs() * 2.2).exp();
+    let ev = match cave.ev {
+        Some(e) if !sky.instant => e + (target - e) * k,
+        _ => target,
+    };
+    if cave.ready() {
+        cave.ev = Some(ev);
+    }
+    for (t, mut e, mut a) in &mut cams {
+        e.ev100 = ev;
+        // 坑内にいるときは、出口までの距離を空気のかすみの計算へ渡す
+        let mut mouth = 0.0;
+        if cave.sample(t.translation()).w < 0.6 {
+            while mouth < 60.0 && cave.sample(t.translation() + t.forward() * mouth).w < 0.6 {
+                mouth += 1.5;
+            }
+            mouth = if mouth >= 60.0 { 4000.0 } else { mouth.max(0.5) };
+        }
+        a.sky_max_samples = (mouth * 100.0) as u32;
+    }
+}
+
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}

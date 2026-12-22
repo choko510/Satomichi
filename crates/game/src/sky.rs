@@ -1,6 +1,7 @@
 //! 空、太陽、霧、カメラの設定。光の強さはすべて物理単位（lux、lumen）。
 
 use bevy::{
+    asset::io::embedded::EmbeddedAssetRegistry,
     anti_alias::taa::TemporalAntiAliasing,
     camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
@@ -13,7 +14,7 @@ use bevy::{
     pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     post_process::bloom::Bloom,
     prelude::*,
-    render::view::Msaa,
+    render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, Msaa},
 };
 
 /// 画面に映すカメラ。画面分割や観戦で増えることがある。
@@ -35,17 +36,25 @@ pub struct Sky {
     /// 霧の濃さ（0〜1）
     pub mist: f32,
     pub rain: f32,
+    /// 露出の好み（EV。0 が標準）
     pub ev: f32,
+    /// 目の慣れを待たず、すぐに合わせる（撮影用）
+    pub instant: bool,
 }
 impl Default for Sky {
     fn default() -> Self {
-        Self { hour: 8.4, speed: 0.0, mist: 0.35, rain: 0.0, ev: 13.0 }
+        Self { hour: 8.4, speed: 0.0, mist: 0.35, rain: 0.0, ev: 0.0, instant: false }
     }
 }
 
 pub struct SkyPlugin;
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
+        app.world().resource::<EmbeddedAssetRegistry>().insert_asset(
+            "render_sky.wesl".into(),
+            std::path::Path::new("bevy_pbr/atmosphere/render_sky.wesl"),
+            include_bytes!("../../../assets/shaders/bevy_render_sky.wesl").as_slice(),
+        );
         app.init_resource::<Sky>()
             .insert_resource(GlobalAmbientLight::NONE)
             .insert_resource(DirectionalLightShadowMap { size: 2048 })
@@ -79,10 +88,14 @@ pub fn camera_bundle() -> impl Bundle {
             far: 6000.0,
             ..default()
         }),
-        AtmosphereSettings { aerial_view_lut_max_distance: 4000.0, ..default() },
+        AtmosphereSettings { aerial_view_lut_max_distance: 4000.0, sky_max_samples: 0, ..default() },
         AtmosphereEnvironmentMapLight::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::TonyMcMapface,
+        ColorGrading::with_identical_sections(
+            ColorGradingGlobal { post_saturation: 1.12, ..default() },
+            ColorGradingSection { contrast: 1.0, ..default() },
+        ),
         Bloom::NATURAL,
         Msaa::Off,
         (
@@ -144,7 +157,6 @@ fn advance(
     time: Res<Time>,
     mut sky: ResMut<Sky>,
     mut suns: Query<(&mut Transform, &mut DirectionalLight), With<Sun>>,
-    mut cams: Query<&mut Exposure, With<MainCamera>>,
 ) {
     if sky.speed != 0.0 {
         sky.hour = (sky.hour + sky.speed * time.delta_secs()).rem_euclid(24.0);
@@ -154,9 +166,6 @@ fn advance(
         *t = Transform::default().looking_to(-d, Vec3::Y);
         l.illuminance = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
         l.shadow_maps_enabled = d.y > -0.05;
-    }
-    for mut e in &mut cams {
-        e.ev100 = sky.ev;
     }
 }
 

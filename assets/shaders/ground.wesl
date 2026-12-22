@@ -308,16 +308,18 @@ fn kind_surface(kind: u32, t: Tri, fresh: f32) -> Surface {
         case 0u: {
             s = sample_layer(4u, t, 2.4);
             let k = fbm2(t.p.xz * 0.23);
-            let g = sample_layer(13u, t, 3.1);
+            var g = sample_layer(13u, t, 3.1);
+            g.color *= vec3(0.3, 0.38, 0.22);
             s = blend(s, g, smoothstep(0.42, 0.62, k), 0.3);
             s.color *= vec3(0.82, 0.8, 0.68);
         }
         case 1u: {
             s = sample_layer(5u, t, 2.2);
             let k = fbm2(t.p.xz * 0.06 + 9.0);
-            s.color *= mix(vec3(0.36, 0.56, 0.2), vec3(0.62, 0.7, 0.32), k) * mix(0.7, 1.1, fbm2(t.p.xz * 0.7));
-            let g = sample_layer(13u, t, 2.7);
-            s = blend(s, g, smoothstep(0.55, 0.75, fbm2(t.p.xz * 0.17 + 3.0)) * 0.7, 0.4);
+            s.color *= mix(vec3(0.27, 0.4, 0.22), vec3(0.42, 0.48, 0.3), k) * mix(0.7, 1.1, fbm2(t.p.xz * 0.7));
+            var g = sample_layer(13u, t, 2.7);
+            g.color *= vec3(0.34, 0.42, 0.26);
+            s = blend(s, g, smoothstep(0.55, 0.75, fbm2(t.p.xz * 0.17 + 3.0)) * 0.55, 0.4);
         }
         case 2u: { s = sample_layer(6u, t, 2.2); s.color *= vec3(1.25, 1.06, 0.86); }
         case 3u: {
@@ -325,7 +327,7 @@ fn kind_surface(kind: u32, t: Tri, fresh: f32) -> Surface {
             let k = fbm3(t.p * 0.8);
             s.color *= mix(vec3(0.72, 0.68, 0.62), vec3(0.95, 0.88, 0.78), k);
         }
-        case 4u: { s = sample_layer(8u, t, 1.8); s.color *= vec3(0.78, 0.74, 0.68); }
+        case 4u: { s = sample_layer(8u, t, 1.8); s.color *= vec3(0.52, 0.5, 0.46); }
         case 5u: { s = sample_layer(9u, t, 2.4); }
         case 6u: { s = sample_layer(10u, t, 2.2); s.color *= 0.9; }
         case 7u: { s = sample_layer(11u, t, 3.0); s.color *= vec3(0.55, 0.55, 0.57); s.normal *= 0.6; }
@@ -449,11 +451,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.reflectance = vec3(mix(0.4, 0.5, wet));
     pbr.world_normal = geo;
     pbr.N = n;
-    let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size);
+    // 格子の外では、地表からの深さで空の見え方を見積もる
+    let outside = select(1.0 - smoothstep(0.3, 4.0, height_lerp(p.xz) - p.y), 1.0, is_top > 0.5);
+    let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size, outside);
     let ao = min(s.ao, mix(0.55, 1.0, s.height));
-    pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * light.a;
-    pbr.specular_occlusion *= light.a * ao;
-    pbr.material.emissive = vec4(light.rgb * s.color * ao * 0.3183 * view.exposure, 0.0);
+    // 坑内では向きのある空の光をやめ、坑口から回り込む光（無彩色）に置き換える
+    let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
+    pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * (1.0 - cave);
+    pbr.specular_occlusion *= light.a * ao * (1.0 - cave * 0.8);
+    let sky_in = vec3(0.86, 0.95, 1.06) * light.a * P.vol_size.w * cave;
+    pbr.material.emissive = vec4((light.rgb + sky_in) * s.color * ao * 0.3183 * view.exposure, 0.0);
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
@@ -492,7 +499,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let p = in.world_position.xyz;
     let dist = distance(p, view.world_position.xyz);
     let geo = normalize(in.world_normal);
-    let near = 1.0 - smoothstep(700.0, 1800.0, dist);
+    // 木が1本ずつ立っている範囲では、地面は林床の色だけにする
+    let floor_k = in.color.g;
+    let near = (1.0 - smoothstep(700.0, 1800.0, dist)) * (1.0 - floor_k);
     let c = canopy(p.xz);
     let e = 0.6;
     let gx = canopy(p.xz + vec2(e, 0.0)).x - c.x;
@@ -504,6 +513,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let leaf = mix(vec3(0.045, 0.075, 0.018), vec3(0.09, 0.1, 0.026), c.y);
     var forest = mix(cedar, leaf, broad) * mix(0.75, 1.25, big);
     forest *= mix(1.0, mix(0.25, 1.25, c.x), near);
+    forest = mix(forest, vec3(0.028, 0.032, 0.014) * mix(0.6, 1.4, fbm2(p.xz * 0.4)), floor_k);
     // 田畑：四角い区切り
     let f = p.xz / vec2(34.0, 22.0);
     let id = floor(f);

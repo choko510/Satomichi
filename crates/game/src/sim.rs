@@ -19,6 +19,7 @@ pub struct Sim {
     pub replay: Option<(Replay, usize)>,
     pub events: Vec<SimEvent>,
     pub dirty_tiles_for_voxels: Vec<[i16; 2]>,
+    pub changed_for_trees: Vec<[i16; 2]>,
     /// 直前の計算にかかった時間（ミリ秒）
     pub step_ms: f32,
     pub paused: bool,
@@ -70,6 +71,7 @@ impl Sim {
             replay: None,
             events: Vec::new(),
             dirty_tiles_for_voxels: Vec::new(),
+            changed_for_trees: Vec::new(),
             step_ms: 0.0,
             paused: false,
         }

@@ -29,8 +29,10 @@ const PATCH: usize = 64;
 /// いちばん細かい区画の大きさ（m）。
 const LOD0: f32 = 16.0;
 /// 坑内の光の格子。
-pub const VOL: u32 = 64;
+pub const VOL: [u32; 3] = [96, 40, 96];
 pub const VOL_STEP: f32 = 0.75;
+/// 遊ぶ範囲の外で、木を1本ずつ植える幅（m）。その先は山肌の模様で表す。
+pub const OUTER: f32 = 400.0;
 
 pub struct GroundPlugin;
 impl Plugin for GroundPlugin {
@@ -145,8 +147,8 @@ pub struct GroundMaterials {
     pub holed: Handle<GroundMat>,
     pub voxel: Handle<GroundMat>,
     pub distant: Handle<GroundMat>,
-    heights: Handle<Image>,
-    cells: Handle<Image>,
+    pub heights: Handle<Image>,
+    pub cells: Handle<Image>,
     holes: Handle<Image>,
     pub light: Handle<Image>,
     pub tex_a: Handle<Image>,
@@ -166,6 +168,8 @@ pub struct GroundLook {
     pub cursor: Vec4,
     /// 坑内の光の格子の始まり
     pub vol_origin: Vec3,
+    /// 空の明るさ（lux）
+    pub sky_lux: f32,
 }
 
 struct Upload {
@@ -250,12 +254,11 @@ pub fn setup(
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
     let [a, b] = baked;
-    let vol = VOL as usize;
     let one = half(1.0).to_le_bytes();
     let mut light = Image::new(
-        Extent3d { width: VOL, height: VOL, depth_or_array_layers: VOL },
+        Extent3d { width: VOL[0], height: VOL[1], depth_or_array_layers: VOL[2] },
         TextureDimension::D3,
-        (0..vol * vol * vol).flat_map(|_| [0, 0, 0, 0, 0, 0, one[0], one[1]]).collect(),
+        (0..VOL.iter().product::<u32>()).flat_map(|_| [0, 0, 0, 0, 0, 0, one[0], one[1]]).collect(),
         TextureFormat::Rgba16Float,
         RenderAssetUsages::RENDER_WORLD,
     );
@@ -264,7 +267,7 @@ pub fn setup(
     let ext = GroundExt {
         params: GroundParams {
             vol_origin: Vec4::new(0.0, 0.0, 0.0, 0.4),
-            vol_size: Vec4::splat(VOL as f32 * VOL_STEP),
+            vol_size: Vec4::new(VOL[0] as f32, VOL[1] as f32, VOL[2] as f32, 1.0) * VOL_STEP,
             fault: Vec4::new(
                 gm(g.fault_x),
                 g.fault_slope_z as f32 / 1024.0,
@@ -276,8 +279,8 @@ pub fn setup(
         },
         heights: images.add(data_image(n, n, TextureFormat::R32Float, heights)),
         cells: images.add(data_image(n, n, TextureFormat::Rgba8Uint, cells)),
-        tex_a: images.add(textures::to_image(a, true)),
-        tex_b: images.add(textures::to_image(b, false)),
+        tex_a: images.add(textures::to_image(a, false, true)),
+        tex_b: images.add(textures::to_image(b, false, false)),
         warp: images.add(data_image(geology::WARP_N, geology::WARP_N, TextureFormat::R32Float, warp)),
         layers: images.add(data_image(geology::LAYERS, 1, TextureFormat::R8Uint, g.layers.to_vec())),
         light: images.add(light),
@@ -394,11 +397,11 @@ fn macro_mesh(sim: &Sim) -> Mesh {
             let forest = 1.0 - flat;
             // 遊ぶ範囲からの距離（中なら負）
             let d = (wx.max(play - wx) - play).max(wz.max(play - wz) - play);
-            let up = forest * ((d - 40.0) / 60.0).clamp(0.0, 1.0) * 13.0;
+            let up = forest * ((d - (OUTER - 30.0)) / 60.0).clamp(0.0, 1.0) * 13.0;
             let sink = if d <= 0.0 { 6.0 } else { 0.0 };
             pos.push([wx, c + up - sink, wz]);
             nor.push(g.to_array());
-            col.push([forest, ((d - 20.0) / 60.0).clamp(0.0, 1.0), 0.0, 1.0]);
+            col.push([forest, ((OUTER + 20.0 - d) / 50.0).clamp(0.0, 1.0), 0.0, 1.0]);
         }
     }
     let mut idx = Vec::new();
@@ -463,6 +466,7 @@ fn upload_dirty(
                     continue;
                 }
                 sim.dirty_tiles_for_voxels.push([tx as i16, tz as i16]);
+                sim.changed_for_trees.push([tx as i16, tz as i16]);
                 let mut h = Vec::with_capacity(TILE * TILE * 4);
                 let mut c = Vec::with_capacity(TILE * TILE * 4);
                 for z in 0..TILE {
@@ -565,6 +569,7 @@ fn update_params(look: Res<GroundLook>, mats: Option<Res<GroundMaterials>>, mut 
             let p = &mut a.extension.params;
             p.strata.w = look.rain;
             p.cursor = look.cursor;
+            p.vol_size.w = look.sky_lux;
             p.vol_origin = look.vol_origin.extend(0.4);
         }
     }

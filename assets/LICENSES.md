@@ -7,3 +7,10 @@
 - 取得の手順は `tools/fetch_assets.py` に残してある。
 - `assets/baked/` は、ゲームが初回に作るGPU用のデータ。リポジトリには入れない。
 - 実在メーカーの名称、ロゴ、固有デザインは使っていない。
+
+## 自作
+| 場所 | 内容 | 作り方 |
+|---|---|---|
+| `models/*.glb` | 重機、木、下草、建物、小物 | `tools/blender/` のスクリプトで作成。外部の素材は使っていない |
+| `foliage/*` | 枝葉の絵（色、法線） | `tools/blender/foliage.py` と `trees.py` で作成 |
+| `shaders/bevy_render_sky.wesl` | 空の描画 | Bevy 0.20.1 の同名ファイル（MIT / Apache-2.0）を一部変更 |

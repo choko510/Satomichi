@@ -1,0 +1,144 @@
+"""葉の絵を作る。枝を立体で作って正面から描き、色・法線・透明の3枚を assets_src/foliage/ に出す。
+続けて tools/pack_foliage.py で assets/foliage/ にまとめる。"""
+exec(compile(open(__file__.replace("foliage.py", "kit.py"), encoding="utf8").read(), "kit.py", "exec"))
+import numpy as np
+home = bpy.context.scene
+DST = os.path.join(ROOT, "assets_src", "foliage"); os.makedirs(DST, exist_ok=True)
+rnd = random.Random(7)
+
+class Soup:
+    """三角形と四角形をためて、頂点色つきのメッシュにする。"""
+    def __init__(s): s.v, s.f, s.c = [], [], []
+    def add(s, pts, col): b = len(s.v); s.v += [tuple(p) for p in pts]; s.f.append(tuple(range(b, b + len(pts)))); s.c.append(col)
+    def obj(s, name, sc):
+        me = bpy.data.meshes.new(name); me.from_pydata(s.v, [], s.f); a = me.color_attributes.new("Col", "FLOAT_COLOR", "CORNER")
+        buf = np.empty((len(me.loops), 4), np.float32); i = 0
+        for f, c in zip(s.f, s.c): buf[i:i + len(f)] = (*c, 1); i += len(f)
+        a.data.foreach_set("color", buf.ravel()); o = bpy.data.objects.new(name, me); sc.collection.objects.link(o); return o
+
+def jit(c, k): q = 1 + rnd.uniform(-k, k); return tuple(max(0, v * q * (1 + rnd.uniform(-k, k) * 0.4)) for v in c)
+def stick(S, a, b, r0, r1, col):
+    a, b = Vector(a), Vector(b); d = (b - a).normalized(); x = d.cross(Vector((0, 0, 1)) if abs(d.z) < 0.9 else Vector((1, 0, 0))).normalized(); y = d.cross(x)
+    for k in range(5):
+        t0, t1 = k * math.tau / 5, (k + 1) * math.tau / 5
+        S.add([a + (x * math.cos(t0) + y * math.sin(t0)) * r0, a + (x * math.cos(t1) + y * math.sin(t1)) * r0, b + (x * math.cos(t1) + y * math.sin(t1)) * r1, b + (x * math.cos(t0) + y * math.sin(t0)) * r1], col)
+
+def needles(S, a, b, n, L, w, green):
+    """杉の小枝。鎌のように曲がった短い針葉が、らせん状に付く。"""
+    a, b = Vector(a), Vector(b); d = (b - a).normalized(); x = d.cross(Vector((0.1, 0.2, 1))).normalized(); y = d.cross(x)
+    for i in range(n):
+        t = i / n; p = a.lerp(b, t); ang = i * 2.39996 + rnd.uniform(-0.3, 0.3); o = x * math.cos(ang) + y * math.sin(ang); l = L * (1.05 - 0.55 * t ** 3) * rnd.uniform(0.85, 1.15)
+        q = p + o * l * 0.55 + d * l * 0.45; e = p + o * l * 0.72 + d * l * 1.05; s = d.cross(o) * w
+        c = jit([v * (0.75 + 0.75 * t) for v in green], 0.18)
+        S.add([p - s, p + s, q + s * 0.8, q - s * 0.8], c); S.add([q - s * 0.8, q + s * 0.8, e], c)
+
+def cedar_frond(S, seed, tips=1.0):
+    """長さ 1 の杉の枝（根元が下）。先が少し持ち上がり、小枝が房になって垂れる。"""
+    rnd.seed(seed); bark = (0.14, 0.075, 0.04); green = (0.052, 0.098, 0.03)
+    def branch(p, ang, L, r, depth, z):
+        n = max(3, int(L / 0.03)); pts = [Vector(p)]; a = ang; bend = rnd.uniform(-0.5, 0.5)
+        for i in range(n): a += bend / n + rnd.uniform(-0.05, 0.05) + (0.02 if a > math.pi / 2 else -0.02) * (depth > 0); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * L / n + Vector((0, 0, z / n)))
+        for i, (q, w) in enumerate(zip(pts, pts[1:])): stick(S, q, w, r * (1 - i / n * 0.8), r * (1 - (i + 1) / n * 0.8), jit(bark if depth < 2 else (0.06, 0.09, 0.03), 0.15))
+        for i, (q, w) in enumerate(zip(pts, pts[1:])):
+            if depth > 0 or i > n * 0.5: needles(S, q, w, 15, 0.034, 0.0032, green)
+        if depth < 2:
+            step = 0.042 if depth == 0 else 0.04; k = int(L / step); side = 1
+            for i in range(2 if depth == 0 else 1, k):
+                t = i / k; q = pts[min(int(t * n), n)]; side = -side
+                l = (0.42 * (1 - t) ** 0.75 * min(1, 0.45 + t * 4) + 0.03 if depth == 0 else 0.15 * (1 - t * 0.7)) * rnd.uniform(0.75, 1.15) * (1 if depth else tips)
+                if l > 0.03: branch(q, ang + side * rnd.uniform(0.55, 0.95), l, r * 0.45, depth + 1, rnd.uniform(-0.07, 0.07))
+    branch((0, 0, 0), math.pi / 2, 0.93, 0.011, 0, 0)
+
+def leaf(S, p, ang, L, W, col, tilt, fold=0.25):
+    """広葉。中央の脈で少し折れる。"""
+    p = Vector(p); d = Vector((math.cos(ang), math.sin(ang), math.sin(tilt) * 0.5)).normalized(); s = Vector((-math.sin(ang), math.cos(ang), rnd.uniform(-0.5, 0.5))).normalized(); up = d.cross(s)
+    prof = [(0, 0.02), (0.12, 0.55), (0.32, 0.98), (0.55, 0.92), (0.78, 0.55), (0.93, 0.18), (1, 0.0)]
+    for sg in (-1, 1):
+        c = jit(col, 0.1)
+        for (t0, w0), (t1, w1) in zip(prof, prof[1:]):
+            m0, m1 = p + d * L * t0 - up * t0 * t0 * L * 0.12, p + d * L * t1 - up * t1 * t1 * L * 0.12
+            e0, e1 = m0 + (s * sg + up * fold) * W * w0 / 2, m1 + (s * sg + up * fold) * W * w1 / 2
+            q = [m0, m1, e1, e0] if sg > 0 else [m0, e0, e1, m1]
+            S.add(q, tuple(v * (1.0 if t0 > 0.1 else 1.2) for v in c))
+
+def broad_branch(S, seed, col, L=0.11, W=0.055, dense=1.0):
+    rnd.seed(seed); bark = (0.13, 0.1, 0.07)
+    def branch(p, ang, Lb, r, depth):
+        n = max(4, int(Lb / 0.05)); pts = [Vector(p)]; a = ang
+        for i in range(n): a += rnd.uniform(-0.14, 0.14); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * Lb / n + Vector((0, 0, rnd.uniform(-0.02, 0.02))))
+        for i, (q, w) in enumerate(zip(pts, pts[1:])): stick(S, q, w, r * (1 - i / n * 0.75), r * (1 - (i + 1) / n * 0.75), jit(bark, 0.15))
+        if depth < 2:
+            for i in range(1 if depth else 2, n):
+                for sg in (-1, 1):
+                    if rnd.random() < (0.62 if depth == 0 else 0.42): branch(pts[i], a + sg * rnd.uniform(0.55, 1.05), Lb * rnd.uniform(0.3, 0.55) * (1 - 0.45 * i / n), r * 0.5, depth + 1)
+        if depth > 0:
+            m = max(5, int(Lb / 0.017 * dense))
+            for i in range(m):
+                # 枝に沿って左右交互に付き、先端では扇のように開く
+                t = (i + 1) / m; q = pts[0].lerp(pts[-1], t) if n < 2 else pts[min(int(t * n), n)]; old = rnd.random(); sg = -1 if i % 2 else 1
+                leaf(S, q + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1))) * 0.008, a + sg * rnd.uniform(0.5, 1.15) * (1.15 - 0.6 * t), L * rnd.uniform(0.7, 1.15), W * rnd.uniform(0.8, 1.1), jit([v * (0.7 + old * 0.6) for v in col], 0.15), rnd.uniform(-0.9, 0.9))
+    branch((0, 0, 0), math.pi / 2, 0.78, 0.012, 0)
+
+def fern(S, seed):
+    """シダの葉。左右に羽片が並び、先へ行くほど短い。"""
+    rnd.seed(seed); n = 27
+    for i in range(n):
+        t = i / n; y = 0.06 + t * 0.9; stick(S, (0, y, 0), (0, y + 0.95 / n, 0), 0.005 * (1 - t * 0.8), 0.005 * (1 - t * 0.8), (0.09, 0.1, 0.03))
+        L = (0.24 * math.sin(min(1, t * 2.2 + 0.3) * math.pi * 0.5) * (1 - t) ** 0.85 + 0.012) * rnd.uniform(0.92, 1.06)
+        for sg in (-1, 1):
+            m = max(5, int(L / 0.0085))
+            for j in range(m):
+                u = j / m; p = Vector((sg * L * u, y + L * u * 0.28, 0)); l = 0.021 * (1 - u * 0.85) * (L / 0.24) ** 0.35 + 0.004
+                for k in (-1, 1): leaf(S, p, (0 if sg > 0 else math.pi) + k * sg * 1.05, l, 0.011, (0.075 * (1 + t * 0.4), 0.15, 0.03), rnd.uniform(-0.5, 0.5), 0.15)
+
+def blades(S, seed):
+    """左半分：笹の葉（ふちが白い）。右半分：草の葉。"""
+    rnd.seed(seed)
+    for t0 in [i / 30 for i in range(30)]:
+        t1 = t0 + 1 / 30; w = lambda t: 0.2 * min(1, t * 6 + 0.06) ** 0.6 * (1 - t ** 2.6)
+        for x0, x1, c in ((-1, -0.8, (0.085, 0.14, 0.038)), (-0.8, -0.05, (0.05, 0.115, 0.024)), (-0.05, 0.05, (0.12, 0.19, 0.05)), (0.05, 0.8, (0.056, 0.125, 0.026)), (0.8, 1, (0.085, 0.14, 0.038))):
+            S.add([(-0.25 + x0 * w(t0), t0, 0), (-0.25 + x1 * w(t0), t0, 0), (-0.25 + x1 * w(t1), t1, 0), (-0.25 + x0 * w(t1), t1, 0)], jit(c, 0.06))
+        g = lambda t: 0.16 * (1 - t ** 3) + 0.003
+        for x0, x1, k in ((-1, -0.1, 1.0), (-0.1, 0.1, 1.35), (0.1, 1, 0.9)):
+            c = tuple(a * (1 - t0) + b * t0 for a, b in zip((0.045, 0.075, 0.018), (0.12, 0.19, 0.045))); S.add([(0.25 + x0 * g(t0), t0, 0), (0.25 + x1 * g(t0), t0, 0), (0.25 + x1 * g(t1), t1, 0), (0.25 + x0 * g(t1), t1, 0)], jit([v * k for v in c], 0.05))
+
+def nodes(kind):
+    """kind: 色か法線。陰影を付けず、値をそのまま描く。"""
+    m = bpy.data.materials.get("sm_bake_" + kind)
+    if m: return m
+    m = bpy.data.materials.new("sm_bake_" + kind); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear()
+    o = nt.nodes.new("ShaderNodeOutputMaterial"); e = nt.nodes.new("ShaderNodeEmission"); nt.links.new(e.outputs[0], o.inputs[0])
+    if kind == "color":
+        a = nt.nodes.new("ShaderNodeVertexColor"); a.layer_name = "Col"; nt.links.new(a.outputs[0], e.inputs[0])
+    else:
+        g = nt.nodes.new("ShaderNodeNewGeometry"); t = nt.nodes.new("ShaderNodeVectorTransform"); t.vector_type = "NORMAL"; t.convert_from = "WORLD"; t.convert_to = "CAMERA"
+        k = nt.nodes.new("ShaderNodeVectorMath"); k.operation = "MULTIPLY_ADD"; k.inputs[1].default_value = (0.5, 0.5, -0.5); k.inputs[2].default_value = (0.5, 0.5, 0.5)
+        nt.links.new(g.outputs["Normal"], t.inputs[0]); nt.links.new(t.outputs[0], k.inputs[0]); nt.links.new(k.outputs[0], e.inputs[0])
+    return m
+
+def shoot(sc, objs, name, center, size, axis=(0, 0, 1), up=(0, 1, 0), res=1024, mats=None):
+    """axis の側から平行投影で描く。"""
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam); sc.camera = cam
+    cam.data.type = "ORTHO"; cam.data.ortho_scale = max(size); cam.data.clip_end = 200
+    z = Vector(axis).normalized(); x = Vector(up).cross(z).normalized(); y = z.cross(x)
+    cam.matrix_world = Matrix.Translation(Vector(center) + z * 50) @ Matrix((x, y, z)).transposed().to_4x4()
+    r = sc.render; r.engine = "BLENDER_EEVEE" if any(e.identifier == "BLENDER_EEVEE" for e in r.bl_rna.properties["engine"].enum_items) else "BLENDER_EEVEE_NEXT"
+    r.film_transparent = True; r.resolution_x = int(res * size[0] / max(size)); r.resolution_y = int(res * size[1] / max(size)); r.image_settings.file_format = "PNG"; r.image_settings.color_mode = "RGBA"; r.image_settings.color_depth = "8"
+    sc.view_settings.view_transform = "Raw"; sc.eevee.taa_render_samples = 24
+    for kind in ("color", "normal"):
+        for o in objs:
+            o.data.materials.clear(); o.data.materials.append((mats or nodes)(kind))
+        r.filepath = os.path.join(DST, f"{name}_{kind}.png"); bpy.ops.render.render(write_still=True)
+    bpy.data.objects.remove(cam)
+
+if __name__ == "__main__":
+    JOBS = {
+        "cedar_a": lambda S: cedar_frond(S, 11), "cedar_b": lambda S: cedar_frond(S, 29, 0.8),
+        "broad_a": lambda S: broad_branch(S, 5, (0.085, 0.15, 0.028), 0.052, 0.025, 1.0), "broad_b": lambda S: broad_branch(S, 17, (0.07, 0.125, 0.03), 0.044, 0.02, 1.1),
+        "bush": lambda S: broad_branch(S, 23, (0.06, 0.12, 0.03), 0.058, 0.028, 1.0),
+        "fern": lambda S: fern(S, 3), "blades": lambda S: blades(S, 4),
+    }
+    for n in ARGS or list(JOBS):
+        sc = scene("foliage"); S = Soup(); JOBS[n](S); o = S.obj(n, sc)
+        shoot(sc, [o], n, (0, 0.5, 0), (1.0, 1.0)); print(n, len(S.f))
+    finish(home)

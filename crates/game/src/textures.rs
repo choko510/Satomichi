@@ -31,8 +31,12 @@ pub const LAYERS: [&str; 18] = [
     "white_plaster_rough_01", // 16 しっくい
     "japanese_stone_wall",    // 17 石垣
 ];
+/// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
+pub const FOLIAGE: [&str; 10] =
+    ["cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades"];
 const SIZE: usize = 2048;
-const VERSION: u32 = 3;
+const FOLIAGE_SIZE: usize = 1024;
+const VERSION: u32 = 6;
 
 pub fn asset_dir() -> PathBuf {
     // 配布時は実行ファイルの隣、開発中はリポジトリの assets を使う
@@ -43,15 +47,24 @@ pub fn asset_dir() -> PathBuf {
     }
 }
 
-fn mips() -> u32 {
-    SIZE.ilog2() - 1 // 4x4 が最後
+fn mips(size: usize) -> u32 {
+    size.ilog2() - 1 // 4x4 が最後
 }
 
-/// 変換済みのデータ。0 = 色と高さ、1 = 法線・粗さ・遮蔽。
+/// 変換済みの地面の素材。0 = 色と高さ、1 = 法線・粗さ・遮蔽。
 pub fn load_or_bake() -> [Vec<u8>; 2] {
+    cached("ground", SIZE, &LAYERS, bake_layer)
+}
+
+/// 変換済みの枝葉。0 = 色と透明、1 = 法線。
+pub fn load_foliage() -> [Vec<u8>; 2] {
+    cached("foliage", FOLIAGE_SIZE, &FOLIAGE, bake_foliage)
+}
+
+fn cached(set: &str, size: usize, names: &[&str], bake: fn(&str) -> [Vec<u8>; 2]) -> [Vec<u8>; 2] {
     let dir = asset_dir().join("baked");
-    let file = |k: usize| dir.join(format!("ground_{k}_v{VERSION}.bc7"));
-    let expect: usize = (0..mips()).map(|m| (SIZE >> m) * (SIZE >> m)).sum::<usize>() * LAYERS.len();
+    let file = |k: usize| dir.join(format!("{set}_{k}_v{VERSION}.bc7"));
+    let expect: usize = (0..mips(size)).map(|m| (size >> m) * (size >> m)).sum::<usize>() * names.len();
     let read = |k: usize| std::fs::read(file(k)).ok().filter(|d| d.len() == expect);
     if let (Some(a), Some(b)) = (read(0), read(1)) {
         return [a, b];
@@ -59,16 +72,16 @@ pub fn load_or_bake() -> [Vec<u8>; 2] {
     info!("素材をGPU用に変換しています（初回だけ）");
     let t = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(vec![None; LAYERS.len()]);
+    let done = std::sync::Mutex::new(vec![None; names.len()]);
     std::thread::scope(|s| {
         for _ in 0..6 {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= LAYERS.len() {
+                    if i >= names.len() {
                         break;
                     }
-                    let r = bake_layer(LAYERS[i]);
+                    let r = bake(names[i]);
                     done.lock().unwrap()[i] = Some(r);
                 }
             });
@@ -127,18 +140,42 @@ fn bake_layer(name: &str) -> [Vec<u8>; 2] {
         a[i] = [lin(d[0]), lin(d[1]), lin(d[2]), ((h - lo) / (hi - lo).max(1.0)).clamp(0.0, 1.0)];
         b[i] = [m[0] as f32 / 255.0, m[1] as f32 / 255.0, r[1] as f32 / 255.0, r[0] as f32 / 255.0];
     }
-    [compress(a, true), compress(b, false)]
+    [compress(a, SIZE, true, false), compress(b, SIZE, false, false)]
 }
 
-fn compress(mut px: Vec<[f32; 4]>, srgb: bool) -> Vec<u8> {
+fn bake_foliage(name: &str) -> [Vec<u8>; 2] {
+    let dir = asset_dir().join("foliage");
+    let load = |f: String| image::open(dir.join(&f)).unwrap_or_else(|e| panic!("素材を読めません {f}: {e}")).to_rgba8();
+    let (c, n) = (load(format!("{name}_color.png")), load(format!("{name}_normal.jpg")));
+    let v = |p: u8| p as f32 / 255.0;
+    let a = c.pixels().map(|p| [v(p[0]).powf(2.2), v(p[1]).powf(2.2), v(p[2]).powf(2.2), v(p[3])]).collect();
+    let b = n.pixels().map(|p| [v(p[0]), v(p[1]), v(p[2]), 1.0]).collect();
+    [compress(a, FOLIAGE_SIZE, true, true), compress(b, FOLIAGE_SIZE, false, false)]
+}
+
+/// 縮小画像を作りながら BC7 に圧縮する。
+/// `cutout` のとき、縮小しても抜きの面積が変わらないよう透明度を直す。遠くの葉がやせるのを防ぐ。
+fn compress(mut px: Vec<[f32; 4]>, size: usize, srgb: bool, cutout: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut s = SIZE;
-    for _ in 0..mips() {
+    let mut s = size;
+    let cover = |px: &[[f32; 4]], k: f32| px.iter().filter(|p| p[3] * k > 0.5).count() as f32 / px.len() as f32;
+    let want = cover(&px, 1.0);
+    for _ in 0..mips(size) {
+        let gain = if cutout && s < size {
+            let (mut lo, mut hi) = (0.5, 6.0);
+            for _ in 0..12 {
+                let m = (lo + hi) / 2.0;
+                if cover(&px, m) < want { lo = m } else { hi = m }
+            }
+            hi
+        } else {
+            1.0
+        };
         let bytes: Vec<u8> = px
             .iter()
             .flat_map(|p| {
                 let e = |v: f32| ((if srgb { v.powf(1.0 / 2.2) } else { v }) * 255.0 + 0.5) as u8;
-                [e(p[0]), e(p[1]), e(p[2]), (p[3] * 255.0 + 0.5) as u8]
+                [e(p[0]), e(p[1]), e(p[2]), ((p[3] * gain).min(1.0) * 255.0 + 0.5) as u8]
             })
             .collect();
         let surf = intel_tex_2::RgbaSurface { data: &bytes, width: s as u32, height: s as u32, stride: s as u32 * 4 };
@@ -174,18 +211,19 @@ pub fn repeat_sampler(aniso: u16) -> ImageSampler {
     })
 }
 
-pub fn to_image(data: Vec<u8>, srgb: bool) -> Image {
+pub fn to_image(data: Vec<u8>, foliage: bool, srgb: bool) -> Image {
+    let (size, layers) = if foliage { (FOLIAGE_SIZE, FOLIAGE.len()) } else { (SIZE, LAYERS.len()) };
     let mut img = Image::new_uninit(
-        Extent3d { width: SIZE as u32, height: SIZE as u32, depth_or_array_layers: LAYERS.len() as u32 },
+        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: layers as u32 },
         TextureDimension::D2,
         if srgb { TextureFormat::Bc7RgbaUnormSrgb } else { TextureFormat::Bc7RgbaUnorm },
         RenderAssetUsages::RENDER_WORLD,
     );
-    img.texture_descriptor.mip_level_count = mips();
+    img.texture_descriptor.mip_level_count = mips(size);
     img.data_order = TextureDataOrder::LayerMajor;
     img.data = Some(data);
     img.texture_view_descriptor =
         Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..default() });
-    img.sampler = repeat_sampler(8);
+    img.sampler = repeat_sampler(if foliage { 4 } else { 8 });
     img
 }

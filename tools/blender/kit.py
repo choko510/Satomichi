@@ -21,7 +21,8 @@ def scene(name):
 
 def finish(home):
     """もとのシーンへ戻し、使い終わったメッシュを片づける。"""
-    if home and home.name in bpy.data.scenes: bpy.context.window.scene = home
+    own = [s for s in bpy.data.scenes if not s.name.startswith("satomichi_")]
+    if own: bpy.context.window.scene = own[0]
 
 MATS = {}
 def mat(name, color, rough=0.5, metal=0.0, emit=None, power=0.0, alpha=1.0, tex=None, nor=None, rmo=None, double=False, cut=None):

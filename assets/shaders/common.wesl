@@ -35,10 +35,10 @@ fn fbm2(p: vec2<f32>) -> f32 {
 
 // 坑内の光。CPU で岩の形をたどって作った格子を読む。
 // rgb = 照明の1回反射（照度 lux）、a = 空がどれだけ見えるか
-fn cave_light(vol: texture_3d<f32>, samp: sampler, p: vec3<f32>, n: vec3<f32>, origin: vec4<f32>, size: vec4<f32>) -> vec4<f32> {
+fn cave_light(vol: texture_3d<f32>, samp: sampler, p: vec3<f32>, n: vec3<f32>, origin: vec4<f32>, size: vec4<f32>, outside: f32) -> vec4<f32> {
     let uvw = (p + n * origin.w - origin.xyz) / size.xyz;
     let edge = min(min(uvw, 1.0 - uvw), vec3(0.5));
     let inside = smoothstep(0.0, 0.04, min(edge.x, min(edge.y, edge.z)));
     let v = textureSampleLevel(vol, samp, uvw, 0.0);
-    return mix(vec4(0.0, 0.0, 0.0, 1.0), v, inside);
+    return mix(vec4(0.0, 0.0, 0.0, outside), v, inside);
 }

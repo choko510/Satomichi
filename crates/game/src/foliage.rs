@@ -1,0 +1,529 @@
+//! 森と下草。
+//!
+//! 木は、近くだけ1本ずつ置き（GPUでまとめて描かれる）、遠くは 32m 四方ごとに1つのメッシュにまとめる。
+//! 下草は、株を並べた 4m 四方の敷物を並べるだけ。高さと生える場所はシェーダーが地形から決める。
+
+use crate::ground::{GroundMaterials, OUTER};
+use crate::sim::Sim;
+use crate::sky::MainCamera;
+use crate::textures;
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::visibility::VisibilityRange,
+    gltf::{Gltf, GltfMesh},
+    light::NotShadowCaster,
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+    pbr::{ExtendedMaterial, MaterialExtension},
+    prelude::*,
+    render::render_resource::*,
+    shader::ShaderRef,
+};
+use sim_core::noise::{fbm, hash3};
+use sim_core::worldgen::{Site, macro_at, tree};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type LeafMat = ExtendedMaterial<StandardMaterial, LeafExt>;
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub struct LeafExt {
+    /// 風の向き（x, z）と強さ
+    #[uniform(100)]
+    pub wind: Vec4,
+    #[texture(101, dimension = "2d_array")]
+    #[sampler(102)]
+    leaf_a: Handle<Image>,
+    #[texture(103, dimension = "2d_array")]
+    leaf_b: Handle<Image>,
+    #[texture(104, dimension = "2d_array")]
+    bark_a: Handle<Image>,
+    #[texture(105, dimension = "2d_array")]
+    bark_b: Handle<Image>,
+    #[texture(106, sample_type = "float", filterable = false, visibility(vertex, fragment))]
+    heights: Handle<Image>,
+    #[texture(107, sample_type = "u_int", visibility(vertex, fragment))]
+    cells: Handle<Image>,
+}
+const SHADER: &str = "shaders/foliage.wesl";
+impl MaterialExtension for LeafExt {
+    fn vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn prepass_fragment_shader() -> ShaderRef {
+        SHADER.into()
+    }
+}
+
+pub struct FoliagePlugin;
+impl Plugin for FoliagePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(MaterialPlugin::<LeafMat>::default())
+            .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| c.insert_resource(PlantsFile(a.load("models/plants.glb"))))
+            .add_systems(Update, (prepare.run_if(not(resource_exists::<Forest>)), fell_trees, stream_trees, carpet, falling).chain());
+    }
+}
+
+#[derive(Resource)]
+struct PlantsFile(Handle<Gltf>);
+
+/// 木の区画の大きさ（m）。
+const CHUNK: f32 = 32.0;
+/// 1本ずつ置く距離と、近景・中景の境目（m）。
+const NEAR: f32 = 34.0;
+const MID: f32 = 92.0;
+
+#[derive(Clone)]
+struct Tree {
+    pos: Vec3,
+    yaw: f32,
+    scale: f32,
+    kind: u8,
+    alive: bool,
+}
+
+#[derive(Default)]
+struct Chunk {
+    trees: Vec<Tree>,
+    far: Option<Entity>,
+    near: Vec<(usize, [Option<Entity>; 2])>,
+    dirty: bool,
+}
+
+#[derive(Resource)]
+pub struct Forest {
+    mat: Handle<LeafMat>,
+    chunks: Vec<Chunk>,
+    n: i32,
+    lods: BTreeMap<u8, [Handle<Mesh>; 2]>,
+    cards: BTreeMap<u8, Mesh>,
+    carpets: [Handle<Mesh>; 3],
+    rice: [Handle<Mesh>; 2],
+    shown: BTreeMap<(i32, i32), (u8, Entity)>,
+    paddy: BTreeSet<(i32, i32)>,
+    pub ready: bool,
+}
+
+/// 倒れていく木。
+#[derive(Component)]
+struct Falling {
+    t: f32,
+    axis: Vec3,
+    rot: Quat,
+}
+
+fn floats2(m: &Mesh, a: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; 2]> {
+    match m.attribute(a) {
+        Some(VertexAttributeValues::Float32x2(v)) => v.clone(),
+        o => panic!("植物のモデルの形式が違います: {:?}", o.map(|v| v.len())),
+    }
+}
+fn floats3(m: &Mesh, a: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; 3]> {
+    m.attribute(a).and_then(|v| v.as_float3()).expect("植物のモデルの形式").to_vec()
+}
+fn colors(m: &Mesh) -> Vec<[f32; 4]> {
+    match m.attribute(Mesh::ATTRIBUTE_COLOR) {
+        Some(VertexAttributeValues::Float32x4(v)) => v.clone(),
+        Some(VertexAttributeValues::Unorm16x4(v)) => v.iter().map(|c| c.map(|k| k as f32 / 65535.0)).collect(),
+        Some(VertexAttributeValues::Unorm8x4(v)) => v.iter().map(|c| c.map(|k| k as f32 / 255.0)).collect(),
+        _ => vec![[1.0; 4]; m.count_vertices()],
+    }
+}
+
+/// 頂点をためて1つのメッシュにする。
+#[derive(Default)]
+struct Merge {
+    pos: Vec<[f32; 3]>,
+    nor: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    uv1: Vec<[f32; 2]>,
+    col: Vec<[f32; 4]>,
+    idx: Vec<u32>,
+}
+impl Merge {
+    fn add(&mut self, m: &Mesh, t: Transform, edit: impl Fn(&mut [f32; 2], &mut [f32; 4])) {
+        let base = self.pos.len() as u32;
+        self.pos.extend(floats3(m, Mesh::ATTRIBUTE_POSITION).iter().map(|p| t.transform_point(Vec3::from(*p)).to_array()));
+        self.nor.extend(floats3(m, Mesh::ATTRIBUTE_NORMAL).iter().map(|p| (t.rotation * Vec3::from(*p)).to_array()));
+        self.uv.extend(floats2(m, Mesh::ATTRIBUTE_UV_0));
+        for (mut u, mut c) in floats2(m, Mesh::ATTRIBUTE_UV_1).into_iter().zip(colors(m)) {
+            edit(&mut u, &mut c);
+            self.uv1.push(u);
+            self.col.push(c);
+        }
+        self.idx.extend(m.indices().expect("番号").iter().map(|i| i as u32 + base));
+    }
+    fn mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, self.uv1)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+}
+
+fn rnd(a: i32, b: i32, c: i32) -> f32 {
+    (hash3(a, b, c, 77) & 0xFFFF) as f32 / 65536.0
+}
+
+/// UV1 の詰め方：x = 絵の番号 + 幹なら16 + 下草の種類×32、y = 株の根元（1/64m 単位）
+// glTF は縦の座標を裏返すので、幹（1）は 0 として読める
+fn trunk_code(u: &mut [f32; 2]) {
+    *u = [u[0] + if u[1] < 0.5 { 16.0 - u[0] } else { 0.0 }, 0.0];
+}
+
+/// 4m 四方の敷物。`step` が大きいほど株が少なく、そのぶん大きい。
+fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], seed: i32, grid: bool) -> Mesh {
+    let mut out = Merge::default();
+    for (k, (m, class, gap, scale)) in kinds.iter().enumerate() {
+        let n = (4.0 / gap).round() as i32;
+        for z in 0..n {
+            for x in 0..n {
+                let j = |c: i32| if grid { 0.5 } else { rnd(x * 7 + seed, z * 13 + c, k as i32) };
+                let r = Vec2::new((x as f32 + j(1)) * gap, (z as f32 + j(2)) * gap).min(Vec2::splat(3.98));
+                let q = (r * 64.0).floor();
+                let root = q / 64.0;
+                let t = Transform::from_xyz(root.x, 0.0, root.y)
+                    .with_rotation(Quat::from_rotation_y(rnd(x, z, seed + 5) * 6.283))
+                    .with_scale(Vec3::splat(scale * (0.85 + 0.3 * rnd(x, z, seed + 6))));
+                out.add(m, t, |u, _| *u = [u[0] + 32.0 * *class as f32, q.x * 256.0 + q.y]);
+            }
+        }
+    }
+    out.mesh()
+}
+
+fn prepare(
+    mut commands: Commands,
+    file: Res<PlantsFile>,
+    gltfs: Res<Assets<Gltf>>,
+    gmeshes: Res<Assets<GltfMesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut mats: ResMut<Assets<LeafMat>>,
+    sim: Option<Res<Sim>>,
+    ground: Option<Res<GroundMaterials>>,
+) {
+    let (Some(g), Some(sim), Some(ground)) = (gltfs.get(&file.0), sim, ground) else { return };
+    let raw = |name: &str| -> Option<Mesh> {
+        let h = g.named_meshes.get(name).unwrap_or_else(|| panic!("植物のモデルに {name} がない"));
+        meshes.get(&gmeshes.get(h)?.primitives[0].mesh).cloned()
+    };
+    let get = |name: &str| -> Option<Mesh> {
+        let m = raw(name)?;
+        let mut o = Merge::default();
+        o.add(&m, Transform::default(), |u, _| trunk_code(u));
+        Some(o.mesh())
+    };
+    let names = [(tree::CEDAR, "cedar"), (tree::CEDAR_TALL, "cedar_tall"), (tree::BROADLEAF, "broad"), (tree::BUSH, "bush")];
+    let mut lod_meshes = BTreeMap::new();
+    let mut cards = BTreeMap::new();
+    for (k, n) in names {
+        let (Some(a), Some(b)) = (get(&format!("{n}_0")), get(&format!("{n}_1"))) else { return };
+        lod_meshes.insert(k, [a, b]);
+        if k != tree::BUSH {
+            let Some(c) = raw(&format!("{n}_2")) else { return };
+            cards.insert(k, c);
+        }
+    }
+    let (Some(gr), Some(gr2), Some(fern), Some(sasa), Some(rice)) =
+        (raw("grass_0"), raw("grass_1"), raw("fern_0"), raw("sasa_0"), raw("rice_0"))
+    else {
+        return;
+    };
+    let carpets = [
+        carpet_mesh(&[(&gr, 1, 0.42, 1.0), (&gr2, 1, 1.3, 1.0), (&fern, 2, 0.8, 1.0), (&sasa, 3, 0.62, 1.0)], 3, false),
+        carpet_mesh(&[(&gr, 1, 0.8, 1.7), (&fern, 2, 1.0, 1.15), (&sasa, 3, 1.0, 1.4)], 4, false),
+        carpet_mesh(&[(&gr, 1, 1.6, 2.6), (&fern, 2, 1.6, 1.6), (&sasa, 3, 1.6, 2.0)], 5, false),
+    ];
+    let rice_m = [carpet_mesh(&[(&rice, 4, 0.25, 1.0)], 6, true), carpet_mesh(&[(&rice, 4, 0.5, 1.7)], 6, true)];
+    let mat = mats.add(LeafMat {
+        base: StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.5),
+            double_sided: false,
+            cull_mode: None,
+            diffuse_transmission: 0.3,
+            perceptual_roughness: 0.7,
+            ..default()
+        },
+        extension: LeafExt {
+            wind: Vec4::new(0.8, 0.6, 0.35, 0.0),
+            leaf_a: images.reserve_handle(),
+            leaf_b: images.reserve_handle(),
+            bark_a: ground.tex_a.clone(),
+            bark_b: ground.tex_b.clone(),
+            heights: ground.heights.clone(),
+            cells: ground.cells.clone(),
+        },
+    });
+    let [a, b] = textures::load_foliage();
+    let e = mats.get(&mat).unwrap().extension.clone();
+    let _ = images.insert(&e.leaf_a, textures::to_image(a, true, true));
+    let _ = images.insert(&e.leaf_b, textures::to_image(b, true, false));
+
+    outer_forest(&mut commands, &sim, &cards, &mat, &mut meshes);
+    let n = (sim.world.terrain.size as f32 / 4.0 / CHUNK) as i32;
+    let mut chunks: Vec<Chunk> = (0..n * n).map(|_| Chunk { dirty: true, ..default() }).collect();
+    let g = sim_core::METER_G as f32;
+    for s in &sim.feat.trees {
+        let Site { x, z, yaw, kind, scale } = *s;
+        let (x, z) = (x as f32 / g, z as f32 / g);
+        let c = (x / CHUNK) as i32 + (z / CHUNK) as i32 * n;
+        if let Some(c) = chunks.get_mut(c as usize) {
+            c.trees.push(Tree {
+                pos: Vec3::new(x, sim.surface(x, z), z),
+                yaw: yaw as f32 / 256.0 * std::f32::consts::TAU,
+                scale: scale as f32 / 128.0,
+                kind,
+                alive: true,
+            });
+        }
+    }
+    let paddy = sim
+        .feat
+        .paddies
+        .iter()
+        .flat_map(|p| {
+            let (x, z, hx, hz) = (p.at[0] as f32 / g, p.at[1] as f32 / g, p.half[0] as f32 / g, p.half[1] as f32 / g);
+            let r = |v: f32| (v / 4.0).floor() as i32;
+            (r(z - hz)..=r(z + hz)).flat_map(move |j| (r(x - hx)..=r(x + hx)).map(move |i| (i, j)))
+        })
+        .collect();
+    commands.insert_resource(Forest {
+        mat,
+        chunks,
+        n,
+        lods: lod_meshes.into_iter().map(|(k, m)| (k, m.map(|m| meshes.add(m)))).collect(),
+        cards,
+        carpets: carpets.map(|m| meshes.add(m)),
+        rice: rice_m.map(|m| meshes.add(m)),
+        shown: BTreeMap::new(),
+        paddy,
+        ready: false,
+    });
+}
+
+/// 遊ぶ範囲の外の森。近づけないので、板の木だけをまとめて並べる。
+fn outer_forest(commands: &mut Commands, sim: &Sim, cards: &BTreeMap<u8, Mesh>, mat: &Handle<LeafMat>, meshes: &mut Assets<Mesh>) {
+    const GAP: f32 = 5.4;
+    const AREA: i32 = 128;
+    let play = sim.world.terrain.size as f32 / 4.0;
+    let h = |x: f32, z: f32| macro_at(&sim.feat.macro_h, x, z) / sim_core::METER as f32;
+    let (lo, hi) = (-(OUTER as i32) / AREA - 1, (play + OUTER) as i32 / AREA + 1);
+    let seed = sim.world.cfg.seed;
+    for (az, ax) in (lo..=hi).flat_map(|z| (lo..=hi).map(move |x| (z, x))) {
+        let mut m = Merge::default();
+        let k = (AREA as f32 / GAP).floor() as i32;
+        let gap = AREA as f32 / k as f32;
+        for (j, i) in (0..k).flat_map(|j| (0..k).map(move |i| (j, i))) {
+            let (gx, gz) = (ax * k + i, az * k + j);
+            let x = (gx as f32 + rnd(gx, gz, 11)) * gap;
+            let z = (gz as f32 + rnd(gx, gz, 12)) * gap;
+            let d = (-x).max(x - play).max((-z).max(z - play));
+            if d < 1.0 || d > OUTER {
+                continue;
+            }
+            let y = h(x, z);
+            let up = Vec3::new(h(x - 4.0, z) - h(x + 4.0, z), 8.0, h(x, z - 4.0) - h(x, z + 4.0)).normalize().y;
+            let flat = ((up - 0.955) / 0.03).clamp(0.0, 1.0) * ((60.0 - y) / 10.0).clamp(0.0, 1.0);
+            if rnd(gx, gz, 13) < flat * 0.985 + 0.04 {
+                continue;
+            }
+            let g = |v: f32| (v * 256.0) as i64 * sim_core::METER_G as i64 / 256;
+            let wood = fbm(g(x), g(z), 90 * sim_core::METER_G as i64, 3, seed ^ 0x82);
+            let kind = if wood < -6000 { tree::BROADLEAF } else if rnd(gx, gz, 14) < 0.25 { tree::CEDAR_TALL } else { tree::CEDAR };
+            let s = (0.85 + 0.4 * rnd(gx, gz, 15)) * if kind == tree::BROADLEAF { 1.25 } else { 1.0 };
+            let t = Transform::from_xyz(x, y - 0.4, z)
+                .with_rotation(Quat::from_rotation_y(rnd(gx, gz, 16) * 6.283))
+                .with_scale(Vec3::new(s * 1.15, s, s * 1.15));
+            let r = rnd(gx, gz, 17);
+            m.add(&cards[&kind], t, |_, c| c[2] = r);
+        }
+        if m.idx.is_empty() {
+            continue;
+        }
+        let e = commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(mat.clone()), Transform::default())).id();
+        let far = |a: i32| a < -1 || a > (play as i32) / AREA;
+        if far(ax) || far(az) {
+            commands.entity(e).insert(NotShadowCaster);
+        }
+    }
+}
+
+/// 根元の土が大きく動いた木を倒す。
+fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<ResMut<Forest>>, names: Query<&Transform>) {
+    let (Some(mut sim), Some(mut f)) = (sim, forest) else { return };
+    if sim.changed_for_trees.is_empty() {
+        return;
+    }
+    let tiles: BTreeSet<[i16; 2]> = std::mem::take(&mut sim.changed_for_trees).into_iter().collect();
+    let n = f.n;
+    for t in tiles {
+        // 計算のタイルは 8m 四方
+        let c = (t[0] as i32 / 4 + t[1] as i32 / 4 * n) as usize;
+        let Some(c) = f.chunks.get_mut(c) else { continue };
+        for i in 0..c.trees.len() {
+            let tr = &mut c.trees[i];
+            if !tr.alive || (tr.pos.x / 8.0) as i16 != t[0] || (tr.pos.z / 8.0) as i16 != t[1] {
+                continue;
+            }
+            let d = sim.surface(tr.pos.x, tr.pos.z) - tr.pos.y;
+            if d > -0.45 && d < 1.6 {
+                continue;
+            }
+            tr.alive = false;
+            c.dirty = true;
+            if let Some(k) = c.near.iter().position(|(j, _)| *j == i) {
+                let (_, es) = c.near.swap_remove(k);
+                let e2 = 0.05;
+                let down = Vec3::new(sim.surface(tr.pos.x - 1.0, tr.pos.z) - sim.surface(tr.pos.x + 1.0, tr.pos.z), 0.0, sim.surface(tr.pos.x, tr.pos.z - 1.0) - sim.surface(tr.pos.x, tr.pos.z + 1.0) + e2);
+                for e in es.into_iter().flatten() {
+                    let rot = names.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
+                    commands.entity(e).insert(Falling { t: 0.0, axis: Vec3::Y.cross(down.normalize_or(Vec3::X)).normalize_or(Vec3::Z), rot });
+                }
+            }
+        }
+    }
+}
+
+fn falling(mut commands: Commands, time: Res<Time>, mut q: Query<(Entity, &mut Transform, &mut Falling)>) {
+    for (e, mut t, mut f) in &mut q {
+        f.t += time.delta_secs();
+        // 倒立した振り子のように、はじめはゆっくり、あとは速く倒れる
+        let a = (0.02 * (f.t * 1.5).exp()).min(1.52);
+        t.rotation = Quat::from_axis_angle(f.axis, a) * f.rot;
+        if f.t > 5.0 {
+            t.translation.y -= time.delta_secs() * 0.5;
+        }
+        if f.t > 9.0 {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+fn range(a: f32, b: f32) -> VisibilityRange {
+    let m = |v: f32| if v > 0.0 { v - 5.0..v + 5.0 } else { 0.0..0.0 };
+    VisibilityRange { start_margin: m(a), end_margin: m(b), use_aabb: false }
+}
+
+fn stream_trees(
+    mut commands: Commands,
+    forest: Option<ResMut<Forest>>,
+    cams: Query<&Transform, With<MainCamera>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let (Some(mut f), Some(eye)) = (forest, cams.iter().next()) else { return };
+    let f = &mut *f;
+    let eye = eye.translation;
+    let mut budget = 6;
+    f.ready = true;
+    for cz in 0..f.n {
+        for cx in 0..f.n {
+            let c = &mut f.chunks[(cz * f.n + cx) as usize];
+            if c.trees.is_empty() {
+                continue;
+            }
+            let lo = Vec2::new(cx as f32, cz as f32) * CHUNK;
+            let p = Vec2::new(eye.x, eye.z);
+            let d = (lo - p).max(p - lo - CHUNK).max(Vec2::ZERO).length();
+            let near = d < MID + 8.0;
+            // 遠景。区画の中心からの距離で切り替わるため、近景の区画でも持っておき、木ごとの範囲で消す
+            if c.dirty {
+                if budget == 0 {
+                    f.ready = false;
+                    continue;
+                }
+                budget -= 1;
+                c.dirty = false;
+                if let Some(e) = c.far.take() {
+                    commands.entity(e).despawn();
+                }
+                let mut m = Merge::default();
+                for t in c.trees.iter().filter(|t| t.alive) {
+                    let Some(card) = f.cards.get(&t.kind) else { continue };
+                    let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
+                    let r = rnd(t.pos.x as i32, t.pos.z as i32, 3);
+                    m.add(card, q, |_, col| col[2] = r);
+                }
+                if !m.idx.is_empty() {
+                    c.far = Some(commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(f.mat.clone()), Transform::default(), Visibility::Hidden)).id());
+                }
+            }
+            if let Some(e) = c.far {
+                commands.entity(e).insert(if near { Visibility::Hidden } else { Visibility::Visible });
+            }
+            if near && c.near.is_empty() {
+                for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {
+                    let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
+                    let m = &f.lods[&t.kind];
+                    let bush = t.kind == tree::BUSH;
+                    let split = if bush { 22.0 } else { NEAR };
+                    let mut one = |k: usize, r: VisibilityRange| commands.spawn((Mesh3d(m[k].clone()), MeshMaterial3d(f.mat.clone()), q, r)).id();
+                    let a = one(0, range(0.0, split));
+                    let b = one(1, range(split, if bush { 60.0 } else { 400.0 }));
+                    c.near.push((i, [Some(a), Some(b)]));
+                }
+            } else if !near && !c.near.is_empty() && d > MID + 16.0 {
+                for e in c.near.drain(..).flat_map(|n| n.1).flatten() {
+                    commands.entity(e).despawn();
+                }
+            }
+        }
+    }
+}
+
+/// カメラのまわりに下草の敷物を敷く。
+fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>) {
+    let (Some(mut f), Some(eye), Some(sim)) = (forest, cams.iter().next(), sim) else { return };
+    let f = &mut *f;
+    let eye = eye.translation;
+    let high = eye.y - sim.surface(eye.x, eye.z);
+    let mut want: BTreeMap<(i32, i32), u8> = BTreeMap::new();
+    let (cx, cz) = ((eye.x / 4.0).floor() as i32, (eye.z / 4.0).floor() as i32);
+    let max = sim.world.terrain.size as i32 / 16;
+    if high.abs() < 45.0 {
+        for z in cz - 17..=cz + 17 {
+            for x in cx - 17..=cx + 17 {
+                if x < 0 || z < 0 || x >= max || z >= max {
+                    continue;
+                }
+                let d = Vec2::new(x as f32 * 4.0 + 2.0 - eye.x, z as f32 * 4.0 + 2.0 - eye.z).length().max(high.abs() * 0.8);
+                let rice = f.paddy.contains(&(x, z));
+                let lod = if d < 13.0 { 0 } else if d < 30.0 { 1 } else if d < 64.0 { 2 } else { continue };
+                want.insert((x, z), if rice { 3 + lod.min(1) } else { lod });
+            }
+        }
+    }
+    f.shown.retain(|k, (l, e)| {
+        let keep = want.get(k) == Some(l);
+        if !keep {
+            commands.entity(*e).despawn();
+        }
+        keep
+    });
+    for (k, l) in want {
+        if f.shown.contains_key(&k) {
+            continue;
+        }
+        let m = if l >= 3 { &f.rice[l as usize - 3] } else { &f.carpets[l as usize] };
+        let (x, z) = (k.0 as f32 * 4.0, k.1 as f32 * 4.0);
+        let y = sim.surface(x + 2.0, z + 2.0);
+        let e = commands
+            .spawn((
+                Mesh3d(m.clone()),
+                MeshMaterial3d(f.mat.clone()),
+                Transform::from_xyz(x, y, z),
+                NotShadowCaster,
+                bevy::camera::primitives::Aabb::from_min_max(Vec3::new(-0.5, -4.0, -0.5), Vec3::new(4.5, 5.0, 4.5)),
+                bevy::camera::visibility::NoAutoAabb,
+            ))
+            .id();
+        f.shown.insert(k, (l, e));
+    }
+}
