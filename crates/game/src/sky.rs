@@ -55,6 +55,11 @@ impl Plugin for SkyPlugin {
             std::path::Path::new("bevy_pbr/atmosphere/render_sky.wesl"),
             include_bytes!("../../../assets/shaders/bevy_render_sky.wesl").as_slice(),
         );
+        app.world().resource::<EmbeddedAssetRegistry>().insert_asset(
+            "environment.wesl".into(),
+            std::path::Path::new("bevy_pbr/atmosphere/environment.wesl"),
+            include_bytes!("../../../assets/shaders/bevy_environment.wesl").as_slice(),
+        );
         app.init_resource::<Sky>()
             .insert_resource(GlobalAmbientLight::NONE)
             .insert_resource(DirectionalLightShadowMap { size: 2048 })
@@ -82,6 +87,8 @@ pub fn camera_bundle() -> impl Bundle {
     (
         MainCamera,
         Camera3d::default(),
+        // 画面用のカメラ（screen.rs）より先に描く
+        Camera { order: -1, ..default() },
         Projection::Perspective(PerspectiveProjection {
             fov: 62f32.to_radians(),
             near: 0.08,

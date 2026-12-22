@@ -1,6 +1,7 @@
 //! 里道 -SATOMICHI- 日本の山にトンネルと道を通すゲーム。
 
 mod audio;
+mod bench;
 mod bot;
 mod cavelight;
 mod demo;
@@ -12,7 +13,9 @@ mod mesher;
 mod mission;
 mod player;
 mod props;
+mod replay;
 mod save;
+mod screen;
 mod shots;
 mod sim;
 mod site;
@@ -45,6 +48,22 @@ pub struct Args {
     pub speed: f32,
     /// 終わったら命令の記録を書き出す
     pub record: Option<String>,
+    /// 記録を再生する
+    pub replay: Option<String>,
+    /// 処理時間を測る。視点の名前で絞れる
+    pub bench: Option<Option<String>>,
+    /// 画質（0〜2）。設定より優先する
+    pub quality: Option<u8>,
+}
+impl Args {
+    /// 人が遊ばない起動か
+    fn auto(&self) -> bool {
+        self.staged() || self.bot.is_some() || self.replay.is_some()
+    }
+    /// 撮影と計測で使う、見本の工事現場
+    fn staged(&self) -> bool {
+        self.shots.is_some() || self.bench.is_some()
+    }
 }
 
 fn parse() -> Args {
@@ -59,7 +78,10 @@ fn parse() -> Args {
             "--load" => a.load = true,
             "--bot" => a.bot = Some(value(i).unwrap_or_else(|| "all".into())),
             "--speed" => a.speed = value(i).and_then(|s| s.parse().ok()).unwrap_or(1.0),
+            "--quality" => a.quality = value(i).and_then(|s| s.parse().ok()),
             "--record" => a.record = value(i),
+            "--replay" => a.replay = value(i),
+            "--bench" => a.bench = Some(value(i)),
             _ => {}
         }
     }
@@ -68,7 +90,7 @@ fn parse() -> Args {
 
 fn main() {
     let args = parse();
-    let auto = args.shots.is_some() || args.bot.is_some();
+    let auto = args.auto();
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -102,6 +124,7 @@ fn main() {
         mission::MissionPlugin,
         audio::SoundPlugin,
         ui::UiPlugin,
+        screen::ScreenPlugin,
     ));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
@@ -109,6 +132,12 @@ fn main() {
     if args.bot.is_some() {
         save::FOR_BOT.store(true, std::sync::atomic::Ordering::Relaxed);
         app.add_plugins(bot::BotPlugin);
+    }
+    if let Some(only) = &args.bench {
+        app.add_plugins(bench::BenchPlugin(only.clone()));
+    }
+    if args.replay.is_some() {
+        app.add_plugins(replay::ReplayPlugin);
     }
     app.insert_resource(args)
         .add_systems(Startup, begin)
@@ -130,7 +159,7 @@ fn begin(mut commands: Commands, args: Res<Args>) {
         let t = std::time::Instant::now();
         let (world, feat) = worldgen::generate(Config::default());
         info!("地形 {:.1}秒", t.elapsed().as_secs_f32());
-        let s = if a.shots.is_some() {
+        let s = if a.staged() {
             demo::finished(world, feat, a.fresh)
         } else {
             let first = world.save();
@@ -159,13 +188,17 @@ fn ready(
     let mut players = vec![player::Player::new(0, at, yaw)];
     let mut fleet = machines::park(&s);
     let mut placed = Some(player::Placed::new(&s));
-    if args.shots.is_some() {
+    if args.staged() {
         commands.insert_resource(demo::stage(&s, &mut fleet));
         commands.insert_resource(demo::belt(&s));
         commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
         players = vec![demo::operator(&fleet)];
         ui.page = ui::Page::Play;
         ui.hidden = true;
+        placed = None;
+    } else if args.replay.is_some() {
+        commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
+        ui.page = ui::Page::Play;
         placed = None;
     } else if args.bot.is_some() {
         commands.insert_resource(player::Local { auto: true, id: 0, captured: true, ..default() });

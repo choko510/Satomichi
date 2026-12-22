@@ -33,6 +33,7 @@ enum Step {
     Shape,
     Pave,
     Ride,
+    Hour(f32),
     Save,
     Load,
     Shot(&'static str),
@@ -91,10 +92,16 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
     if what == "rest" {
         s = vec![Load, Wait(1.0)];
     }
-    if what == "pave" {
+    if what == "look" {
+        // 夕方が進むあいだを、続けて撮る
+        s = vec![Load, Wait(1.0)];
+        for n in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+            s.extend([Shot(n), Wait(6.0)]);
+        }
+    } else if what == "pave" {
         s = vec![Load, Wait(1.0), Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")];
     } else if what != "dig" {
-        s.extend([Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shot("dozer"), Shape, Shot("shaped"), Drive(goal - line * 4.0, false), Drive(aside(-9.0), false), Leave, Save, Board(Kind::Paver), Pave, Shot("paved"), Leave, Ride, Shot("done")]);
+        s.extend([Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shot("dozer"), Shape, Shot("shaped"), Drive(goal - line * 4.0, false), Drive(aside(-9.0), false), Leave, Save, Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")]);
     }
     let _ = a;
     commands.insert_resource(Bot { steps: s.into(), t: 0.0, k: 0, done: false, best: 0.0, stuck: 0.0, zone: (0.0, 0.0), tidy: 0 });
@@ -332,6 +339,10 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             next = m.stage > Stage::Pave || bot.t > 400.0;
         }
         Step::Save | Step::Load => {}
+        Step::Hour(h) => {
+            all.sky.hour = h;
+            next = true;
+        }
         Step::Ride => next = m.stage == Stage::Done && bot.t > 6.0 || bot.t > 120.0,
     }
     if next {

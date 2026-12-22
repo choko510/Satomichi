@@ -703,14 +703,20 @@ fn marker(
     m: Res<Mission>,
     cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     scale: Res<UiScale>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut marks: Query<(&mut Node, &mut Visibility), With<Marker>>,
     mut labels: Query<(&Label, &mut Text)>,
 ) {
     let Some((cam, t)) = cams.iter().next() else { return };
     let eye = t.translation();
+    // 3D は小さい画像に描いているので、画面の座標へ直す
+    let k = match (windows.iter().next(), cam.logical_viewport_size()) {
+        (Some(w), Some(v)) if v.x > 0.0 => w.width() / v.x,
+        _ => 1.0,
+    };
     let goal = target(&sim, &m, eye).filter(|_| ui.page == Page::Play && !ui.hidden);
     for (mut n, mut v) in &mut marks {
-        let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p / scale.0);
+        let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p * k / scale.0);
         match at {
             Some(p) => {
                 n.left = px(p.x - 60.0);

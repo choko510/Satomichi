@@ -54,6 +54,9 @@ pub struct Replay {
     pub ticks: u32,
     /// 最後の地形の照合用の値。再生の結果と比べる
     pub checksum: Option<u64>,
+    /// 重機の見た目の動き（刻み、番号、位置と向き、関節）。再生で映すためだけに使い、地形には影響しない
+    #[serde(default)]
+    pub moves: Vec<(u32, u8, [i32; 6], [i16; 4])>,
     pub edits: Vec<TerrainEdit>,
 }
 
@@ -68,10 +71,11 @@ impl Replay {
         }
         // 命令を1行に1つ書く。差分を読みやすくするため
         let mut s = format!(
-            "(config: {}, ticks: {}, checksum: {:?}, edits: [\n",
+            "(config: {}, ticks: {}, checksum: {:?}, moves: {}, edits: [\n",
             ron::to_string(&self.config).map_err(|e| e.to_string())?,
             self.ticks,
-            self.checksum
+            self.checksum,
+            ron::to_string(&self.moves).map_err(|e| e.to_string())?
         );
         for e in &self.edits {
             s.push_str(&ron::to_string(e).map_err(|e| e.to_string())?);

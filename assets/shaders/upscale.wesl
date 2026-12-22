@@ -1,0 +1,85 @@
+// 小さく描いた画面を、輪郭に沿って拡大する。
+// AMD FidelityFX Super Resolution 1（MIT）の EASU と同じ考え方で書き直したもの：
+// まわりの明るさの変わり方から輪郭の向きを求め、輪郭に沿って長く、直角には短い窓で12点を混ぜる。
+
+import bevy_sprite_render::mesh2d::vertex_output::VertexOutput;
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var screen: texture_2d<f32>;
+
+struct Dir { d: vec2<f32>, len: f32 }
+
+fn at(p: vec2<i32>) -> vec3<f32> {
+    let m = vec2<i32>(textureDimensions(screen)) - 1;
+    // 目で見た明るさに近い尺度で混ぜる
+    return sqrt(max(textureLoad(screen, clamp(p, vec2(0), m), 0).rgb, vec3(0.0)));
+}
+fn luma(c: vec3<f32>) -> f32 { return c.g + 0.5 * (c.r + c.b); }
+
+// 十字に並んだ5点（上 左 中 右 下）から、向きと輪郭らしさを足し込む
+fn edge(o: ptr<function, Dir>, w: f32, u: f32, l: f32, c: f32, r: f32, d: f32) {
+    let dx = r - l;
+    let dy = d - u;
+    let ax = saturate(abs(dx) / max(max(abs(r - c), abs(c - l)), 1e-4));
+    let ay = saturate(abs(dy) / max(max(abs(d - c), abs(c - u)), 1e-4));
+    (*o).d += vec2(dx, dy) * w;
+    (*o).len += (ax * ax + ay * ay) * w;
+}
+
+fn tap(sum: ptr<function, vec4<f32>>, off: vec2<f32>, dir: vec2<f32>, len: vec2<f32>, lob: f32, clp: f32, c: vec3<f32>) {
+    let v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len;
+    let d2 = min(dot(v, v), clp);
+    // ランチョス窓の近似
+    let a = 0.4 * d2 - 1.0;
+    let b = lob * d2 - 1.0;
+    let w = (25.0 / 16.0 * a * a - 9.0 / 16.0) * b * b;
+    *sum += vec4(c * w, w);
+}
+
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(screen));
+    let p = in.uv * size - 0.5;
+    let i = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    //     b c
+    //   e f g h
+    //   i j k l
+    //     n o
+    let b = at(i + vec2(0, -1)); let c = at(i + vec2(1, -1));
+    let e = at(i + vec2(-1, 0)); let ff = at(i); let g = at(i + vec2(1, 0)); let h = at(i + vec2(2, 0));
+    let ii = at(i + vec2(-1, 1)); let j = at(i + vec2(0, 1)); let k = at(i + vec2(1, 1)); let l = at(i + vec2(2, 1));
+    let n = at(i + vec2(0, 2)); let o = at(i + vec2(1, 2));
+    let lb = luma(b); let lc = luma(c); let le = luma(e); let lf = luma(ff); let lg = luma(g); let lh = luma(h);
+    let li = luma(ii); let lj = luma(j); let lk = luma(k); let ll = luma(l); let ln = luma(n); let lo = luma(o);
+    var q = Dir(vec2(0.0), 0.0);
+    edge(&q, (1.0 - f.x) * (1.0 - f.y), lb, le, lf, lg, lj);
+    edge(&q, f.x * (1.0 - f.y), lc, lf, lg, lh, lk);
+    edge(&q, (1.0 - f.x) * f.y, lf, li, lj, lk, ln);
+    edge(&q, f.x * f.y, lg, lj, lk, ll, lo);
+    let d2 = dot(q.d, q.d);
+    let dir = select(q.d / sqrt(max(d2, 1e-9)), vec2(1.0, 0.0), d2 < 1.0 / 32768.0);
+    let s = q.len * 0.5;
+    let sharp = s * s;
+    let stretch = 1.0 / max(abs(dir.x), abs(dir.y));
+    let len = vec2(1.0 + (stretch - 1.0) * sharp, 1.0 - 0.5 * sharp);
+    let lob = 0.5 + (0.25 - 0.04 - 0.5) * sharp;
+    let clp = 1.0 / lob;
+    var sum = vec4(0.0);
+    tap(&sum, vec2(0.0, -1.0) - f, dir, len, lob, clp, b);
+    tap(&sum, vec2(1.0, -1.0) - f, dir, len, lob, clp, c);
+    tap(&sum, vec2(-1.0, 1.0) - f, dir, len, lob, clp, ii);
+    tap(&sum, vec2(0.0, 1.0) - f, dir, len, lob, clp, j);
+    tap(&sum, vec2(0.0, 0.0) - f, dir, len, lob, clp, ff);
+    tap(&sum, vec2(-1.0, 0.0) - f, dir, len, lob, clp, e);
+    tap(&sum, vec2(1.0, 1.0) - f, dir, len, lob, clp, k);
+    tap(&sum, vec2(2.0, 1.0) - f, dir, len, lob, clp, l);
+    tap(&sum, vec2(2.0, 0.0) - f, dir, len, lob, clp, h);
+    tap(&sum, vec2(1.0, 0.0) - f, dir, len, lob, clp, g);
+    tap(&sum, vec2(1.0, 2.0) - f, dir, len, lob, clp, o);
+    tap(&sum, vec2(0.0, 2.0) - f, dir, len, lob, clp, n);
+    // にじみ（元の4点の範囲を超える値）を抑える
+    let lo4 = min(min(ff, g), min(j, k));
+    let hi4 = max(max(ff, g), max(j, k));
+    let v = clamp(sum.rgb / sum.w, lo4, hi4);
+    return vec4(v * v, 1.0);
+}

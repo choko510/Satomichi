@@ -501,12 +501,23 @@ pub struct Site(pub sim_core::SimEvent);
 /// 計算を1刻み進め、1回だけ効く入力を消す。
 fn tick(
     mut sim: ResMut<Sim>,
+    machines: Res<Machines>,
     mut players: ResMut<Players>,
     mut placed: ResMut<Placed>,
     mut out: MessageWriter<Site>,
     mut notice: MessageWriter<Notice>,
 ) {
     if !sim.paused && !sim.replay_done() {
+        // 重機の動きも、見た目の再生用に残す
+        let now = sim.world.tick;
+        if now % 6 == 0
+            && let Some(r) = &mut sim.record
+        {
+            for (i, m) in machines.0.iter().enumerate().filter(|(_, m)| m.driver.is_some()) {
+                let (p, a) = m.snap();
+                r.moves.push((now, i as u8, p, a));
+            }
+        }
         // 選んだ出口と、計算の中の出口を合わせる
         let at = placed.outlet_at(sim.world.tick);
         if at != Vec3::ZERO && sim.world.conveyor.outlet != Some(to_g(at)) {

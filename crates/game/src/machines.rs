@@ -126,6 +126,7 @@ pub struct Machine {
     pub lights: bool,
     since: f32,
     since_pack: f32,
+    goal: Option<(Pose, [f32; 4])>,
 }
 
 #[derive(Resource, Default)]
@@ -180,6 +181,7 @@ impl Machine {
             lights: true,
             since: 0.0,
             since_pack: 0.0,
+            goal: None,
         }
     }
     pub fn seen(&self, t: f32) -> (Pose, Joints) {
@@ -191,6 +193,37 @@ impl Machine {
         self.speed = 0.0;
         self.fall = 0.0;
         self.cut_y = pos.y;
+    }
+    /// 記録に残す姿勢。位置はcm、角度は1/1000ラジアン。
+    pub fn snap(&self) -> ([i32; 6], [i16; 4]) {
+        let p = &self.pose;
+        let r = |v: f32, k: f32| (v * k).round() as i32;
+        (
+            [r(p.pos.x, 100.0), r(p.pos.y, 100.0), r(p.pos.z, 100.0), r(p.yaw, 1000.0), r(p.pitch, 1000.0), r(p.roll, 1000.0)],
+            self.j.a.map(|a| (a * 1000.0).round() as i16),
+        )
+    }
+    /// 再生：次の姿勢を受け取る。[`Self::glide`] で少しずつ近づく。
+    pub fn follow(&mut self, p: [i32; 6], a: [i16; 4]) {
+        let v = p.map(|v| v as f32);
+        let pose = Pose { pos: Vec3::new(v[0], v[1], v[2]) / 100.0, yaw: v[3] / 1000.0, pitch: v[4] / 1000.0, roll: v[5] / 1000.0 };
+        self.goal = Some((pose, a.map(|a| a as f32 / 1000.0)));
+    }
+    pub fn glide(&mut self) {
+        self.prev = self.pose;
+        self.prev_j = self.j;
+        let Some((g, a)) = self.goal else { return };
+        let k = 0.3;
+        let d = (g.pos - self.pose.pos) * k;
+        self.pose.pos += d;
+        self.pose.yaw = wrap(self.pose.yaw + wrap(g.yaw - self.pose.yaw) * k);
+        self.pose.pitch += (g.pitch - self.pose.pitch) * k;
+        self.pose.roll += (g.roll - self.pose.roll) * k;
+        for (j, a) in self.j.a.iter_mut().zip(a) {
+            *j += wrap(a - *j) * k;
+        }
+        let along = d.dot(self.forward());
+        self.j.track.iter_mut().for_each(|t| *t += along);
     }
     pub fn forward(&self) -> Vec3 {
         Quat::from_rotation_y(self.pose.yaw) * Vec3::NEG_Z
@@ -271,6 +304,9 @@ impl Machine {
 /// 60Hz の刻みで、重機を動かして命令を積む。
 pub fn drive(mut sim: ResMut<Sim>, mut machines: ResMut<Machines>, players: Res<Players>) {
     let sim = &mut *sim;
+    if sim.replay.is_some() {
+        return; // 再生中は記録のとおりに動かす
+    }
     let spots: Vec<(Vec3, usize)> = machines.0.iter().enumerate().map(|(i, m)| (m.pose.pos, i)).collect();
     for (i, m) in machines.0.iter_mut().enumerate() {
         m.prev = m.pose;
@@ -280,7 +316,7 @@ pub fn drive(mut sim: ResMut<Sim>, mut machines: ResMut<Machines>, players: Res<
         let idle = Input::default();
         let who = m.driver.unwrap_or(255);
         let input = players.0.iter().find(|p| Some(p.id) == m.driver).map_or(&idle, |p| &p.input);
-        if sim.replay.is_none() {
+        {
             // 直前の刻みで命令がどれだけ土を動かしたか
             if let Some(f) = sim.world.feedback.get(&(who, i as u8)) {
                 m.moved = (f.dug + f.pushed) as f32 / 1.6e6 + f.paved as f32 * 0.001;

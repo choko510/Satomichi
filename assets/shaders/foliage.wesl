@@ -140,8 +140,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     var out: FragmentOutput;
     dither_range(in);
     let c = cut(in.uv, in.uv_b.x, 0.0);
-@if(NORMAL_PREPASS)
-    out.normal = vec4(normalize(in.world_normal) * 0.5 + 0.5, 1.0);
+@if(NORMAL_PREPASS) {
+    // 裏向きのまま渡すと、SSAO が「完全に隠れた面」とみなして真っ黒になる
+    let n = normalize(in.world_normal);
+    let v = view.world_position.xyz - in.world_position.xyz;
+    out.normal = vec4(n * select(-1.0, 1.0, dot(n, v) >= 0.0) * 0.5 + 0.5, 1.0);
+}
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     out.frag_depth = in.unclipped_depth;
 @if(MOTION_VECTOR_PREPASS) {
@@ -197,7 +201,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pbr.material.perceptual_roughness = 0.62;
         pbr.material.reflectance = vec3(0.32);
         pbr.material.diffuse_transmission = 0.32;
-        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao));
+        pbr.diffuse_occlusion = min(max(pbr.diffuse_occlusion, vec3(0.3)), vec3(ao));
         pbr.specular_occlusion *= ao;
         // 裏から光が当たった葉は黄色く透ける
         color *= vec3(1.0, 1.0, 0.92);
@@ -208,6 +212,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     pbr.N = n;
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
+    // ごくまれに、真横を向いた葉で値が壊れる（NaN か無限大）。残像をならす処理が抱え込むと、
+    // 葉が真っ黒なまま何秒も残るので、ここで見つけて近い暗さに置き換える
+    if (any((bitcast<vec3<u32>>(out.color.rgb) & vec3(0x7f800000u)) == vec3(0x7f800000u))) {
+        out.color = vec4(color * 0.12, 1.0);
+    }
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
 }

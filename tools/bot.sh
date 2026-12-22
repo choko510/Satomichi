@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 rm -f shots/work/bot_*
 if grep -q "^error" target/build.txt; then echo "ビルドが失敗したまま。先に tools/go.sh"; exit 1; fi
 a=$1; s=$2; shift 2
-timeout ${T:-90} ./target/release/game.exe --bot $a --speed $s "$@" > shots/work/log.txt 2>&1
+timeout ${T:-90} ./target/release/${EXE:-game}.exe --bot $a --speed $s "$@" > shots/work/log.txt 2>&1
 sed 's/\x1b\[[0-9;]*m//g' shots/work/log.txt | grep -E "game::|ERROR|panic|WARN game" | grep -v "素材\|Screenshot" | cut -c12-260 | tail -${N:-40}
 python - <<'P'
 import glob

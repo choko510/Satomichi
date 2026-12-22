@@ -37,7 +37,7 @@ impl Plugin for ShotsPlugin {
     }
 }
 
-fn views(sim: &Sim) -> Vec<View> {
+pub fn views(sim: &Sim) -> Vec<View> {
     let l = demo::Line::new(sim);
     let g = |x: f32, z: f32, up: f32| Vec3::new(x, sim.surface(x, z) + up, z);
     // 坑口の位置
