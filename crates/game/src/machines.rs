@@ -771,7 +771,7 @@ fn build_bodies(mut commands: Commands, models: Option<Res<Models>>, machines: R
                         radius: 0.09,
                         inner_angle: 0.35,
                         outer_angle: 0.95,
-                        shadow_maps_enabled: first,
+                        shadow_maps_enabled: false,
                         shadow_depth_bias: 0.05,
                         shadow_normal_bias: 5.0,
                         shadow_map_near_z: 0.6,
@@ -782,7 +782,7 @@ fn build_bodies(mut commands: Commands, models: Option<Res<Models>>, machines: R
                     ChildOf(part),
                 ));
                 if first {
-                    l.insert(VolumetricLight);
+                    l.insert((VolumetricLight, crate::site::Beam(0)));
                 }
             });
         }

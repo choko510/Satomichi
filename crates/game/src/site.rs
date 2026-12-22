@@ -18,21 +18,36 @@ impl Plugin for SitePlugin {
 
 #[derive(Component)]
 struct WorkLamp;
-#[derive(Component)]
-struct WorkBeam;
 
-/// 影は重いので、カメラに近い作業灯だけに付ける。
+/// 影を付けられる灯り。影は1つごとに場面全体を描き直すので重く（CPUだけで約1ms）、
+/// 暗い場所にあって、カメラに近いものだけに付ける。数が小さいほど優先する。
+#[derive(Component)]
+pub struct Beam(pub u8);
+
 const SHADOWED: usize = 3;
 fn near_shadows(
+    sim: Res<Sim>,
+    sky: Res<crate::sky::Sky>,
     cams: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
-    mut beams: Query<(&GlobalTransform, &mut SpotLight), With<WorkBeam>>,
+    mut beams: Query<(Entity, &GlobalTransform, &Beam, &InheritedVisibility, &mut SpotLight)>,
+    mut near: Local<Vec<(u8, u32, Entity)>>,
 ) {
     let Some(eye) = cams.iter().next().map(|c| c.translation()) else { return };
-    let mut d: Vec<f32> = beams.iter().map(|(t, _)| t.translation().distance_squared(eye)).collect();
-    d.sort_by(f32::total_cmp);
-    let limit = d.get(SHADOWED - 1).copied().unwrap_or(f32::MAX).min(40.0 * 40.0);
-    for (t, mut l) in &mut beams {
-        let on = t.translation().distance_squared(eye) <= limit;
+    let day = sky.is_day();
+    near.clear();
+    for (e, t, b, v, _) in &beams {
+        let p = t.translation();
+        let d = p.distance_squared(eye);
+        // 昼の屋外では、日光に負けて影が見えない
+        let dark = !day || sim.surface(p.x, p.z) > p.y + 1.5;
+        if v.get() && dark && d < 45.0 * 45.0 {
+            near.push((b.0, d as u32, e));
+        }
+    }
+    near.sort_unstable();
+    near.truncate(SHADOWED);
+    for (e, _, _, _, mut l) in &mut beams {
+        let on = near.iter().any(|n| n.2 == e);
         if l.shadow_maps_enabled != on {
             l.shadow_maps_enabled = on;
         }
@@ -56,7 +71,7 @@ fn lamps(
     for (p, yaw) in &placed.lamps {
         let e = models.spawn(&mut commands, "worklight", Transform::from_translation(*p).with_rotation(Quat::from_rotation_y(*yaw)));
         commands.entity(e).insert(WorkLamp).with_child((
-            WorkBeam,
+            Beam(1),
             SpotLight {
                 intensity: 420_000.0,
                 color: Color::srgb(1.0, 0.93, 0.8),

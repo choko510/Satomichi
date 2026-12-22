@@ -14,7 +14,7 @@ use bevy::{
     pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     post_process::bloom::Bloom,
     prelude::*,
-    render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, Msaa},
+    render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, Msaa, NoIndirectDrawing},
 };
 
 /// 画面に映すカメラ。画面分割や観戦で増えることがある。
@@ -86,6 +86,9 @@ fn humid_air() -> ScatteringMedium {
 pub fn camera_bundle() -> impl Bundle {
     (
         MainCamera,
+        // 間接描画（見える物をGPUで選ぶ仕組み）は使わない。この場面は種類が多くて1種類の数が少ないので、
+        // 影の視点ごとの下ごしらえのほうが重い。外すと1コマ約4ms、遅い1%は約10ms縮んだ
+        NoIndirectDrawing,
         Camera3d::default(),
         // 画面用のカメラ（screen.rs）より先に描く
         Camera { order: -1, ..default() },
@@ -147,6 +150,13 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
         Transform::default(),
     ));
     commands.spawn((ValleyFog, FogVolume { density_factor: 0.0, ..default() }, Transform::default()));
+}
+
+impl Sky {
+    /// 日光が灯りよりずっと明るい時間か。
+    pub fn is_day(&self) -> bool {
+        sun_direction(self.hour).y > 0.12
+    }
 }
 
 /// 時刻から太陽の向きを求める。北緯35度、7月ごろ。z は南。

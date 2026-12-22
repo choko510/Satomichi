@@ -473,14 +473,14 @@ fn bus(
                     range: 55.0,
                     inner_angle: 0.15,
                     outer_angle: 0.6,
-                    shadow_maps_enabled: x < 0.0,
+                    shadow_maps_enabled: false,
                     ..default()
                 },
                 Transform::from_xyz(x, 0.86, -3.7).looking_to(Vec3::new(0.0, -0.07, -1.0), Vec3::Y),
                 ChildOf(e),
             ));
             if x < 0.0 {
-                l.insert(VolumetricLight);
+                l.insert((VolumetricLight, crate::site::Beam(2)));
             }
         }
         commands.entity(e).insert(Bus { line });
