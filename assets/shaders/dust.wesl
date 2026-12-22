@@ -34,13 +34,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let a = shape * in.color.a * soft * smoothstep(0.35, 1.6, mine);
     if (a < 0.003) { discard; }
     let i0 = textureLoad(info, vec2(0, 0), 0);
-    let size = vec4(96.0, 40.0, 96.0, 1.0) * 0.75;
+    let i1 = textureLoad(info, vec2(1, 0), 0);
+    let size = vec4(i1.z, i1.w, i1.z, 1.0);
     let v = normalize(view.world_position.xyz - p);
     let light = cave_light(light_vol, vol_samp, p, v, vec4(i0.xyz, 0.0), size, 1.0);
     let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
     var pbr = pbr_input_from_standard_material(in, is_front);
     // 丸い煙として光を受けさせる
-    let right = normalize(cross(vec3(0.0, 1.0, 0.0), v));
+    let right = normalize(cross(vec3(0.0, 1.0, 0.0), v) + vec3(1e-5, 0.0, 0.0));
     let bent = normalize(v * sqrt(max(0.05, 1.0 - r * r * 0.8)) + right * q.x * 0.8 + cross(v, right) * q.y * 0.8);
     pbr.world_normal = bent;
     pbr.N = bent;

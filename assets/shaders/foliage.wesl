@@ -57,7 +57,7 @@ fn sway(p: vec3<f32>, amount: f32, phase: f32, t: f32) -> vec3<f32> {
     return vec3(wind.x, 0.0, wind.y) * (gust - 0.25 + s * 0.4) * a + vec3(0.0, s * 0.18 * a, 0.0);
 }
 
-struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, base: vec3<f32> }
+struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32 }
 
 fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, instance: u32) -> Placed {
     let m = mesh_functions::get_world_from_local(instance);
@@ -67,7 +67,6 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     o.p = (m * vec4(pos, 1.0)).xyz;
     o.n = normalize((m * vec4(nor, 0.0)).xyz);
     o.tint = fract(hash21(m[3].xz * 1.37) + color.b * 0.35);
-    o.base = o.p;
     if (kind == 0u) { return o; }
     // 下草：株の根元が立つマスを調べ、生えない場所なら点につぶす
     let q = u32(uv1.y + 0.5);
@@ -83,17 +82,20 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     if (kind == 2u) { grow = f32(cell.r == 0u) * smoothstep(0.50, 0.58, big + (r - 0.5) * 0.25) * mix(0.75, 1.2, r); }
     if (kind == 3u) { grow = f32(cell.r == 0u) * smoothstep(0.47, 0.41, big + (r - 0.5) * 0.2) * mix(0.7, 1.25, r); }
     if (kind == 4u) { grow = f32(cell.r == 5u) * mix(0.9, 1.1, r); }
+    if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.6, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
+    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.6, 0.72, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
+    if (kind == 7u) { grow = f32(cell.r == 0u) * step(r, 0.42) * mix(0.6, 1.5, r * 2.0); }
     // 新しい土と踏み固めた土には生えない
     grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0);
     if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
     let base = vec3(root.x, height_lerp(root), root.y);
-    let flat_p = vec3(o.p.x, m[3].y + pos.y, o.p.z);
     let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
     o.p = base + off;
     // 斜面に沿って根元をずらす
     o.p.y += (height_lerp(o.p.xz) - base.y) * saturate(1.0 - pos.y * 2.0) * step(0.01, grow);
-    o.base = base;
-    o.tint = big;
+    o.tint = saturate(big + (r - 0.5) * 0.5);
+    // 枯れた株が混じる。すすきは穂の色があるので、葉だけ少し
+    if (kind == 1u) { o.dry = smoothstep(0.62, 1.05, hash21(root * 7.7) * 0.75 + fbm2(root * 0.3 + 5.0) * 0.5); }
     return o;
 }
 
@@ -141,14 +143,17 @@ fn vertex(vertex_in: Vertex) -> Vary {
 @else
     let nor = v.normal;
     let q = place(v.position, nor, v.uv_b, v.color, vertex_in.instance_index);
-    let size = select(1.0, 0.25, u32(v.uv_b.x + 0.5) >= 32u);
-    let amp = v.color.g * (1.0 + 0.0 * size);
+    // 影だけは風で揺らさない。影の画像は粗いので、揺らすと地面に黒いもやが這って見える
+@if(PREPASS_PIPELINE && !MOTION_VECTOR_PREPASS)
+    let amp = 0.0;
+@else
+    let amp = v.color.g;
     let p = q.p + sway(q.p, amp, v.color.b, globals.time);
     out.world_position = vec4(p, 1.0);
     out.position = position_world_to_clip(p);
     out.uv = v.uv;
     out.uv_b = vec2(f32(u32(v.uv_b.x + 0.5) & 31u), 0.0);
-    out.color = vec4(v.color.r, q.tint, v.color.b, 1.0);
+    out.color = vec4(v.color.r, q.tint, v.color.b, q.dry);
 @if(!PREPASS_PIPELINE || NORMAL_PREPASS_OR_DEFERRED_PREPASS)
     out.world_normal = q.n;
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
@@ -164,13 +169,27 @@ fn vertex(vertex_in: Vertex) -> Vary {
     return out;
 }
 
-fn cut(uv: vec2<f32>, layer: f32, sharp: f32) -> vec4<f32> {
-    let code = u32(layer + 0.5);
-    if (code >= 16u) { return vec4(1.0); }
-    let c = textureSample(leaf_a, leaf_samp, uv, code);
+// 頂点から来た絵の番号。+0.5 で切り捨てると、GPU のドライバーが切り捨てを省いて「6.5番」のまま絵を読み、
+// 画素ごとに 6番と7番がランダムに混ざる（遠くの木がレースのように透けてちらつく）。0.25 ならどちらの扱いでも同じ番号になる
+fn picture(layer: f32) -> u32 { return u32(layer + 0.25); }
+
+fn cut(uv: vec2<f32>, layer: f32, p: vec3<f32>) -> vec4<f32> {
+    let code = picture(layer);
+    if (code >= 28u) { return vec4(1.0); }
+    // 遠景の木の板（板を何枚か交差させたもの）
+    let card = (code >= 5u && code <= 7u) || code >= 15u;
+    // 低い解像度で描いて拡大するので、その分だけ細かい絵を読む。遠景の板は、細かすぎるとちらつくので読まない
+    let c = textureSampleBias(leaf_a, leaf_samp, uv, code, select(view.mip_bias, 0.0, card));
+    let face = cross(dpdx(p), dpdy(p));
     // 色を塗る段では、抜く画素は深さの比較で先に落ちている
-    @if(PREPASS_PIPELINE || !DEPTH_PREPASS)
+    @if(PREPASS_PIPELINE || !DEPTH_PREPASS) {
     if (c.a < 0.5) { discard; }
+    // 真横を向いた板は、絵がつぶれて点々に見える。ほかの板が正面を向いているので、描かない。影を描く段（平行投影）では残す
+    if (card && view.clip_from_view[3][3] < 0.5) {
+        let v = view.world_position.xyz - p;
+        if (abs(dot(face, v)) < 0.3 * length(face) * length(v)) { discard; }
+    }
+    }
     return c;
 }
 
@@ -193,7 +212,7 @@ fn dither_range(in: VertexOutput) {
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var out: FragmentOutput;
     dither_range(in);
-    let c = cut(in.uv, in.uv_b.x, 0.0);
+    let c = cut(in.uv, in.uv_b.x, in.world_position.xyz);
 @if(NORMAL_PREPASS) {
     // 裏向きのまま渡すと、SSAO が「完全に隠れた面」とみなして真っ黒になる
     let n = normalize(in.world_normal);
@@ -213,7 +232,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
 @fragment
 fn fragment(in: VertexOutput) {
     dither_range(in);
-    let c = cut(in.uv, in.uv_b.x, 0.0);
+    let c = cut(in.uv, in.uv_b.x, in.world_position.xyz);
 }
 
 // 空から届く光。汎用の計算と同じ画像を、同じ向きの決まりで読む
@@ -265,25 +284,42 @@ fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, throu
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
 @if(VISIBILITY_RANGE_DITHER && !DEPTH_PREPASS)
     pbr_functions::visibility_range_dither(in.position, in.visibility_range_dither);
-    let code = u32(in.uv_b.x + 0.5);
+    let code = picture(in.uv_b.x);
     var pbr = pbr_input_from_standard_material(in, front);
     var n = normalize(in.world_normal);
     var color: vec3<f32>;
     let ao = in.color.r;
-    if (code >= 16u) {
-        let a = textureSample(bark_a, leaf_samp, in.uv, 14u);
-        let b = textureSample(bark_b, leaf_samp, in.uv, 14u);
+    if (code >= 28u) {
+        // 幹：28 赤松、29 竹、30 広葉樹や枝、31 杉
+        let uv = in.uv * select(vec2(1.0), vec2(1.0, 0.6), code == 30u);
+        let a = textureSampleBias(bark_a, leaf_samp, uv, 14u, view.mip_bias);
+        let b = textureSampleBias(bark_b, leaf_samp, uv, 14u, view.mip_bias);
         let up = vec3(0.0, 1.0, 0.0);
-        let side = normalize(cross(up, n));
-        let d = b.rg * 2.0 - 1.0;
+        let side = normalize(cross(up, n) + vec3(1e-5, 0.0, 0.0));
+        let d = (b.rg * 2.0 - 1.0) * select(1.7, 0.12, code == 29u);
         n = normalize(n + side * d.x + up * d.y);
-        color = a.rgb * vec3(0.95, 0.85, 0.78) * mix(0.7, 1.05, in.color.g);
-        pbr.material.perceptual_roughness = 0.9;
+        let p = in.world_position.xyz;
+        let grey = dot(a.rgb, vec3(0.2126, 0.7152, 0.0722));
+        let patchy = fbm2(vec2(p.x + p.z, p.y * 0.6) * 1.9 + in.color.g * 40.0);
+        color = a.rgb * vec3(1.12, 0.88, 0.74) * mix(0.72, 1.12, in.color.g);
+        if (code == 30u) { color = mix(vec3(grey), a.rgb, 0.35) * mix(vec3(0.72, 0.7, 0.64), vec3(1.5, 1.5, 1.4), smoothstep(0.4, 0.68, patchy)); }
+        if (code == 28u) { color = mix(vec3(grey) * vec3(1.0, 0.86, 0.74), vec3(0.42, 0.17, 0.075) * (0.45 + a.a), 0.75); }
+        if (code == 29u) {
+            // 節：白い粉をふいた輪と、その下の影
+            let k = fract(in.uv.y / 0.31);
+            color = mix(vec3(0.085, 0.15, 0.035), vec3(0.17, 0.18, 0.05), smoothstep(0.35, 0.75, patchy)) * (1.0 - 0.45 * smoothstep(0.05, 0.0, abs(k - 0.5)));
+            color = mix(color, vec3(0.42, 0.45, 0.36), smoothstep(0.06, 0.02, abs(k - 0.57)) * 0.7);
+        }
+        // くぼみは暗く、日の当たらない側には苔が付く
+        color *= mix(0.42, 1.12, a.a);
+        let moss = smoothstep(0.5, 0.75, patchy + n.z * 0.12) * f32(code != 29u) * 0.6;
+        color = mix(color, vec3(0.055, 0.085, 0.024) * (0.5 + a.a), moss);
+        pbr.material.perceptual_roughness = select(0.92, 0.42, code == 29u);
         pbr.material.diffuse_transmission = 0.0;
         pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(b.a * ao));
     } else {
-        let a = cut(in.uv, in.uv_b.x, 1.0);
-        let b = textureSample(leaf_b, leaf_samp, in.uv, code).rgb * 2.0 - 1.0;
+        let a = cut(in.uv, in.uv_b.x, in.world_position.xyz);
+        let b = textureSampleBias(leaf_b, leaf_samp, in.uv, code, view.mip_bias).rgb * 2.0 - 1.0;
         // 絵の中の葉の向きを、板の向きに合わせて足す
         let dx = dpdx(in.world_position.xyz);
         let dy = dpdy(in.world_position.xyz);
@@ -295,7 +331,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let near = 1.0 - smoothstep(15.0, 70.0, distance(in.world_position.xyz, view.world_position.xyz)) * 0.6;
         n = normalize(n + (t * b.x - bt * b.y) * 0.55 * near);
         let v = in.color.g;
-        color = a.rgb * mix(vec3(0.78, 0.92, 0.75), vec3(1.25, 1.1, 0.85), v) * mix(0.62, 1.0, ao);
+        color = a.rgb * mix(vec3(0.7, 0.88, 0.78), vec3(1.32, 1.12, 0.78), v) * mix(0.62, 1.0, ao);
+        color = mix(color, vec3(0.34, 0.27, 0.12) * (0.35 + 2.6 * a.g), in.color.a * 0.8);
         pbr.material.perceptual_roughness = 0.62;
         pbr.material.reflectance = vec3(0.32);
         pbr.material.diffuse_transmission = 0.32;

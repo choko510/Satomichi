@@ -84,7 +84,10 @@ impl Everything<'_> {
     }
 
     pub fn load(&mut self) -> Result<(), String> {
-        let b = std::fs::read(slot()).map_err(|e| e.to_string())?;
+        self.load_from(&slot())
+    }
+    pub fn load_from(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let b = std::fs::read(path).map_err(|e| e.to_string())?;
         let bad = || "保存データを読めません".to_string();
         if b.get(..4) != Some(MAGIC) {
             return Err(bad());

@@ -8,7 +8,7 @@ use crate::props::{Models, Parts};
 use crate::sim::{Sim, dir_g, dir2_g, len_g, to_g};
 use bevy::{camera::visibility::NoFrustumCulling, light::VolumetricLight, prelude::*};
 use sim_core::world::BUCKET_CAP;
-use sim_core::{EditKind, Shape, Sink};
+use sim_core::{METER, EditKind, Shape, Sink};
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -35,10 +35,10 @@ impl Kind {
     /// 前後の長さの半分、左右の幅の半分、高さ（ぶつかりの判定に使う）
     fn body(self) -> Vec3 {
         [
-            Vec3::new(1.35, 2.75, 2.1),
-            Vec3::new(1.4, 2.6, 1.9),
-            Vec3::new(1.45, 2.75, 1.7),
-            Vec3::new(1.5, 2.9, 1.9),
+            Vec3::new(1.26, 2.75, 2.1),
+            Vec3::new(1.32, 2.6, 1.9),
+            Vec3::new(1.26, 2.75, 1.7),
+            Vec3::new(1.3, 2.9, 1.9),
         ][self as usize]
     }
     fn speed(self) -> f32 {
@@ -149,6 +149,10 @@ const EDGE: Vec3 = Vec3::new(0.0, 0.0, -2.74);
 pub const PAVE_HALF: f32 = 2.75;
 
 impl Machine {
+    /// 履帯：左右の間隔、前後の半分、半径（m）
+    pub fn track(&self) -> [f32; 3] {
+        self.track
+    }
     pub fn new(kind: Kind, pos: Vec3, yaw: f32) -> Self {
         let pose = Pose { pos, yaw, ..default() };
         let a = match kind {
@@ -275,7 +279,24 @@ impl Machine {
                 s += &format!(" 物({x:.1},{z:.1}){h:?}");
             }
         }
+        s += &format!(" 速さ{:.2} 旋回{:.2} 手応え{:.2} 木{}", self.speed, self.turn, self.load, sim.trees.near(self.pose.pos, b.y).count());
         let f = self.forward();
+        // 少し進む、少し下がる、少し回る、のどれが当たるか
+        for (name, d, turn) in [("前", 0.1, 0.0), ("後", -0.1, 0.0), ("左", 0.0, 0.03), ("右", 0.0, -0.03)] {
+            let p = Pose { pos: self.pose.pos + f * d, yaw: self.pose.yaw + turn, ..self.pose };
+            if self.blocked(sim, &p) {
+                let t = p.at();
+                let at: Vec<String> = (0..36)
+                    .map(|k| Vec3::new([-b.x, 0.0, b.x][k % 3], [1.05, (b.z + 1.0) / 2.0, b.z][k / 3 % 3], [-b.y, -b.y * 0.4, b.y * 0.4, b.y][k / 9]))
+                    .filter(|q| firm(sim, t.transform_point(*q)))
+                    .map(|q| {
+                        let w = t.transform_point(q);
+                        format!("({:.1},{:.1},{:.1})地表{:.1}", w.x, w.y, w.z, sim.surface(w.x, w.z))
+                    })
+                    .collect();
+                s += &format!(" {name}に当たる{}", at.join(""));
+            }
+        }
         for k in [-1.0, 1.0] {
             let q = self.pose.pos + f * (self.track[1] + self.track[2]) + f.cross(Vec3::Y) * k * self.track[0] / 2.0;
             s += &format!(" 前{:+.2}", sim.ground(q + Vec3::Y * 0.8) - self.pose.pos.y);
@@ -285,7 +306,7 @@ impl Machine {
     fn blocked(&self, sim: &Sim, p: &Pose) -> bool {
         let b = self.kind.body();
         let t = Transform::from_translation(p.pos).with_rotation(p.rot());
-        let hit = |x: f32, y: f32, z: f32| sim.world.solid(to_g(t.transform_point(Vec3::new(x, y, z))));
+        let hit = |x: f32, y: f32, z: f32| firm(sim, t.transform_point(Vec3::new(x, y, z)));
         let low = |x: f32, z: f32| t.transform_point(Vec3::new(x, 1.0, z));
         if [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)].iter().any(|(x, z)| sim.solids.iter().any(|s| s.hits(low(*x, *z), 0.1))) {
             return true;
@@ -301,6 +322,19 @@ impl Machine {
         }
         false
     }
+}
+
+/// 車体が止められる硬さか。やわらかい土の浅いところは、崩しながら進める。
+fn firm(sim: &Sim, p: Vec3) -> bool {
+    /// これより深く土に埋まると、押し分けられない（m）
+    const DEEP: f32 = 0.8;
+    if !sim.world.solid(to_g(p)) {
+        return false;
+    }
+    let t = &sim.world.terrain;
+    let at = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(t.size - 1);
+    let i = at(p.z) * t.size + at(p.x);
+    p.y < t.bedrock[i] as f32 / METER as f32 || p.y < t.height(i) as f32 / METER as f32 - DEEP
 }
 
 /// 60Hz の刻みで、重機を動かして命令を積む。
@@ -388,7 +422,20 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
                 .map(|d| Pose { pos: p.pos + d.normalize() * 0.035, ..*p })
                 .find(|q| !bad(sim, q))
         };
-        if m.turn != 0.0 && !bad(sim, &turn) {
+        // それでも通れないときは、どちらへ寄れば通れるかを4マス先まで探し、そちらへ少しずつ寄る。
+        // 岩の表面は25cm単位なので、少しずれただけでは通れるかどうかが分からない
+        let lean = |p: &Pose| {
+            let r = (Quat::from_rotation_y(p.yaw) * Vec3::NEG_Z).cross(Vec3::Y);
+            let to = |from: &Pose, d: f32| Pose { pos: from.pos + r * d, ..*from };
+            [0.12, -0.12, 0.25, -0.25, 0.4, -0.4, 0.6, -0.6]
+                .into_iter()
+                .find(|d| !bad(sim, &to(p, *d)) && !bad(sim, &to(&m.pose, d.signum() * 0.03)))
+                .map(|d| to(&m.pose, d.signum() * 0.03))
+        };
+        if let Some(q) = if m.speed != 0.0 { lean(&next) } else { None } {
+            next = Pose { yaw: if bad(sim, &Pose { yaw: next.yaw, ..q }) { q.yaw } else { next.yaw }, ..q };
+            m.speed *= 0.9;
+        } else if m.turn != 0.0 && !bad(sim, &turn) {
             next = turn;
             m.speed *= 0.5;
         } else if let Some(q) = slide(&next) {
@@ -410,7 +457,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
         let f = m.forward() * m.speed.signum();
         let hit: Vec<u32> = sim
             .trees
-            .near(next.pos.xz(), b.y)
+            .near(next.pos, b.y)
             .filter(|(_, t)| {
                 let d = Quat::from_rotation_y(-next.yaw) * (Vec3::new(t.at.x, 0.0, t.at.y) - next.pos).with_y(0.0);
                 d.x.abs() < b.x + t.r && d.z.abs() < b.y + t.r
@@ -738,7 +785,7 @@ impl Plugin for MachinesPlugin {
 }
 
 /// 履帯の板の間隔（m）。
-const SHOE: f32 = 0.172;
+pub const SHOE: f32 = 0.172;
 
 fn loop_len(t: [f32; 3]) -> f32 {
     4.0 * t[1] + TAU * t[2]
@@ -972,4 +1019,30 @@ pub fn drive_off(sim: &mut Sim, i: usize) -> (f32, f32) {
     }
     let d = all[i].pose.pos - from;
     (d.dot(f), d.dot(f.cross(Vec3::Y)).abs())
+}
+
+/// `from` から `to` まで走らせる。5秒進めなくなったら、その場所と理由を返す。
+#[cfg(test)]
+pub fn run_through(sim: &mut Sim, kind: Kind, from: Vec3, to: Vec3) -> Result<(), String> {
+    let d = (to - from).with_y(0.0);
+    let mut m = Machine::new(kind, from.with_y(sim.ground(from + Vec3::Y)), f32::atan2(-d.x, -d.z));
+    m.driver = Some(0);
+    let (mut best, mut still) = (f32::MAX, 0);
+    loop {
+        let d = (to - m.pose.pos).with_y(0.0);
+        if d.length() < 2.0 {
+            return Ok(());
+        }
+        let turn = wrap(f32::atan2(-d.x, -d.z) - m.pose.yaw);
+        let go = Vec2::new((-turn * 2.5).clamp(-1.0, 1.0), if turn.abs() > 0.5 { 0.0 } else { 1.0 });
+        travel(sim, &mut m, &Input { go, ..default() }, &[], 9);
+        sim.step();
+        still += 1;
+        if d.length() < best - 0.5 {
+            (best, still) = (d.length(), 0);
+        }
+        if still > 300 {
+            return Err(m.why(sim));
+        }
+    }
 }

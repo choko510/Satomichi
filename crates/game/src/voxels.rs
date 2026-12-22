@@ -3,6 +3,7 @@
 use crate::ground::{GroundMaterials, HoleMask};
 use crate::mesher::{Field, VoxelMesh};
 use crate::sim::Sim;
+use crate::works::{Sta, inside};
 use bevy::{
     asset::RenderAssetUsages,
     camera::primitives::Aabb,
@@ -34,12 +35,26 @@ pub struct VoxelView {
     /// ブロック → そのブロックが地表に開けた穴の列
     holes_by_block: BTreeMap<Key, BTreeSet<[i16; 2]>>,
     pub holes: BTreeSet<[i16; 2]>,
+    /// 覆工で囲んだ区間。内側へ出っぱった岩は、覆工の裏に隠れるものとして描かない
+    lined: std::sync::Arc<Vec<Sta>>,
 }
 
 impl VoxelView {
+    pub fn line_with(&mut self, l: std::sync::Arc<Vec<Sta>>) {
+        let near = |l: &[Sta], k: &Key| l.iter().any(|s| touches(s, *k));
+        let list: Vec<Key> = self.entities.keys().copied().filter(|k| near(&l, k) || near(&self.lined, k)).collect();
+        self.pending.extend(list);
+        self.lined = l;
+    }
     pub fn is_idle(&self) -> bool {
         self.pending.is_empty()
     }
+}
+
+/// 覆工のこの点が、ブロックに届くか。
+fn touches(s: &Sta, k: Key) -> bool {
+    let c = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * 8.0 + 4.0;
+    ((s.p + Vec3::Y * 2.7) - c).abs().max_element() < 4.0 + 4.5
 }
 
 /// このブロックのせいで、地表をボクセルで描く必要がある列（8m四方）。
@@ -113,9 +128,11 @@ pub fn update_voxels(
     let fresh = *epoch != sim.epoch;
     if fresh {
         *epoch = sim.epoch;
+        let lined = view.lined.clone();
         for e in std::mem::take(view).entities.into_values() {
             commands.entity(e).despawn();
         }
+        view.lined = lined;
         mask.0.clear();
     }
     let dirty_tiles = std::mem::take(&mut sim.dirty_tiles_for_voxels);
@@ -167,9 +184,18 @@ pub fn update_voxels(
     });
     list.truncate(if fresh { 600 } else { PER_FRAME });
     let holes = &view.holes;
+    let lined = &view.lined;
     let built = ComputeTaskPool::get().scope(|s| {
         for k in &list {
-            s.spawn(async move { (*k, Field::read(w, *k, holes.contains(&[k[0], k[2]])).map(|f| f.mesh())) });
+            s.spawn(async move {
+                let mut m = Field::read(w, *k, holes.contains(&[k[0], k[2]])).map(|f| f.mesh());
+                let near: Vec<Sta> = lined.iter().copied().filter(|s| touches(s, *k)).collect();
+                if let Some(m) = m.as_mut().filter(|_| !near.is_empty()) {
+                    let hide: Vec<bool> = m.pos.iter().map(|p| inside(&near, Vec3::from_array(*p))).collect();
+                    m.index = m.index.as_chunks::<3>().0.iter().filter(|t| !t.iter().any(|i| hide[*i as usize])).flatten().copied().collect();
+                }
+                (*k, m)
+            });
         }
     });
     for (k, m) in built {

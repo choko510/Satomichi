@@ -111,16 +111,17 @@ impl Trees {
             }
         }
     }
-    /// 点 `p` のまわり `r` m に幹がある、立っている木。
-    pub fn near(&self, p: Vec2, r: f32) -> impl Iterator<Item = (u32, &Trunk)> {
+    /// 足元が `p` のものから `r` m のところに幹がある、立っている木。坑内からは、真上の山の木に当たらない。
+    pub fn near(&self, p: Vec3, r: f32) -> impl Iterator<Item = (u32, &Trunk)> {
         let n = (self.tiles.len() as f32).sqrt() as i32;
+        let (y, p) = (p.y, p.xz());
         let c = |v: f32| ((v / 8.0).floor() as i32).clamp(0, n - 1);
         let (x0, x1, z0, z1) = (c(p.x - r), c(p.x + r), c(p.y - r), c(p.y + r));
         (z0..=z1)
             .flat_map(move |z| (x0..=x1).map(move |x| (z * n + x) as usize))
             .flat_map(|k| self.tiles.get(k).into_iter().flatten())
             .map(|i| (*i, &self.list[*i as usize]))
-            .filter(move |(_, t)| t.up && t.r > 0.0 && t.at.distance_squared(p) < (r + t.r).powi(2))
+            .filter(move |(_, t)| t.up && t.r > 0.0 && (-2.5..8.0).contains(&(y - t.base as f32 / METER as f32)) && t.at.distance_squared(p) < (r + t.r).powi(2))
     }
     /// 重機が押し倒す。
     pub fn push_over(&mut self, i: u32, dir: Vec2) {
@@ -206,6 +207,11 @@ impl Sim {
                 }
             })
             .collect();
+        let yard = feature_point(s.feat.yard);
+        for (_, at, yaw, half) in crate::yard::SOLID {
+            let p = yard + Vec3::new(at[0], 0.0, at[1]);
+            s.solids.push(Solid { at: p.with_y(s.surface(p.x, p.z) + half[1]), yaw, half: Vec3::from_array(half) });
+        }
         s.trees = Trees::new(&s.feat.trees, &s.base);
         s.trees.refresh(&s.world.terrain, true);
         s
@@ -274,17 +280,22 @@ impl Sim {
 
     /// 工事を始める前の、地表の高さ（m）。
     pub fn base_height(&self, x: f32, z: f32) -> f32 {
-        self.base.height_clamped((x * 4.0) as i32, (z * 4.0) as i32) as f32 / METER as f32
+        smooth_height(&self.base, x, z)
     }
 
     /// 地表の高さ（m）。坑内は見ない。
     pub fn surface(&self, x: f32, z: f32) -> f32 {
-        let (u, v) = (x * 4.0, z * 4.0);
-        let (i, j) = (u.floor() as i32, v.floor() as i32);
-        let (a, b) = (u - u.floor(), v - v.floor());
-        let g = |i: i32, j: i32| self.world.terrain.height_clamped(i, j) as f32 / METER as f32;
-        (g(i, j) * (1.0 - a) + g(i + 1, j) * a) * (1.0 - b) + (g(i, j + 1) * (1.0 - a) + g(i + 1, j + 1) * a) * b
+        smooth_height(&self.world.terrain, x, z)
     }
+}
+
+/// マスの間をつないだ高さ（m）。
+fn smooth_height(t: &sim_core::Terrain, x: f32, z: f32) -> f32 {
+    let (u, v) = (x * 4.0, z * 4.0);
+    let (i, j) = (u.floor() as i32, v.floor() as i32);
+    let (a, b) = (u - u.floor(), v - v.floor());
+    let g = |i: i32, j: i32| t.height_clamped(i, j) as f32 / METER as f32;
+    (g(i, j) * (1.0 - a) + g(i + 1, j) * a) * (1.0 - b) + (g(i, j + 1) * (1.0 - a) + g(i + 1, j + 1) * a) * b
 }
 
 /// m → 命令の座標（g単位）。

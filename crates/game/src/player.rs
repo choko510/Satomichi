@@ -219,7 +219,7 @@ impl Placed {
     /// 盛土の出口が伸びる長さの半分（m）
     const REACH: f32 = 7.5;
     /// 出口は、仕上げたい高さよりこれだけ上に置く（m）
-    const OVER: f32 = 2.2;
+    const OVER: f32 = 3.6;
     /// 今の出口。盛土の側は、下が積もるにつれて先へ伸びる。
     pub fn outlet_now(&self) -> Vec3 {
         self.outlets[self.outlet] + if self.outlet == 0 { self.swing * self.gone } else { Vec3::ZERO }
@@ -325,7 +325,7 @@ fn read_input(
 
 impl Fly {
     /// 今いる所を見下ろす、後ろの空から始める。
-    fn above(sim: &Sim, now: Transform) -> Self {
+    pub fn above(sim: &Sim, now: Transform) -> Self {
         let f = now.forward().with_y(0.0).normalize_or(Vec3::NEG_Z);
         let at = now.translation;
         let mut pos = at - f * 38.0;
@@ -334,6 +334,11 @@ impl Fly {
         pos.y = (at.y + 42.0).max(sim.surface(q.x, q.z) + 30.0);
         let d = at - pos;
         Self { pos, vel: Vec3::ZERO, yaw: f32::atan2(-f.x, -f.z), pitch: d.y.atan2(d.xz().length()) }
+    }
+    /// `at` に浮かんで `to` を見る。
+    pub fn toward(at: Vec3, to: Vec3) -> Self {
+        let d = to - at;
+        Self { pos: at, vel: Vec3::ZERO, yaw: f32::atan2(-d.x, -d.z), pitch: d.y.atan2(d.xz().length()) }
     }
     pub fn view(&self) -> Transform {
         Transform::from_translation(self.pos).with_rotation(Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0))
@@ -445,7 +450,7 @@ fn stuck(sim: &Sim, p: Vec3) -> bool {
     let dirs = [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y, Vec2::splat(0.7), Vec2::splat(-0.7), Vec2::new(0.7, -0.7), Vec2::new(-0.7, 0.7)];
     [0.75, 1.25, 1.75].iter().any(|y| dirs.iter().any(|d| sim.world.solid(to_g(p + Vec3::new(d.x * R, *y, d.y * R)))))
         || sim.solids.iter().any(|s| s.hits(p + Vec3::Y, R))
-        || sim.trees.near(p.xz(), R).next().is_some()
+        || sim.trees.near(p, R).next().is_some()
 }
 
 /// 目の位置と、見ている先を求める。
@@ -636,8 +641,11 @@ fn tick(
         if at != Vec3::ZERO && sim.world.conveyor.outlet != Some(to_g(at)) {
             sim.push(placed.by, 200, EditKind::Outlet { at: to_g(at) });
         }
-        // 出口の真下が道の高さまで積もったら、少し先へ伸ばす。縮むことはない
-        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick.is_multiple_of(20) && sim.surface(at.x, at.z) > at.y - Placed::OVER {
+        // 道の幅いっぱいが道の高さまで積もったら、少し先へ伸ばす。縮むことはない。
+        // 真下の高さだけで決めると、とがった山のまま進んでしまい、あとで崩れて道が低くなる
+        let side = placed.swing.cross(Vec3::Y);
+        let full = |sim: &Sim| [-2.8, 0.0, 2.8].iter().all(|k| { let q = at + side * *k; sim.surface(q.x, q.z) > at.y - Placed::OVER + 0.1 });
+        if placed.outlet == 0 && !placed.told && at != Vec3::ZERO && sim.world.tick.is_multiple_of(20) && full(&sim) {
             if placed.gone < Placed::REACH * 2.0 {
                 placed.gone += 0.5;
             } else {

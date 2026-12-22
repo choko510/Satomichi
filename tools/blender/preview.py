@@ -36,7 +36,9 @@ l = bpy.data.objects.new("sun", bpy.data.lights.new("sun", "SUN")); l.data.energ
 w = bpy.data.worlds.get("sm_world") or bpy.data.worlds.new("sm_world"); s.world = w; w.use_nodes = True
 bg = next((n for n in w.node_tree.nodes if n.type == "BACKGROUND"), None)
 if bg: bg.inputs[0].default_value = (0.55, 0.65, 0.8, 1); bg.inputs[1].default_value = 0.7
-s.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in [e.identifier for e in s.render.bl_rna.properties["engine"].enum_items] else s.render.engine
+if bpy.app.background:  # 画面なしのときは、画面の仕組みを使わない Cycles で少しだけ計算する
+    s.render.engine = "CYCLES"; s.cycles.device = "CPU"; s.cycles.samples = 16; s.cycles.use_denoising = True; s.render.threads_mode = "FIXED"; s.render.threads = 5
+else: s.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in [e.identifier for e in s.render.bl_rna.properties["engine"].enum_items] else s.render.engine
 s.render.resolution_x, s.render.resolution_y = int(opts.get("w", 1500)), int(opts.get("h", 850)); s.render.filepath = os.path.abspath(ARGS[0]); s.view_settings.view_transform = "AgX"
 bpy.ops.render.render(write_still=True)
 finish(home)

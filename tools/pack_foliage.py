@@ -13,7 +13,7 @@ def blur(x, r):
 
 def pack(n):
     for k in ("color", "normal"):
-        im = np.asarray(Image.open(os.path.join(S, f"{n}_{k}.png")).convert("RGBA")).astype(np.float32) / 255
+        im = np.asarray(Image.open(os.path.join(S, f"{n}_{k}.png")).convert("RGBA").resize((1024, 1024), Image.LANCZOS)).astype(np.float32) / 255
         a = im[..., 3:]; c = im[..., :3]; c = np.where(a > 0.02, c, 0); w = (a > 0.3).astype(np.float32); acc = c * w; tot = w.copy(); out = c * w; have = w.copy()
         for r in (2, 6, 18, 60, 200):
             bc, bw = blur(acc, r), blur(tot, r); f = np.where(bw > 1e-4, bc / np.maximum(bw, 1e-4), 0); new = (have < 0.5) & (bw > 1e-4); out = np.where(new, f, out); have = np.maximum(have, new.astype(np.float32))
@@ -21,5 +21,5 @@ def pack(n):
         else: Image.fromarray((np.where(have > 0.5, out, (0.5, 0.5, 1)) * 255 + 0.5).astype(np.uint8)).save(os.path.join(D, f"{n}_normal.jpg"), quality=90)
 
 if __name__ == "__main__":
-    names = sys.argv[1:] or ["cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades"]
-    with Pool(5) as p: p.map(pack, names)
+    names = sys.argv[1:] or sorted(f[:-10] for f in os.listdir(S) if f.endswith("_color.png"))
+    with Pool(3) as p: p.map(pack, names)

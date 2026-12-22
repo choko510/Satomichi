@@ -32,8 +32,10 @@ pub const LAYERS: [&str; 18] = [
     "japanese_stone_wall",    // 17 石垣
 ];
 /// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
-pub const FOLIAGE: [&str; 10] =
-    ["cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades"];
+pub const FOLIAGE: [&str; 23] = [
+    "cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades", "maple", "pine",
+    "bamboo", "herb", "susuki", "imp_cedar_old", "imp_hinoki", "imp_konara", "imp_maple", "imp_pine", "imp_bamboo", "top_cedar", "top_broad",
+];
 const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
 const VERSION: u32 = 6;

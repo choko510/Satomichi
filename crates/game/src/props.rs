@@ -1,6 +1,6 @@
 //! モデルの読み込みと、里に置くもの（家、電柱、ガードレールなど）。
 
-use crate::ground::{GroundLook, GroundMaterials, Uploads};
+use crate::ground::{GroundLook, GroundMaterials, Uploads, VOL, VOL_STEP};
 use crate::sim::Sim;
 use crate::sky::{Sky, sun_direction};
 use bevy::{
@@ -135,7 +135,7 @@ impl Models {
     }
 }
 
-const FILES: [&str; 8] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props"];
+const FILES: [&str; 9] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site"];
 
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);
@@ -284,7 +284,7 @@ fn send_info(
     let Some(info) = info else { return };
     let dusk = 1.0 - crate::cavelight::smooth(0.0, 0.16, sun_direction(sky.hour).y);
     let o = look.vol_origin;
-    let v = [o.x, o.y, o.z, look.sky_lux, dusk * life.map_or(0.35, |l| l.life), look.rain, 0.0, 0.0];
+    let v = [o.x, o.y, o.z, look.sky_lux, dusk * life.map_or(0.35, |l| l.life), look.rain, VOL[0] as f32 * VOL_STEP, VOL[1] as f32 * VOL_STEP];
     if *last != v {
         *last = v;
         up.push(&info.0, [0; 3], [2, 1, 1], 32, v.iter().flat_map(|f| f.to_le_bytes()).collect());
@@ -337,13 +337,7 @@ fn village(
         }
     };
     let main = road(0);
-    // 本道の谷側にガードレール、山側に電柱
-    walk(&main, 4.0, 3.35, &mut |_, p, d| {
-        let y = sim.surface(p.x, p.z);
-        if (p.z - 252.0).abs() > 9.0 && (p.y - y).abs() < 1.0 {
-            models.spawn(&mut commands, "guardrail", Transform::from_xyz(p.x, y, p.z).looking_to(Vec3::new(d.z, 0.0, -d.x), Vec3::Y));
-        }
-    });
+    // 山側に電柱
     let mut poles: Vec<Vec<Transform>> = Vec::new();
     for (i, side) in [(0, -5.2), (2, -4.4)] {
         let mut row = Vec::new();

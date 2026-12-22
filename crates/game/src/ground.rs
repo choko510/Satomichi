@@ -31,8 +31,12 @@ const LOD0: f32 = 16.0;
 /// 坑内の光の格子。
 pub const VOL: [u32; 3] = [96, 40, 96];
 pub const VOL_STEP: f32 = 0.75;
+/// 白線の表の、1マスの大きさ（バイト）
+pub const LINES: u32 = 8;
 /// 遊ぶ範囲の外で、木を1本ずつ植える幅（m）。その先は山肌の模様で表す。
 pub const OUTER: f32 = 400.0;
+/// その外側で、まばらで大きい板の木を植える幅（m）。稜線に木の形が出る
+pub const FAR: f32 = 950.0;
 
 pub struct GroundPlugin;
 impl Plugin for GroundPlugin {
@@ -61,6 +65,8 @@ pub enum Mode {
     Voxel,
     /// 遠くの山
     Macro,
+    /// 覆工や法枠のコンクリート
+    Lining,
 }
 
 #[derive(ShaderType, Clone, Debug, Default)]
@@ -79,7 +85,7 @@ pub struct GroundExt {
     pub params: GroundParams,
     #[texture(101, sample_type = "float", filterable = false, visibility(vertex, fragment))]
     pub heights: Handle<Image>,
-    #[texture(102, sample_type = "u_int")]
+    #[texture(102, sample_type = "u_int", visibility(vertex, fragment))]
     pub cells: Handle<Image>,
     #[texture(103, dimension = "2d_array")]
     #[sampler(104)]
@@ -95,6 +101,12 @@ pub struct GroundExt {
     pub light: Handle<Image>,
     #[texture(110, sample_type = "u_int")]
     pub holes: Handle<Image>,
+    /// 道の白線を引くための表（works.rs の LineMap）
+    #[texture(111, sample_type = "float", filterable = false)]
+    pub lines: Handle<Image>,
+    /// 履帯の跡（tracks.rs）
+    #[texture(112, sample_type = "float", filterable = false)]
+    pub tracks: Handle<Image>,
     pub mode: Mode,
 }
 
@@ -130,6 +142,7 @@ impl MaterialExtension for GroundExt {
             Mode::Holed => &["HEIGHTMAP", "HOLED"],
             Mode::Voxel => &[],
             Mode::Macro => &["MACRO"],
+            Mode::Lining => &["LINING"],
         };
         for s in defs {
             d.vertex.shader_defs.push((*s).into());
@@ -147,6 +160,9 @@ pub struct GroundMaterials {
     pub holed: Handle<GroundMat>,
     pub voxel: Handle<GroundMat>,
     pub distant: Handle<GroundMat>,
+    pub lining: Handle<GroundMat>,
+    pub lines: Handle<Image>,
+    pub tracks: Handle<Image>,
     pub heights: Handle<Image>,
     pub cells: Handle<Image>,
     holes: Handle<Image>,
@@ -226,8 +242,14 @@ fn data_image(w: usize, h: usize, format: TextureFormat, data: Vec<u8>) -> Image
 /// 土の種類の代わりに使う番号。岩が見えているところ
 const ROCK: u8 = 8;
 
-fn cell_bytes(t: &sim_core::Terrain, i: usize) -> [u8; 4] {
+/// コンクリートを吹き付けた面。掘ったり土が積もったりして高さが変わると、ただの岩や土に戻る
+const FACED: u8 = 9;
+
+fn cell_bytes(t: &sim_core::Terrain, i: usize, faced: bool, base: &sim_core::Terrain) -> [u8; 4] {
     let m = t.meta[i];
+    if faced && (t.height(i) - base.height(i)).abs() < METER / 4 {
+        return [FACED, 70, 255, 0];
+    }
     // 土が 1cm に満たないところは岩に見せる
     let kind = if t.soil[i] < METER as u32 / 100 { ROCK } else { soil::kind_of(m) };
     [kind, soil::moisture_of(m), soil::compaction_of(m), soil::fresh_of(m)]
@@ -249,7 +271,8 @@ pub fn setup(
     let t = &sim.world.terrain;
     let n = t.size;
     let heights: Vec<u8> = (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect();
-    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i)).collect();
+    let faced = crate::works::facing(sim);
+    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i], &sim.base)).collect();
     let g = &sim.world.geology;
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
@@ -285,6 +308,8 @@ pub fn setup(
         layers: images.add(data_image(geology::LAYERS, 1, TextureFormat::R8Uint, g.layers.to_vec())),
         light: images.add(light),
         holes: images.add(data_image(blocks, blocks, TextureFormat::R8Uint, vec![0; blocks * blocks])),
+        lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, crate::works::LineMap::new(sim).all())),
+        tracks: images.add(data_image(n, n, TextureFormat::Rgba8Unorm, vec![0; n * n * 4])),
         mode: Mode::Height,
     };
     let mut mat = |mode: Mode| {
@@ -303,6 +328,9 @@ pub fn setup(
         holed: mat(Mode::Holed),
         voxel: mat(Mode::Voxel),
         distant: mat(Mode::Macro),
+        lining: mat(Mode::Lining),
+        lines: ext.lines.clone(),
+        tracks: ext.tracks.clone(),
         heights: ext.heights.clone(),
         cells: ext.cells.clone(),
         holes: ext.holes.clone(),
@@ -320,7 +348,7 @@ pub fn setup(
     ));
     commands.insert_resource(m);
     let tiles = t.tiles();
-    let mut view = Patches { tiles, range: vec![[0.0, 0.0]; tiles * tiles], ..default() };
+    let mut view = Patches { tiles, range: vec![[0.0, 0.0]; tiles * tiles], faced, ..default() };
     for z in 0..tiles {
         for x in 0..tiles {
             view.range[z * tiles + x] = tile_range(t, x, z);
@@ -397,7 +425,9 @@ fn macro_mesh(sim: &Sim) -> Mesh {
             let forest = 1.0 - flat;
             // 遊ぶ範囲からの距離（中なら負）
             let d = (wx.max(play - wx) - play).max(wz.max(play - wz) - play);
-            let up = forest * ((d - (OUTER - 30.0)) / 60.0).clamp(0.0, 1.0) * 13.0;
+            // 板の木がまばらなところは、すき間が透けないように、梢の下まで持ち上げる
+            let ramp = |a: f32| ((d - (a - 30.0)) / 60.0).clamp(0.0, 1.0);
+            let up = forest * (ramp(OUTER) * 6.5 + ramp(FAR) * 7.0);
             let sink = if d <= 0.0 { 6.0 } else { 0.0 };
             pos.push([wx, c + up - sink, wz]);
             nor.push(g.to_array());
@@ -433,6 +463,8 @@ struct Patches {
     range: Vec<[f32; 2]>,
     shown: BTreeMap<(u8, u16, u16), (Entity, bool)>,
     holes: BTreeSet<[i16; 2]>,
+    /// コンクリートを吹き付けたマス
+    faced: Vec<bool>,
 }
 
 fn tile_range(t: &sim_core::Terrain, x: usize, z: usize) -> [f32; 2] {
@@ -481,7 +513,7 @@ fn upload_dirty(
                     for x in 0..TILE {
                         let i = (tz * TILE + z) * t.size + tx * TILE + x;
                         h.extend(height_m(t, i).to_le_bytes());
-                        c.extend(cell_bytes(t, i));
+                        c.extend(cell_bytes(t, i, patches.faced[i], &sim.base));
                     }
                 }
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
@@ -577,7 +609,7 @@ fn update_params(look: Res<GroundLook>, mats: Option<Res<GroundMaterials>>, mut 
         return;
     }
     let Some(m) = mats else { return };
-    for h in [&m.height, &m.holed, &m.voxel, &m.distant] {
+    for h in [&m.height, &m.holed, &m.voxel, &m.distant, &m.lining] {
         if let Some(mut a) = assets.get_mut(h) {
             let p = &mut a.extension.params;
             p.strata.w = look.rain;

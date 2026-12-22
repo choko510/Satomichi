@@ -1,0 +1,839 @@
+//! 道の仕上げ：白線、トンネルの覆工と坑門、ガードレール、法枠。
+//! どれも見た目だけのもので、地形の計算には戻さない。
+
+use crate::ground::{GroundMaterials, LINES, Uploads, half};
+use crate::mission::{Mission, Stage};
+use crate::props::{Models, PropMat};
+use crate::sim::{Sim, feature_point};
+use crate::voxels::VoxelView;
+use bevy::{
+    asset::RenderAssetUsages,
+    mesh::{Indices, PrimitiveTopology},
+    prelude::*,
+};
+use sim_core::METER;
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+/// 覆工の内側の形（m）。側壁は縦、上は半円の馬蹄形。
+/// 坑門のモデル（tools/blender/props.py の `portal`）と同じ値にする。
+pub const WALL: f32 = 3.45;
+pub const SPRING: f32 = 2.1;
+/// 覆工の1区切りの長さ。型枠の長さと同じ
+const SPAN: f32 = 10.5;
+/// 土かぶりがこれだけあれば、覆工で囲む（m）
+const COVER: f32 = 6.2;
+/// ガードレールの支柱の間隔
+const POST: f32 = 2.0;
+
+pub struct WorksPlugin;
+impl Plugin for WorksPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Works>().add_systems(
+            Update,
+            (opened, rails, frames).chain().run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>).run_if(resource_exists::<GroundMaterials>),
+        );
+    }
+}
+
+/// 道の中心線の1点。
+#[derive(Clone, Copy, Debug)]
+pub struct Sta {
+    pub p: Vec3,
+    /// 進む向き（水平）
+    pub d: Vec3,
+    /// 舗装の半分の幅
+    pub half: f32,
+    /// 始まりからの距離
+    pub s: f32,
+    /// 山の中か
+    pub covered: bool,
+}
+impl Sta {
+    fn right(&self) -> Vec3 {
+        self.d.cross(Vec3::Y)
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Works {
+    /// 前に仕上げた世界の番号と、開通していたか
+    made: Option<(u32, bool)>,
+    parts: Vec<Entity>,
+    /// 開通した道
+    pub road: Vec<Sta>,
+    rails: Vec<Entity>,
+    rail_sig: Vec<bool>,
+    grid: Option<Grid>,
+    since: f32,
+}
+
+/// 形を足していく入れ物。
+#[derive(Default)]
+struct Shape {
+    pos: Vec<Vec3>,
+    nor: Vec<Vec3>,
+    uv: Vec<[f32; 2]>,
+    col: Vec<[f32; 4]>,
+    idx: Vec<u32>,
+}
+/// 断面を置く場所：位置、右、上、始まりからの距離。
+#[derive(Clone, Copy)]
+struct Frame(Vec3, Vec3, Vec3, f32);
+
+impl Shape {
+    /// 断面（右、上の座標）を道に沿って押し出す。面は、断面を進む向きの左側を向く（上を通るときは、左から右へ並べる）。
+    fn sweep(&mut self, path: &[Frame], cut: &[Vec2], col: [f32; 4]) {
+        let mut along = 0.0;
+        for w in cut.windows(2) {
+            let e = w[1] - w[0];
+            let l = e.length();
+            let n = Vec2::new(-e.y, e.x) / l.max(1e-6);
+            let base = self.pos.len() as u32;
+            for f in path {
+                for (q, v) in [(w[0], along), (w[1], along + l)] {
+                    self.pos.push(f.0 + f.1 * q.x + f.2 * q.y);
+                    self.nor.push((f.1 * n.x + f.2 * n.y).normalize());
+                    self.uv.push([f.3, v]);
+                    self.col.push(col);
+                }
+            }
+            self.strip(base, path.len());
+            along += l;
+        }
+    }
+    /// 丸い断面を、つなぎ目なくなめらかに押し出す。`nor` は断面の各点の法線。
+    fn smooth(&mut self, path: &[Frame], cut: &[(Vec2, Vec2, f32)], col: [f32; 4]) {
+        for w in cut.windows(2) {
+            let base = self.pos.len() as u32;
+            for f in path {
+                for (q, n, v) in w {
+                    self.pos.push(f.0 + f.1 * q.x + f.2 * q.y);
+                    self.nor.push((f.1 * n.x + f.2 * n.y).normalize());
+                    self.uv.push([f.3, *v]);
+                    self.col.push(col);
+                }
+            }
+            self.strip(base, path.len());
+        }
+    }
+    fn strip(&mut self, base: u32, n: usize) {
+        for k in 0..n.saturating_sub(1) as u32 {
+            let i = base + k * 2;
+            // 表の向きは法線に合わせる
+            let [a, b, c] = [i, i + 1, i + 2].map(|v| self.pos[v as usize]);
+            let up = (b - a).cross(c - a).dot(self.nor[i as usize]) > 0.0;
+            self.idx.extend(if up { [i, i + 1, i + 2, i + 1, i + 3, i + 2] } else { [i, i + 2, i + 1, i + 1, i + 2, i + 3] });
+        }
+    }
+    fn quad(&mut self, p: [Vec3; 4], n: Vec3, col: [f32; 4]) {
+        let b = self.pos.len() as u32;
+        self.pos.extend(p);
+        self.nor.extend([n; 4]);
+        let (x, y) = n.any_orthonormal_pair();
+        self.uv.extend(p.map(|q| [q.dot(x), q.dot(y)]));
+        self.col.extend([col; 4]);
+        let up = (p[1] - p[0]).cross(p[2] - p[0]).dot(n) > 0.0;
+        self.idx.extend(if up { [b, b + 1, b + 2, b, b + 2, b + 3] } else { [b, b + 2, b + 1, b, b + 3, b + 2] });
+    }
+    fn block(&mut self, c: Vec3, x: Vec3, y: Vec3, z: Vec3, col: [f32; 4]) {
+        for (a, b, n) in [(x, y, z), (y, z, x), (z, x, y)] {
+            for s in [1.0, -1.0] {
+                let o = c + n * s;
+                self.quad([o - a - b, o + a - b, o + a + b, o - a + b], n.normalize() * s, col);
+            }
+        }
+    }
+    fn mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+}
+
+// ---- 白線 ----
+
+/// 白線の描き方。
+#[derive(Clone, Copy)]
+enum Paint {
+    None = 0,
+    /// 外側線だけ
+    Edge = 1,
+    /// 外側線と、破線の中央線
+    Dash = 2,
+    /// 外側線と、はみ出し禁止の黄色い中央線
+    Solid = 3,
+}
+
+/// 道からの横の距離などを、マスごとに書いた表。シェーダーはこれを読んで線を引く。
+/// 1マス：横の距離、進んだ距離、幅と描き方、すり減り
+pub struct LineMap {
+    n: usize,
+    data: Vec<[f32; 4]>,
+}
+impl LineMap {
+    /// はじめからある道の線。
+    pub fn new(sim: &Sim) -> Self {
+        let n = sim.world.terrain.size;
+        let mut m = Self { n, data: vec![[0.0; 4]; n * n] };
+        for (i, r) in sim.feat.roads.iter().enumerate() {
+            let paint = [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None][i.min(3)];
+            let half = r.half as f32 / 1024.0;
+            let mut s = 0.0;
+            let pts: Vec<Vec3> = r.points.iter().map(|p| feature_point(*p)).collect();
+            for w in pts.windows(2) {
+                m.stroke(w[0], w[1], s, half, paint, 0.62);
+                s += (w[1] - w[0]).with_y(0.0).length();
+            }
+        }
+        m
+    }
+    /// 1区間を書く。すでにある道と重なるところは、中の線を引かず、口を開ける。
+    fn stroke(&mut self, a: Vec3, b: Vec3, s: f32, half: f32, paint: Paint, wear: f32) -> [usize; 4] {
+        let (a, b) = (a.xz(), b.xz());
+        let l = (b - a).length().max(1e-3);
+        let d = (b - a) / l;
+        let r = half + 0.8;
+        let lo = ((a.min(b) - r) * 4.0).max(Vec2::ZERO);
+        let hi = ((a.max(b) + r) * 4.0).min(Vec2::splat(self.n as f32 - 1.0));
+        if lo.cmpgt(hi).any() {
+            return [0; 4];
+        }
+        let range = [lo.x as usize, lo.y as usize, hi.x as usize, hi.y as usize];
+        for z in range[1]..=range[3] {
+            for x in range[0]..=range[2] {
+                let q = Vec2::new(x as f32, z as f32) / 4.0 - a;
+                let t = q.dot(d);
+                if t < -0.6 || t > l + 0.6 {
+                    continue;
+                }
+                let lat = -d.y * q.x + d.x * q.y;
+                if lat.abs() > r {
+                    continue;
+                }
+                let c = &mut self.data[z * self.n + x];
+                let old = (c[2] / 16.0).floor();
+                let new = [lat, s + t, half + paint as u32 as f32 * 16.0, wear];
+                // 同じ道の続き：より近い区間で上書きする
+                if old == 0.0 || (c[1] - new[1]).abs() < 4.0 {
+                    if old == 0.0 || lat.abs() < c[0].abs() {
+                        *c = new;
+                    }
+                } else if c[0].abs() > (c[2] - old * 16.0) - 0.75 && lat.abs() < half - 0.1 {
+                    // 別の道の縁：交差点なので、線を切る
+                    *c = [0.0; 4];
+                }
+            }
+        }
+        range
+    }
+    pub fn bytes(&self, r: [usize; 4]) -> Vec<u8> {
+        (r[1]..=r[3])
+            .flat_map(|z| &self.data[z * self.n + r[0]..=z * self.n + r[2]])
+            .flat_map(|c| c.iter().flat_map(|v| half(*v).to_le_bytes()))
+            .collect()
+    }
+    pub fn all(&self) -> Vec<u8> {
+        self.bytes([0, 0, self.n - 1, self.n - 1])
+    }
+}
+
+/// 開通した道の中心線。舗装の真ん中を通り、角のないなめらかな線にする。
+fn centre(sim: &Sim, route: &[Vec3]) -> Vec<Sta> {
+    if route.len() < 8 {
+        return vec![];
+    }
+    let mut p = even(route);
+    // 舗装の幅の真ん中へ寄せる
+    let mut width = vec![2.75; p.len()];
+    let paved = |q: Vec3| {
+        let t = &sim.world.terrain;
+        let (x, z) = ((q.x * 4.0).round() as i32, (q.z * 4.0).round() as i32);
+        t.inside(x, z) && sim.world.paved.get(&(t.idx(x, z) as u32)).is_some_and(|h| (*h as f32 / METER as f32 - q.y).abs() < 0.8)
+    };
+    for turn in 0..2 {
+        let old = p.clone();
+        for i in 1..p.len() - 1 {
+            let r = (old[i + 1] - old[i - 1]).with_y(0.0).normalize_or(Vec3::X).cross(Vec3::Y);
+            let reach = |s: f32| (0..24).map(|k| k as f32 * 0.25).take_while(|v| paved(old[i] + r * *v * s)).last().unwrap_or(0.0);
+            let (a, b) = (reach(1.0), reach(-1.0));
+            if a + b > 2.5 {
+                p[i] = old[i] + r * (a - b).clamp(-3.0, 3.0) * 0.5;
+                if turn == 1 {
+                    width[i] = ((a + b) * 0.5 + 0.1).clamp(1.9, 2.9);
+                }
+            }
+        }
+        for _ in 0..24 {
+            relax(&mut p);
+        }
+        p = p.into_iter().map(|q| q.with_y(sim.ground(q + Vec3::Y * 0.8))).collect();
+    }
+    let n = p.len();
+    for _ in 0..12 {
+        let y: Vec<f32> = p.iter().map(|q| q.y).collect();
+        let w = width.clone();
+        for i in 1..n - 1 {
+            p[i].y = (y[i - 1] + y[i] * 2.0 + y[i + 1]) / 4.0;
+            width[i] = (w[i - 1] + w[i] * 2.0 + w[i + 1]) / 4.0;
+        }
+    }
+    let mut s = 0.0;
+    let mut road: Vec<Sta> = (0..n)
+        .map(|i| {
+            if i > 0 {
+                s += (p[i] - p[i - 1]).with_y(0.0).length();
+            }
+            Sta {
+                p: p[i],
+                d: (p[(i + 1).min(n - 1)] - p[i.saturating_sub(1)]).with_y(0.0).normalize_or(Vec3::X),
+                half: width[i],
+                s,
+                covered: sim.surface(p[i].x, p[i].z) > p[i].y + COVER,
+            }
+        })
+        .collect();
+    // 坑門の壁が斜面に埋もれないところまで、覆工を外へ張り出させる（明かり巻き）
+    let buried = |s: &Sta| [-4.2, 0.0, 4.2].iter().any(|k| { let q = s.p + s.right() * *k; sim.surface(q.x, q.z) > s.p.y + 2.6 });
+    let was: Vec<bool> = road.iter().map(|s| s.covered).collect();
+    for i in 1..n {
+        for (from, step) in [(i, -1i32), (i - 1, 1)] {
+            let next = (from as i32 + step) as usize;
+            if !was[from] || was[next] {
+                continue;
+            }
+            for k in 1..=8 {
+                let j = from as i32 + step * k;
+                if j < 1 || j as usize >= n - 1 || was[j as usize] {
+                    break;
+                }
+                road[j as usize].covered = true;
+                if !buried(&road[j as usize]) {
+                    break;
+                }
+            }
+        }
+    }
+    road
+}
+
+fn relax(p: &mut [Vec3]) {
+    let o = p.to_vec();
+    for i in 1..p.len() - 1 {
+        p[i] = (o[i - 1] + o[i] * 2.0 + o[i + 1]) / 4.0;
+    }
+}
+
+/// 折れ線を、およそ 1m ごとの点に直す。
+fn even(line: &[Vec3]) -> Vec<Vec3> {
+    let mut p = line.to_vec();
+    for _ in 0..12 {
+        relax(&mut p);
+    }
+    let mut out = vec![p[0]];
+    for q in &p[1..] {
+        loop {
+            let a = out[out.len() - 1];
+            let l = (*q - a).with_y(0.0).length();
+            if l < 1.0 {
+                break;
+            }
+            out.push(a.lerp(*q, 1.0 / l));
+        }
+    }
+    out
+}
+
+// ---- 開通したときの仕上げ ----
+
+#[allow(clippy::too_many_arguments)]
+fn opened(
+    mut commands: Commands,
+    mut works: ResMut<Works>,
+    sim: Res<Sim>,
+    m: Res<Mission>,
+    models: Res<Models>,
+    ground: Res<GroundMaterials>,
+    mut view: ResMut<VoxelView>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut up: ResMut<Uploads>,
+) {
+    let open = m.stage >= Stage::Bus;
+    if works.made == Some((sim.epoch, open)) {
+        return;
+    }
+    let first = works.made.is_none();
+    works.made = Some((sim.epoch, open));
+    works.rail_sig.clear();
+    for e in works.parts.drain(..) {
+        commands.entity(e).despawn();
+    }
+    works.road = if open { centre(&sim, &m.route) } else { vec![] };
+    let road = works.road.clone();
+    let mut map = LineMap::new(&sim);
+    for w in road.windows(2) {
+        let paint = if w[0].covered { Paint::Solid } else { Paint::Dash };
+        map.stroke(w[0].p, w[1].p, w[0].s, w[0].half, paint, 1.0);
+    }
+    if !first || open {
+        let n = map.n as u32;
+        up.push(&ground.lines, [0; 3], [n, n, 1], n * LINES, map.all());
+    }
+    // 山の中の区間ごとに、覆工と坑門を付ける
+    let mut lined: Vec<Sta> = Vec::new();
+    let mut i = 0;
+    while i < road.len() {
+        let n = road[i..].iter().take_while(|s| s.covered).count();
+        if n >= 8 {
+            lined.extend(&road[i..i + n]);
+            works.parts.extend(tunnel(&mut commands, &road[i..i + n], &models, &ground, &mut meshes));
+        }
+        i += n.max(1);
+    }
+    view.line_with(Arc::new(lined));
+}
+
+/// 覆工の断面。左の下から天井を通って右の下まで：位置、内向きの法線、端からの長さ。
+fn horseshoe() -> Vec<(Vec2, Vec2, f32)> {
+    const N: usize = 22;
+    let mut v = vec![(Vec2::new(-WALL, -0.2), Vec2::X, -0.2), (Vec2::new(-WALL, SPRING), Vec2::X, SPRING)];
+    for k in 1..N {
+        let a = PI - PI * k as f32 / N as f32;
+        let n = Vec2::new(a.cos(), a.sin());
+        v.push((Vec2::new(0.0, SPRING) + n * WALL, -n, SPRING + WALL * (PI - a)));
+    }
+    v.extend([(Vec2::new(WALL, SPRING), -Vec2::X, SPRING + WALL * PI), (Vec2::new(WALL, -0.2), -Vec2::X, SPRING * 2.0 + WALL * PI + 0.2)]);
+    v
+}
+
+/// 点が覆工の内側にあるか。
+pub fn inside(line: &[Sta], p: Vec3) -> bool {
+    line.iter().any(|s| {
+        let v = p - s.p;
+        if v.dot(s.d).abs() > 0.65 {
+            return false;
+        }
+        let (x, y) = (v.dot(s.right()).abs(), v.y);
+        y > if x < s.half - 0.5 { 0.3 } else if x < s.half - 0.1 { 0.07 } else { -0.35 } && if y < SPRING { x < WALL } else { Vec2::new(x, y - SPRING).length() < WALL }
+    })
+}
+
+fn tunnel(c: &mut Commands, line: &[Sta], models: &Models, ground: &GroundMaterials, meshes: &mut Assets<Mesh>) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let frame = |s: &Sta| Frame(s.p, s.right(), Vec3::Y, s.s);
+    // 坑門の壁の中まで、両端を少し延ばす
+    let mut path: Vec<Frame> = line.iter().map(frame).collect();
+    let edge: Vec<f32> = line.iter().map(|s| s.half - 0.45).collect();
+    let edge = |s: f32| edge[((s - line[0].s).round().max(0.0) as usize).min(edge.len() - 1)];
+    let (a, b) = (line[0], line[line.len() - 1]);
+    path.insert(0, Frame(a.p - a.d * 0.5, a.right(), Vec3::Y, a.s - 0.5));
+    path.push(Frame(b.p + b.d * 0.5, b.right(), Vec3::Y, b.s + 0.5));
+    let cut = horseshoe();
+    for part in path.chunks(SPAN as usize) {
+        // 隣の区切りの最初の点まで描いて、つなげる
+        let k = part.as_ptr_range().end as usize;
+        let i = (k - path.as_ptr() as usize) / std::mem::size_of::<Frame>();
+        let mut part = part.to_vec();
+        part.extend(path.get(i));
+        if part.len() < 2 {
+            continue;
+        }
+        let mut s = Shape::default();
+        s.smooth(&part, &cut, [0.0, 0.0, 0.0, 1.0]);
+        // 外側。山から張り出したところで見える
+        let r = WALL + 0.45;
+        let mut shell = vec![Vec2::new(-r, -0.6)];
+        shell.extend((0..=12).map(|k| Vec2::from_angle(PI * (1.0 - k as f32 / 12.0)) * r + Vec2::Y * SPRING));
+        shell.push(Vec2::new(r, -0.6));
+        s.sweep(&part, &shell, [1.0, 0.0, 0.0, 1.0]);
+        // 路面の下に通す床。舗装の端と段の間のすき間をふさぎ、側溝の底になる
+        s.sweep(&part, &[Vec2::new(-2.84, -0.05), Vec2::new(2.84, -0.05)], [0.5, 0.0, 0.0, 1.0]);
+        // 両わきの監査廊（段）と、その上の配水管
+        for k in [-1.0, 1.0] {
+            let c: Vec<Vec2> = [(WALL + 0.05, 0.26), (2.86, 0.26), (2.82, 0.22), (2.82, -0.3)].map(|(x, y)| Vec2::new(x * k, y)).to_vec();
+            let c = if k > 0.0 { c.into_iter().rev().collect() } else { c };
+            s.sweep(&part, &c, [0.5, 0.0, 0.0, 1.0]);
+        }
+        // 側溝のふた。舗装のふちに少しかぶせる
+        for k in [-1.0, 1.0] {
+            let lid: Vec<Frame> = part.iter().map(|f| Frame(f.0 + f.1 * k * edge(f.3), f.1, f.2, f.3)).collect();
+            let c = [Vec2::new(0.0, -0.1), Vec2::new(0.0, 0.045), Vec2::new(0.02, 0.06), Vec2::new(1.1, 0.06)].map(|v| Vec2::new(v.x * k, v.y)).to_vec();
+            let c = if k > 0.0 { c } else { c.into_iter().rev().collect() };
+            s.sweep(&lid, &c, [0.5, 0.0, 0.0, 1.0]);
+        }
+        out.push(c.spawn((Mesh3d(meshes.add(s.mesh())), MeshMaterial3d(ground.lining.clone()), Transform::default())).id());
+    }
+    // 照明。左右を交互に、およそ 9m おき
+    let mut side = 1.0;
+    for s in line.iter().skip(4).step_by(9) {
+        let a = PI / 2.0 - side * 0.44;
+        let n = s.right() * a.cos() + Vec3::Y * a.sin();
+        let at = s.p + Vec3::Y * SPRING + n * (WALL - 0.02);
+        let e = models.spawn(c, "tunnel_lamp", Transform::from_translation(at).looking_to(s.d, n));
+        c.entity(e).with_child((
+            SpotLight {
+                intensity: 62_000.0,
+                color: Color::srgb(1.0, 0.95, 0.86),
+                range: 24.0,
+                radius: 0.2,
+                inner_angle: 0.7,
+                outer_angle: 1.35,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, -0.3, 0.0).looking_to(Vec3::NEG_Y, Vec3::Z),
+        ));
+        out.push(e);
+        side = -side;
+    }
+    for (s, d) in [(a, -a.d), (b, b.d)] {
+        out.push(models.spawn(c, "portal", Transform::from_translation(s.p + d * 0.35).looking_to(d, Vec3::Y)));
+    }
+    out
+}
+
+// ---- ガードレール ----
+
+/// ガードレールを立てる線。向きは道の側が左。
+fn rail_lines(sim: &Sim, road: &[Sta]) -> Vec<Vec<Vec3>> {
+    let mut out: Vec<Vec<Vec3>> = Vec::new();
+    let mut run: Vec<Vec3> = Vec::new();
+    let mut put = |ok: bool, p: Vec3| {
+        if ok {
+            run.push(p);
+        } else if !run.is_empty() {
+            out.push(std::mem::take(&mut run));
+        }
+    };
+    // 本道の谷側
+    let main: Vec<Vec3> = even(&sim.feat.roads[0].points.iter().map(|p| feature_point(*p)).collect::<Vec<_>>());
+    let edge = sim.world.terrain.size as f32 / 4.0 - 3.0;
+    for i in 1..main.len() - 1 {
+        let d = (main[i + 1] - main[i - 1]).with_y(0.0).normalize();
+        let p = main[i] - d.cross(Vec3::Y) * -3.3;
+        let on = p.x > 3.0 && p.z > 3.0 && p.x < edge && p.z < edge && (p.z - 252.0).abs() > 9.0;
+        put(on && (sim.surface(p.x, p.z) - main[i].y).abs() < 0.6, p);
+    }
+    put(false, Vec3::ZERO);
+    // 新しい道の、外側が落ち込んでいるところ
+    for k in [1.0, -1.0] {
+        for s in road {
+            let r = s.right() * k;
+            let (p, q) = (s.p + r * (s.half + 0.5), s.p + r * (s.half + 3.6));
+            let deep = !s.covered && sim.surface(q.x, q.z) < s.p.y - 1.1;
+            put(deep && (sim.surface(p.x, p.z) - s.p.y).abs() < 0.6, p);
+        }
+        put(false, Vec3::ZERO);
+    }
+    out.retain(|l| l.len() >= 6);
+    out
+}
+
+fn rails(
+    mut commands: Commands,
+    mut works: ResMut<Works>,
+    sim: Res<Sim>,
+    models: Res<Models>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<PropMat>>,
+    time: Res<Time>,
+    mut white: Local<Option<Handle<PropMat>>>,
+) {
+    works.since += time.delta_secs();
+    if works.since < 1.0 && !works.rail_sig.is_empty() {
+        return;
+    }
+    works.since = 0.0;
+    let lines = rail_lines(&sim, &works.road);
+    // 足元の土が大きく動いたところだけ、外れる。並びが同じなら作り直さない
+    let sig: Vec<bool> = lines.iter().flat_map(|l| l.iter().map(|_| true).chain([false])).chain([true]).collect();
+    if sig == works.rail_sig {
+        return;
+    }
+    works.rail_sig = sig;
+    for e in works.rails.drain(..) {
+        commands.entity(e).despawn();
+    }
+    let white = white.get_or_insert_with(|| models.tinted("guardpost", Color::srgb(0.84, 0.85, 0.83), &mut mats)).clone();
+    /// 波形の板の断面（道の側への出っぱり、高さ）
+    const W: [(f32, f32); 10] =
+        [(0.012, 0.525), (0.03, 0.53), (0.075, 0.575), (0.075, 0.625), (0.02, 0.672), (0.02, 0.713), (0.075, 0.76), (0.075, 0.81), (0.03, 0.855), (0.012, 0.86)];
+    for l in &lines {
+        let middle = l.iter().fold(Vec3::ZERO, |a, b| a + *b) / l.len() as f32;
+        // 道の側（左右どちらか）は、近い道の中心の方向で決める
+        let near = works.road.iter().map(|s| s.p).chain(sim.feat.roads[0].points.iter().map(|p| feature_point(*p))).min_by(|a, b| a.distance(l[l.len() / 2]).total_cmp(&b.distance(l[l.len() / 2]))).unwrap_or(middle);
+        let k = l.len() / 2;
+        let inner = if (l[k] - l[k - 1]).cross(Vec3::Y).dot(near - l[k]) > 0.0 { 1.0 } else { -1.0 };
+        // 高さは地面をならした線。1スパンずつ段になるのを防ぐ
+        let mut p: Vec<Vec3> = l.iter().map(|q| q.with_y(sim.surface(q.x, q.z))).collect();
+        for _ in 0..10 {
+            relax(&mut p);
+        }
+        // 端は、外へ丸めて引っ込める（袖）
+        let bend = |p: &[Vec3], a: usize, b: usize| {
+            let d = (p[a] - p[b]).normalize();
+            let r = d.cross(Vec3::Y).normalize() * if a == 0 { 1.0 } else { -1.0 } * inner;
+            [0.4f32, 0.8, 1.15, 1.35].map(|t| p[a] + d * (t * 2.0).sin() * 0.5 + r * (1.0 - (t * 2.0).cos()) * 0.22)
+        };
+        let (head, tail) = (bend(&p, 0, 1), bend(&p, p.len() - 1, p.len() - 2));
+        let posts: Vec<usize> = (0..p.len()).step_by(POST as usize).collect();
+        for i in &posts {
+            let d = (p[(i + 1).min(p.len() - 1)] - p[i.saturating_sub(1)]).with_y(0.0).normalize();
+            let r = d.cross(Vec3::Y) * inner;
+            let e = models.spawn(&mut commands, if i % 20 == 0 { "guardpost_eye" } else { "guardpost" }, Transform::from_translation(p[*i]).looking_to(r, Vec3::Y));
+            works.rails.push(e);
+        }
+        let mut whole: Vec<Vec3> = head.into_iter().rev().collect();
+        whole.extend(&p);
+        whole.extend(tail);
+        let n = whole.len();
+        let mut s = 0.0;
+        let path: Vec<Frame> = (0..n)
+            .map(|i| {
+                let d = (whole[(i + 1).min(n - 1)] - whole[i.saturating_sub(1)]).normalize();
+                s += if i > 0 { whole[i].distance(whole[i - 1]) } else { 0.0 };
+                let r = d.cross(Vec3::Y).normalize() * inner;
+                Frame(whole[i], r, r.cross(d).normalize() * if r.cross(d).y < 0.0 { -1.0 } else { 1.0 }, s)
+            })
+            .collect();
+        for part in path.chunks(40) {
+            let i = (part.as_ptr() as usize - path.as_ptr() as usize) / std::mem::size_of::<Frame>() + part.len();
+            let mut part = part.to_vec();
+            part.extend(path.get(i));
+            if part.len() < 2 {
+                continue;
+            }
+            let mut m = Shape::default();
+            let cut: Vec<Vec2> = W.iter().map(|q| Vec2::new(q.0, q.1)).collect();
+            let back: Vec<Vec2> = W.iter().rev().map(|q| Vec2::new(q.0 - 0.008, q.1)).collect();
+            m.sweep(&part, &back, [0.75, 0.0, 0.0, 1.0]);
+            m.sweep(&part, &cut, [1.0, 0.0, 0.0, 1.0]);
+            works.rails.push(commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(white.clone()), Transform::default())).id());
+        }
+    }
+}
+
+// ---- 法枠 ----
+
+/// 置き場を囲む線の長さ（m）
+const YARD_RIM: f32 = 14.0 * 2.0 + FAN * 2.0 + 16.0;
+/// 角の扇の長さ（m）
+const FAN: f32 = 9.0;
+
+/// 置き場を囲む線の上の、`u` m のところ。位置と、斜面へ向かう向き。
+fn yard_ray(yard: Vec3, u: f32) -> (Vec2, Vec2) {
+    let (x0, x1, z0, z1) = (yard.x - 2.0, yard.x + 12.0, yard.z - 6.0, yard.z + 10.0);
+    let fan = |t: f32| Vec2::from_angle(t * PI / 2.0);
+    let mut u = u;
+    if u < x1 - x0 {
+        return (Vec2::new(x0 + u, z0), Vec2::NEG_Y);
+    }
+    u -= x1 - x0;
+    if u < FAN {
+        return (Vec2::new(x1, z0), fan(u / FAN - 1.0));
+    }
+    u -= FAN;
+    if u < z1 - z0 {
+        return (Vec2::new(x1, z0 + u), Vec2::X);
+    }
+    u -= z1 - z0;
+    if u < FAN {
+        return (Vec2::new(x1, z1), fan(u / FAN));
+    }
+    (Vec2::new(x1 - (u - FAN), z1), Vec2::Y)
+}
+
+/// コンクリートを吹き付けて固めた切土のマス。坑口のまわりも、枠の中も含む。見た目だけに使う。
+pub fn facing(sim: &Sim) -> Vec<bool> {
+    const STEP: f32 = 0.2;
+    let n = sim.world.terrain.size;
+    let mut out = vec![false; n * n];
+    let yard = feature_point(sim.feat.yard);
+    let trunk = |p: Vec3| sim.trees.near(p, 1.6).next().is_some();
+    let mut u = 0.0;
+    while u < YARD_RIM {
+        let (o, d) = yard_ray(yard, u);
+        u += 0.05;
+        let at = |k: usize| o + d * k as f32 * STEP;
+        let h: Vec<f32> = (0..180).map(|k| sim.base_height(at(k).x, at(k).y)).collect();
+        // 1.9m 進むうちに 1.2m 上がるところを切土とみなし、ゆるくなったら終わる
+        let (mut from, mut flat) = (None, 0);
+        for k in 0..h.len() - 10 {
+            if h[k] < yard.y + 0.15 {
+                continue;
+            }
+            // 木が立っているところから先は、手を付けていない山
+            let p = Vec3::new(at(k).x, h[k], at(k).y);
+            if h[k] > yard.y + 26.0 || flat > 10 || trunk(p) {
+                break;
+            }
+            match (k + 1..k + 10).find(|j| h[*j] >= h[k] + 1.2) {
+                Some(j) => {
+                    flat = 0;
+                    for i in from.map_or(k, |f: usize| f.max(k))..=j {
+                        let c = (at(i) * 4.0).round();
+                        for (x, z) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+                            let (x, z) = ((c.x + x) as usize, (c.y + z) as usize);
+                            if x < n && z < n {
+                                out[z * n + x] = true;
+                            }
+                        }
+                    }
+                    from = Some(k);
+                }
+                None if from.is_some() => flat += 1,
+                None => {}
+            }
+        }
+    }
+    out
+}
+
+/// 置き場を囲む切土の斜面に組む、コンクリートの格子。
+struct Grid {
+    beams: Vec<Beam>,
+    /// 枠の中に差した、水抜きの管（位置と、もとの地表の高さ）
+    pipes: Vec<(Frame, f32)>,
+    alive: Vec<bool>,
+    shown: Vec<Entity>,
+    since: f32,
+}
+struct Beam {
+    path: Vec<Frame>,
+    /// もとの地表の高さ
+    base: Vec<f32>,
+}
+
+impl Grid {
+    fn new(sim: &Sim) -> Self {
+        let yard = feature_point(sim.feat.yard);
+        let start = feature_point(sim.feat.start);
+        let goal = feature_point(sim.feat.goal);
+        let h = |x: f32, z: f32| sim.base_height(x, z);
+        let ray = |u: f32| yard_ray(yard, u);
+        let total = YARD_RIM;
+        // 高さ y の斜面の点。ゆるいところには組まない
+        let on = |u: f32, y: f32| -> Option<Vec3> {
+            let (o, d) = ray(u);
+            let find = |y: f32| {
+                let mut t = 0.0;
+                while t < 34.0 && h(o.x + d.x * t, o.y + d.y * t) < y {
+                    t += 0.25;
+                }
+                if t >= 34.0 || t == 0.0 {
+                    return None;
+                }
+                let (mut a, mut b) = (t - 0.25, t);
+                for _ in 0..7 {
+                    let m = (a + b) / 2.0;
+                    if h(o.x + d.x * m, o.y + d.y * m) < y { a = m } else { b = m }
+                }
+                Some(b)
+            };
+            let t = find(y)?;
+            let up = find(y + 1.2)?;
+            if up - t > 1.9 {
+                return None;
+            }
+            let p = Vec3::new(o.x + d.x * t, y, o.y + d.y * t);
+            // 掘り始めるところは空けておく
+            let line = start.lerp(goal, ((p.x - start.x) / (goal.x - start.x)).clamp(0.0, 1.0));
+            ((p.z - line.z).abs() > 7.5 || y > line.y + 10.0).then_some(p)
+        };
+        let normal = |p: Vec3| {
+            let g = |dx: f32, dz: f32| h(p.x + dx, p.z + dz);
+            Vec3::new(g(-0.8, 0.0) - g(0.8, 0.0), 1.6, g(0.0, -0.8) - g(0.0, 0.8)).normalize()
+        };
+        let mut beams = Vec::new();
+        let mut add = |pts: Vec<Option<Vec3>>| {
+            for run in pts.split(|p| p.is_none()).filter(|r| r.len() >= 3) {
+                let mut p: Vec<Vec3> = run.iter().flatten().copied().collect();
+                relax(&mut p);
+                let n = p.len();
+                // 1マスごとに分けておき、足元が崩れたところだけ外せるようにする
+                let frames: Vec<Frame> = (0..n)
+                    .map(|i| {
+                        let d = (p[(i + 1).min(n - 1)] - p[i.saturating_sub(1)]).normalize_or(Vec3::Y);
+                        let up = normal(p[i]);
+                        let r = d.cross(up).normalize_or(Vec3::X);
+                        Frame(p[i], r, r.cross(d).normalize(), i as f32 * 0.55)
+                    })
+                    .collect();
+                for k in (0..n - 1).step_by(4) {
+                    let path = frames[k..=(k + 4).min(n - 1)].to_vec();
+                    let base = path.iter().map(|f| h(f.0.x, f.0.z)).collect();
+                    beams.push(Beam { path, base });
+                }
+            }
+        };
+        const GAP: f32 = 2.2;
+        let (low, high) = (yard.y + 0.4, yard.y + 25.0);
+        for k in 0..((high - low) / GAP) as i32 {
+            let y = low + k as f32 * GAP;
+            add((0..(total / 0.55) as i32).map(|i| on(i as f32 * 0.55, y)).collect());
+        }
+        for i in 0..(total / GAP) as i32 {
+            add((0..((high - low) / 0.55) as i32).map(|k| on(i as f32 * GAP, low + k as f32 * 0.55)).collect());
+        }
+        // 枠1つおきに、真ん中より少し下へ水抜きの管を差す
+        let mut pipes = Vec::new();
+        for i in 0..(total / GAP) as i32 {
+            for k in (i % 2..((high - low) / GAP) as i32).step_by(2) {
+                if let Some(p) = on((i as f32 + 0.5) * GAP, low + (k as f32 + 0.4) * GAP) {
+                    let n = normal(p);
+                    let r = n.cross(Vec3::Y).normalize_or(Vec3::X);
+                    pipes.push((Frame(p, r, r.cross(n), 0.0), h(p.x, p.z)));
+                }
+            }
+        }
+        let n = beams.len();
+        Self { beams, pipes, alive: vec![false; n], shown: vec![], since: 9.0 }
+    }
+}
+
+fn frames(mut commands: Commands, mut works: ResMut<Works>, sim: Res<Sim>, ground: Res<GroundMaterials>, mut meshes: ResMut<Assets<Mesh>>, time: Res<Time>) {
+    let g = works.grid.get_or_insert_with(|| Grid::new(&sim));
+    g.since += time.delta_secs();
+    if g.since < 0.7 {
+        return;
+    }
+    g.since = 0.0;
+    let now: Vec<bool> = g.beams.iter().map(|b| b.path.iter().zip(&b.base).all(|(f, h)| (-0.6..0.4).contains(&(sim.surface(f.0.x, f.0.z) - h)))).collect();
+    if now == g.alive {
+        return;
+    }
+    g.alive = now;
+    for e in g.shown.drain(..) {
+        commands.entity(e).despawn();
+    }
+    // 見えない範囲を省けるよう、場所ごとにまとめる
+    let mut group: std::collections::BTreeMap<[i32; 3], Shape> = default();
+    let c = [1.0, 0.0, 0.0, 1.0];
+    for (b, _) in g.beams.iter().zip(&g.alive).filter(|(_, a)| **a) {
+        let p = b.path[0].0 / 12.0;
+        let s = group.entry([p.x as i32, p.y as i32, p.z as i32]).or_default();
+        s.sweep(&b.path, &[Vec2::new(-0.17, -0.5), Vec2::new(-0.17, 0.2), Vec2::new(-0.13, 0.24), Vec2::new(0.13, 0.24), Vec2::new(0.17, 0.2), Vec2::new(0.17, -0.5)], c);
+        // 両端の小口と、交わるところの止め金
+        for (f, k) in [(b.path[0], -1.0), (b.path[b.path.len() - 1], 1.0)] {
+            let d = f.1.cross(f.2) * -k;
+            let q = |x: f32, y: f32| f.0 + f.1 * x + f.2 * y;
+            s.quad([q(-0.17, -0.5), q(0.17, -0.5), q(0.17, 0.2), q(-0.17, 0.2)], d, c);
+        }
+        let f = b.path[0];
+        s.block(f.0 + f.2 * 0.26, f.1 * 0.1, f.2 * 0.04, f.1.cross(f.2) * 0.1, [0.75, 0.0, 0.0, 1.0]);
+    }
+    let ring: Vec<Vec2> = (0..=8).map(|k| Vec2::from_angle(-k as f32 * PI / 4.0) * 0.045).collect();
+    for (f, _) in g.pipes.iter().filter(|(f, h)| (sim.surface(f.0.x, f.0.z) - h).abs() < 0.3) {
+        let p = f.0 / 12.0;
+        let s = group.entry([p.x as i32, p.y as i32, p.z as i32]).or_default();
+        let n = f.2.cross(f.1);
+        s.sweep(&[Frame(f.0 - n * 0.2, f.1, f.2, 0.0), Frame(f.0 + n * 0.16, f.1, f.2, 0.36)], &ring, [0.75, 0.0, 0.0, 1.0]);
+    }
+    g.shown = group
+        .into_values()
+        .map(|s| commands.spawn((Mesh3d(meshes.add(s.mesh())), MeshMaterial3d(ground.lining.clone()), Transform::default())).id())
+        .collect();
+}

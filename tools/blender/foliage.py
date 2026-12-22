@@ -102,6 +102,87 @@ def blades(S, seed):
         for x0, x1, k in ((-1, -0.1, 1.0), (-0.1, 0.1, 1.35), (0.1, 1, 0.9)):
             c = tuple(a * (1 - t0) + b * t0 for a, b in zip((0.045, 0.075, 0.018), (0.12, 0.19, 0.045))); S.add([(0.25 + x0 * g(t0), t0, 0), (0.25 + x1 * g(t0), t0, 0), (0.25 + x1 * g(t1), t1, 0), (0.25 + x0 * g(t1), t1, 0)], jit([v * k for v in c], 0.05))
 
+def maple(S, seed):
+    """もみじ。細い枝に、5つに裂けた小さな葉が水平に重なる。"""
+    rnd.seed(seed); bark = (0.11, 0.06, 0.05)
+    def one(p, ang, L, col):
+        for k, l in ((-2, 0.5), (-1, 0.85), (0, 1.0), (1, 0.85), (2, 0.5)): leaf(S, p, ang + k * 0.62, L * l, L * 0.27, col, rnd.uniform(-0.4, 0.4), 0.12)
+    def branch(p, ang, Lb, r, depth):
+        n = max(3, int(Lb / 0.06)); pts = [Vector(p)]; a = ang
+        for i in range(n): a += rnd.uniform(-0.2, 0.2); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * Lb / n + Vector((0, 0, rnd.uniform(-0.012, 0.012))))
+        for i, (q, w) in enumerate(zip(pts, pts[1:])): stick(S, q, w, r * (1 - i / n * 0.7), r * (1 - (i + 1) / n * 0.7), jit(bark, 0.15))
+        if depth < 2:
+            for i in range(1, n):
+                for sg in (-1, 1):
+                    if rnd.random() < 0.7: branch(pts[i], a + sg * rnd.uniform(0.5, 1.0), Lb * rnd.uniform(0.32, 0.55) * (1 - 0.4 * i / n), r * 0.5, depth + 1)
+        if depth > 0:
+            for i in range(1, n + 1):
+                for sg in (-1, 1): q = pts[i] + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1))) * 0.012; one(q, a + sg * rnd.uniform(0.3, 1.1), rnd.uniform(0.045, 0.066), jit([v * rnd.uniform(0.75, 1.25) for v in (0.115, 0.165, 0.028)], 0.12))
+    branch((0, 0, 0), math.pi / 2, 0.62, 0.01, 0)
+
+def pine(S, seed):
+    """赤松。枝の先ごとに、長い針の葉が丸く束になる。"""
+    rnd.seed(seed); bark = (0.17, 0.085, 0.045)
+    def tuft(p, ang):
+        for i in range(120):
+            a = ang + rnd.gauss(0, 0.85); el = rnd.uniform(-0.9, 0.9); L = rnd.uniform(0.07, 0.115); q = Vector(p) - Vector((math.cos(ang), math.sin(ang), 0)) * rnd.uniform(0, 0.07); d = Vector((math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el))); s = d.cross(Vector((0, 0, 1))).normalized() * 0.0021
+            S.add([q - s, q + s, q + d * L + s * 0.3, q + d * L - s * 0.3], jit([v * rnd.uniform(0.7, 1.35) for v in (0.055, 0.105, 0.04)], 0.1))
+    def branch(p, ang, Lb, r, depth):
+        n = max(3, int(Lb / 0.07)); pts = [Vector(p)]; a = ang
+        for i in range(n): a += rnd.uniform(-0.25, 0.25); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * Lb / n)
+        for i, (q, w) in enumerate(zip(pts, pts[1:])): stick(S, q, w, r * (1 - i / n * 0.6), r * (1 - (i + 1) / n * 0.6), jit(bark, 0.2))
+        if depth < 2:
+            for i in range(1, n):
+                for sg in (-1, 1):
+                    if rnd.random() < 0.72: branch(pts[i], a + sg * rnd.uniform(0.5, 0.95), Lb * rnd.uniform(0.35, 0.5), r * 0.55, depth + 1)
+        tuft(pts[-1], a)
+        if depth: tuft(pts[len(pts) // 2], a)
+    branch((0, 0, 0), math.pi / 2, 0.62, 0.014, 0)
+
+def bamboo_leaf(S, seed):
+    """竹の小枝。細長い葉が、先から房になって垂れる。"""
+    rnd.seed(seed)
+    def twig(p, ang, L, r, depth):
+        n = 7; pts = [Vector(p)]; a = ang
+        for i in range(n): a += rnd.uniform(-0.12, 0.12); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * L / n)
+        for q, w in zip(pts, pts[1:]): stick(S, q, w, r, r * 0.8, (0.13, 0.17, 0.05))
+        if depth < 2:
+            for i in range(1, n):
+                sg = 1 if i % 2 else -1; twig(pts[i], a + sg * rnd.uniform(0.45, 0.8), L * rnd.uniform(0.4, 0.58), r * 0.6, depth + 1)
+        for i in range(2, n + 1):
+            for k in range(3 if i == n else 1): leaf(S, pts[i], a + (k - 1) * 0.42 + (rnd.choice((-1, 1)) * rnd.uniform(0.4, 0.8) if i < n else 0), rnd.uniform(0.085, 0.13), 0.0155, jit([v * rnd.uniform(0.75, 1.3) for v in (0.105, 0.17, 0.035)], 0.1), rnd.uniform(-0.7, 0.7), 0.2)
+    twig((0, 0, 0), math.pi / 2, 0.62, 0.006, 0)
+
+def herb(S, seed):
+    """どくだみ。ハート形の葉と、白い4枚の花びら（苞）。"""
+    rnd.seed(seed)
+    def heart(p, ang, L, col):
+        for sg in (-1, 1): leaf(S, p, ang + sg * 0.3, L, L * 0.62, col, rnd.uniform(-0.3, 0.3), 0.1)
+        leaf(S, p, ang, L * 1.12, L * 0.6, jit([v * 1.12 for v in col], 0.05), 0, 0.1)
+    for i in range(9):
+        x = rnd.uniform(-0.2, 0.2); top = Vector((x * 1.9, rnd.uniform(0.55, 0.9), rnd.uniform(-0.05, 0.05))); base = Vector((x * 0.3, 0, 0)); stick(S, base, top, 0.006, 0.004, (0.1, 0.075, 0.03))
+        for k in range(5):
+            t = 0.3 + k * 0.17; heart(base.lerp(top, t), math.pi / 2 + (1 if k % 2 else -1) * rnd.uniform(0.7, 1.3), rnd.uniform(0.1, 0.155), jit((0.05, 0.105, 0.03), 0.15))
+        if i % 2 == 0:
+            c = top + Vector((0, 0.03, 0.05))
+            for k in range(4): leaf(S, c, k * math.pi / 2 + 0.4, 0.052, 0.042, (0.62, 0.62, 0.55), 0, 0.05)
+            stick(S, c + Vector((0, 0, 0.01)), c + Vector((0, 0.03, 0.04)), 0.008, 0.005, (0.4, 0.38, 0.08))
+
+def susuki(S, seed):
+    """すすき。左半分は細い葉、右半分は銀色の穂。"""
+    rnd.seed(seed)
+    for i in range(5):
+        x = -0.27 + rnd.uniform(-0.03, 0.03); a = math.pi / 2 + rnd.uniform(-0.14, 0.14); p = Vector((x, 0, i * 0.01)); w = 0.013
+        for k in range(24):
+            t = k / 24; a += 0.02 * (1 if i % 2 else -1) * t * 1.6; q = p + Vector((math.cos(a), math.sin(a), 0)) * 0.96 / 24; s = Vector((-math.sin(a), math.cos(a), 0)) * w * (1 - t ** 3); c = tuple(u * (1 - t) + v * t for u, v in zip((0.06, 0.105, 0.03), (0.2, 0.2, 0.075)))
+            S.add([p - s, p + s, q + s, q - s], jit(c, 0.05)); S.add([p - s * 0.12 + Vector((0, 0, .002)), p + s * 0.12 + Vector((0, 0, .002)), q + s * 0.12 + Vector((0, 0, .002)), q - s * 0.12 + Vector((0, 0, .002))], (0.3, 0.33, 0.17)); p = q
+    stick(S, (0.25, 0, 0), (0.25, 0.6, 0), 0.006, 0.004, (0.22, 0.2, 0.08))
+    for i in range(17):
+        a = math.pi / 2 + rnd.uniform(-0.42, 0.42) + (i / 17 - 0.5) * 0.5; p = Vector((0.25, 0.56 + i * 0.006, rnd.uniform(-0.03, 0.03))); L = rnd.uniform(0.24, 0.38); drift = rnd.uniform(0.0, 0.035)
+        for k in range(26):
+            q = p + Vector((math.cos(a), math.sin(a), 0)) * L / 26; a -= drift; stick(S, p, q, 0.0016, 0.0014, (0.36, 0.3, 0.19)); p = q
+            for h in range(4): b = a + rnd.choice((-1, 1)) * rnd.uniform(0.25, 0.8); l = rnd.uniform(0.014, 0.026); e = p + Vector((math.cos(b), math.sin(b), rnd.uniform(-0.5, 0.5))) * l; s = Vector((-math.sin(b), math.cos(b), 0)) * 0.0013; S.add([p - s, p + s, e + s, e - s], jit((0.5, 0.45, 0.34), 0.15))
+
 def nodes(kind):
     """kind: 色か法線。陰影を付けず、値をそのまま描く。"""
     m = bpy.data.materials.get("sm_bake_" + kind)
@@ -137,6 +218,7 @@ if __name__ == "__main__":
         "broad_a": lambda S: broad_branch(S, 5, (0.085, 0.15, 0.028), 0.052, 0.025, 1.0), "broad_b": lambda S: broad_branch(S, 17, (0.07, 0.125, 0.03), 0.044, 0.02, 1.1),
         "bush": lambda S: broad_branch(S, 23, (0.06, 0.12, 0.03), 0.058, 0.028, 1.0),
         "fern": lambda S: fern(S, 3), "blades": lambda S: blades(S, 4),
+        "maple": lambda S: maple(S, 31), "pine": lambda S: pine(S, 37), "bamboo": lambda S: bamboo_leaf(S, 41), "herb": lambda S: herb(S, 43), "susuki": lambda S: susuki(S, 47),
     }
     for n in ARGS or list(JOBS):
         sc = scene("foliage"); S = Soup(); JOBS[n](S); o = S.obj(n, sc)

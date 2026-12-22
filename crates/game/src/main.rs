@@ -21,12 +21,15 @@ mod sim;
 mod site;
 mod sky;
 mod textures;
+mod tracks;
 #[cfg(test)]
 mod tests;
 mod ui;
 mod voxels;
 mod warm;
 mod water;
+mod works;
+mod yard;
 
 use bevy::{
     prelude::*,
@@ -57,6 +60,8 @@ pub struct Args {
     pub bench: Option<Option<String>>,
     /// 画質（0〜2）。設定より優先する
     pub quality: Option<u8>,
+    /// 撮影や計測で、この保存ファイルの世界を使う
+    world: Option<String>,
 }
 impl Args {
     /// 人が遊ばない起動か
@@ -83,6 +88,7 @@ fn parse() -> Args {
             "--speed" => a.speed = value(i).and_then(|s| s.parse().ok()).unwrap_or(1.0),
             "--quality" => a.quality = value(i).and_then(|s| s.parse().ok()),
             "--record" => a.record = value(i),
+            "--world" => a.world = value(i),
             "--replay" => a.replay = value(i),
             "--bench" => a.bench = Some(value(i)),
             _ => {}
@@ -129,7 +135,7 @@ fn main() {
         ui::UiPlugin,
         screen::ScreenPlugin,
     ))
-    .add_plugins(warm::WarmPlugin);
+    .add_plugins((warm::WarmPlugin, works::WorksPlugin, yard::YardPlugin, tracks::TracksPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -164,7 +170,7 @@ fn begin(mut commands: Commands, args: Res<Args>) {
         let t = std::time::Instant::now();
         let (world, feat) = worldgen::generate(Config::default());
         info!("地形 {:.1}秒", t.elapsed().as_secs_f32());
-        let s = if a.staged() {
+        let s = if a.staged() && a.world.is_none() {
             demo::finished(world, feat, a.fresh)
         } else {
             let first = world.save();
@@ -179,7 +185,12 @@ fn begin(mut commands: Commands, args: Res<Args>) {
 
 /// `--load`：前の保存から始める。
 fn open_save(args: Res<Args>, mut all: save::Everything, mut say: MessageWriter<player::Notice>) {
-    if args.load && let Err(e) = all.load() {
+    let r = match &args.world {
+        Some(p) => all.load_from(std::path::Path::new(p)),
+        None if args.load => all.load(),
+        None => Ok(()),
+    };
+    if let Err(e) = r {
         warn!("読み込めません：{e}");
         say.write(player::Notice(format!("読み込めません：{e}")));
     }
@@ -204,7 +215,12 @@ fn ready(
     let mut players = vec![player::Player::new(0, at, yaw)];
     let mut fleet = machines::park(&s);
     let mut placed = Some(player::Placed::new(&s));
-    if args.staged() {
+    if args.staged() && args.world.is_some() {
+        // 保存した世界をそのまま眺める
+        *local = player::Local { auto: true, id: 99, ..default() };
+        ui.page = ui::Page::Play;
+        ui.hidden = true;
+    } else if args.staged() {
         commands.insert_resource(demo::stage(&s, &mut fleet));
         commands.insert_resource(demo::belt(&s));
         *local = player::Local { auto: true, id: 99, ..default() };

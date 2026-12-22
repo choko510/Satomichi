@@ -115,6 +115,30 @@ fn 見本の記録が最後まで一致する() {
         s.step();
     }
     assert_eq!(Some(s.world.checksum()), want, "計算が変わった。意図した変更なら tools/bot.sh dig 4 --record replays/tunnel.ron で作り直す");
+    if std::env::var("SHOW").is_ok() {
+        // 坑口の断面を、横2.5m刻みでなく1マスごとに描く（調べもの用）
+        for x in [209.0f32, 211.0, 213.0, 214.0, 216.0, 220.0] {
+            println!("x={x} 地表 {:.1}", s.surface(x, 253.9));
+            for y in (0..18).rev() {
+                let row: String = (0..40).map(|k| if s.world.solid(crate::sim::to_g(Vec3::new(x, 54.4 + y as f32 * 0.25, 249.0 + k as f32 * 0.25))) { '#' } else { '.' }).collect();
+                println!("{row}");
+            }
+        }
+    }
+    // 掘り抜いた坑道は、どの重機でも端から端まで走れる。まっすぐでも、横にずれたところから斜めに入っても
+    let (start, goal) = (feature_point(s.feat.start), feature_point(s.feat.goal));
+    let line = (goal - start).with_y(0.0).normalize();
+    let at = |m: f32, side: f32| start + line * m + line.cross(Vec3::Y) * side;
+    let far = (goal - start).dot(line);
+    let mut bad = Vec::new();
+    for kind in [Kind::Dozer, Kind::Shovel] {
+        for (from, to) in [((44.0, 0.0), far * 0.9), ((far * 0.9, 0.0), 44.0), ((40.0, 2.2), 75.0), ((40.0, -2.2), 75.0), ((42.0, 1.2), 75.0), ((42.0, -1.2), 75.0)] {
+            if let Err(e) = crate::machines::run_through(&mut s, kind, at(from.0, from.1), at(to, 0.0)) {
+                bad.push(format!("{} が {from:?} から {to} の途中で止まる：{e}", kind.name()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 #[test]
@@ -138,4 +162,16 @@ fn 置き場の重機は乗ってすぐ走り出せる() {
         let (gone, side) = crate::machines::drive_off(&mut sim, i);
         assert!(gone > 6.0 && side < 0.1, "{}：前へ {gone:.1}m、横へ {side:.1}m", all.0[i].kind.name());
     }
+}
+
+/// 地上では木に当たり、坑内では真上の木に当たらない。
+#[test]
+fn 坑内からは真上の木に当たらない() {
+    let sim = start();
+    let i = (0..sim.feat.trees.len()).find(|i| sim.trees.get(*i).r > 0.1 && sim.trees.get(*i).up).expect("木がある");
+    let at = sim.trees.get(i).at;
+    let y = sim.base_height(at.x, at.y);
+    let hits = |y: f32| sim.trees.near(Vec3::new(at.x, y, at.y), 0.3).any(|(k, _)| k as usize == i);
+    assert!(hits(y));
+    assert!(!hits(y - 8.0));
 }

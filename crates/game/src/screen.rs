@@ -13,7 +13,10 @@ use bevy::{
     light::{DirectionalLightShadowMap, VolumetricFog},
     pbr::{ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     prelude::*,
-    render::render_resource::{AsBindGroup, TextureFormat},
+    render::{
+        camera::MipBias,
+        render_resource::{AsBindGroup, TextureFormat},
+    },
     shader::ShaderRef,
     sprite_render::{Material2d, Material2dPlugin},
     window::PrimaryWindow,
@@ -103,7 +106,8 @@ fn fit(
     let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None));
     commands.insert_resource(DirectionalLightShadowMap { size: g.shadow });
     for (e, mut fog, mut ao) in &mut cams {
-        commands.entity(e).insert(RenderTarget::Image(image.clone().into()));
+        // 素材は、拡大したあとの細かさに合わせて読む。何コマも重ねてならすので、さらに少し細かくできる
+        commands.entity(e).insert((RenderTarget::Image(image.clone().into()), MipBias(s.log2() - 0.5)));
         fog.step_count = g.fog;
         ao.quality_level = g.ao;
     }

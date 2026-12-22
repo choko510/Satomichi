@@ -1,12 +1,12 @@
 #!/bin/sh
-# 下見の画像を4枚まとめる
-python - <<'P'
+# モデルの下見を続けて描き、縦に並べる。使い方: tools/preview.sh ファイル "only=a,b az=10" ["only=c"...]
+cd "$(dirname "$0")/.."; f=$1; shift; i=0
+for o in "$@"; do i=$((i+1)); rm -f shots/work/pv$i.png; sh tools/blender/run.sh preview.py shots/work/pv$i.png $f $o > shots/work/pv$i.txt 2>&1 || tail -3 shots/work/pv$i.txt; done
+python - $i <<'P'
+import sys, os
 from PIL import Image
-s=Image.new("RGB",(1125,1063))
-P=[(0,0,1125,638),(0,638,1125,425)]
-import os
-f=[Image.open(f"shots/work/v{i}.png").convert("RGB") for i in range(1,5) if os.path.exists(f"shots/work/v{i}.png")]
-s=Image.new("RGB",(1500,425*((len(f)+1)//2)))
-for i,m in enumerate(f): s.paste(m.resize((750,425),Image.LANCZOS),((i%2)*750,i//2*425))
-s.save("shots/work/v.jpg",quality=90)
+im = [Image.open(f"shots/work/pv{i}.png").convert("RGB") for i in range(1, int(sys.argv[1]) + 1) if os.path.exists(f"shots/work/pv{i}.png")]
+s = Image.new("RGB", (max(i.width for i in im), sum(i.height for i in im))); y = 0
+for i in im: s.paste(i, (0, y)); y += i.height
+s.save("shots/work/pv.jpg", quality=88)
 P

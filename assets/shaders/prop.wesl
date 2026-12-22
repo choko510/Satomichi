@@ -17,7 +17,7 @@ struct Prop {
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var light_vol: texture_3d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var vol_samp: sampler;
-// 0 = 光の格子の始まりと空の明るさ、1 = 窓の明かり、雨
+// 0 = 光の格子の始まりと空の明るさ、1 = 窓の明かり、雨、光の格子の幅と高さ
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var info: texture_2d<f32>;
 
 @fragment
@@ -27,10 +27,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let i1 = textureLoad(info, vec2(1, 0), 0);
     let p = in.world_position.xyz;
     let m = mesh_functions::get_world_from_local(in.instance_index);
-    // 動いても模様がすべらないよう、部品の座標で汚れを付ける
+    // 動いても模様がすべらないよう、部品の座標で汚れを付ける。描く順番の番号は、視点が動くたびに変わるので使わない
     let d = p - m[3].xyz;
-    let q = vec3(dot(d, m[0].xyz), dot(d, m[1].xyz), dot(d, m[2].xyz)) / dot(m[1].xyz, m[1].xyz) + f32(in.instance_index % 7u);
-    let vol_size = vec4(96.0, 40.0, 96.0, 1.0) * 0.75;
+    let q = vec3(dot(d, m[0].xyz), dot(d, m[1].xyz), dot(d, m[2].xyz)) / dot(m[1].xyz, m[1].xyz);
+    let vol_size = vec4(i1.z, i1.w, i1.z, 1.0);
     let up = saturate(pbr.world_normal.y);
     var c = vec4(1.0, 0.0, 0.0, 1.0);
 @if(VERTEX_COLORS) {
@@ -61,7 +61,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         base = vec4(base.rgb * mix(0.86, 1.1, n), 1.0);
     } else if (kind == 1u) {
         // 家ごとに、灯る窓と暗い窓がある
-        let id = fract(sin(dot(floor(q.xz * 0.6) + floor(m[3].xz), vec2(12.9898, 78.233))) * 43758.5);
+        let id = fract(sin(dot(floor(q.xz * 0.6 + 0.37) + floor(m[3].xz), vec2(12.9898, 78.233))) * 43758.5);
         let on = step(id, i1.x * 0.8);
         glow = vec3(1.0, 0.55, 0.22) * min(260.0, 2.6 / max(view.exposure, 1e-9)) * on * mix(0.6, 1.2, vnoise3(q * 1.7));
         pbr.material.reflectance = vec3(0.6);
@@ -70,6 +70,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     } else if (kind == 4u) {
         glow = vec3(1.0, 0.03, 0.01) * min(900.0, 4.0 / max(view.exposure, 1e-9));
     }
+    // 細かい凹凸が1画素より小さくなる遠くでは、その分だけ粗い面とみなす。屋根や手すりの光のちらつきを防ぐ
+    let dn = fwidth(pbr.N);
+    pbr.material.perceptual_roughness = sqrt(saturate(pbr.material.perceptual_roughness * pbr.material.perceptual_roughness + min(dot(dn, dn) * 0.7, 0.45)));
     let wet = i1.y * (1.0 - cave);
     pbr.material.perceptual_roughness = clamp(mix(pbr.material.perceptual_roughness, 0.18, wet * 0.7), 0.06, 1.0);
     base = vec4(base.rgb * (1.0 - wet * 0.3), base.a);

@@ -44,7 +44,7 @@ impl Plugin for FxPlugin {
     }
 }
 
-const BITS: usize = 700;
+const BITS: usize = 1500;
 const PUFFS: usize = 280;
 const LOAD: usize = 110;
 
@@ -105,6 +105,12 @@ impl Fx {
         let spin = self.ball() * 9.0;
         let life = 3.5 + self.r() * 4.0;
         self.bits[k] = Bit { pos, vel, rot, spin, size, life, rock, still: false };
+    }
+    /// 短い時間だけ転がる、細かい粒。
+    fn grain(&mut self, pos: Vec3, vel: Vec3, size: f32, rock: u8) {
+        self.bit(pos, vel, size, rock);
+        let k = (self.next + BITS - 1) % BITS;
+        self.bits[k].life = 0.9 + self.r() * 1.3;
     }
     fn puff(&mut self, pos: Vec3, vel: Vec3, size: f32, max: f32, alpha: f32, color: Vec3) {
         if self.puffs.len() < PUFFS {
@@ -179,6 +185,11 @@ fn emit(
     let steps = fx.owed as u32;
     fx.owed -= steps as f32;
     let color = |k: usize| Vec3::from(ROCK[k]).lerp(Vec3::splat(0.42), 0.35);
+    let soil_at = |p: Vec3| {
+        let t = &sim.world.terrain;
+        let at = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(t.size - 1);
+        sim_core::soil::kind_of(t.meta[at(p.z) * t.size + at(p.x)])
+    };
     let kind_at = |p: Vec3| sim.world.rock_at(crate::sim::to_g(p)) as u8;
     for _ in 0..steps {
         for m in &machines.0 {
@@ -205,6 +216,25 @@ fn emit(
                 let v = back * throw * (0.4 + fx.r()) + fx.ball() * throw * 0.7;
                 let size = 0.03 + fx.r() * fx.r() * 0.16;
                 fx.bit(p, v, size, if m.kind == Kind::Digger { rock } else { 4 });
+            }
+            // 押される土の前の斜面を、粒がころがり落ちる
+            if matches!(m.kind, Kind::Dozer | Kind::Shovel) {
+                let f = m.forward();
+                let (wide, count) = if m.kind == Kind::Dozer { (1.95, 8.0) } else { (0.5, 5.0) };
+                let mut n = count * amount;
+                while n > fx.r() {
+                    n -= 1.0;
+                    let at = c + f.cross(Vec3::Y) * (fx.r() * 2.0 - 1.0) * wide + f * fx.r() * 1.3;
+                    let y = sim.ground(at + Vec3::Y * 1.2);
+                    let kind = match soil_at(at) {
+                        3 => (fx.r() * 3.0) as u8 % 3,
+                        4 => 0,
+                        _ => 4,
+                    };
+                    let v = f * (m.speed.max(0.0) + 0.3 + fx.r() * 0.9) + fx.ball() * 0.5 + Vec3::Y * (0.3 + fx.r() * 0.7);
+                    let size = 0.03 + fx.r() * fx.r() * 0.12;
+                    fx.grain(at.with_y(y + 0.05), v, size, kind);
+                }
             }
             if fx.r() < n_puff * amount {
                 let p = c + fx.ball() * spread * 0.8;
@@ -251,10 +281,10 @@ fn emit(
             && let Some(end) = belt.end()
         {
             let dir = belt.end_dir();
-            for _ in 0..3 {
+            for _ in 0..6 {
                 let p = end + fx.ball() * Vec3::new(0.3, 0.12, 0.3) + dir * 0.2;
                 let v = dir * 1.7 + fx.ball() * 0.3;
-                let size = 0.05 + fx.r() * fx.r() * 0.22;
+                let size = 0.03 + fx.r() * fx.r() * 0.2;
                 let rock = (fx.r() * 4.0) as u8 % 4;
                 fx.bit(p, v, size, rock);
             }
@@ -358,8 +388,11 @@ fn bits(
             let g = sim.ground(b.pos + Vec3::Y * 0.4) + b.size * 0.3;
             if b.pos.y < g {
                 b.pos.y = g;
-                b.still = b.vel.length() < 0.8;
-                b.vel *= Vec3::new(0.45, -0.22, 0.45);
+                // 斜面では、低いほうへころがる
+                let h = |x: f32, z: f32| sim.ground(b.pos + Vec3::new(x, 0.4, z));
+                let down = Vec3::new(h(-0.25, 0.0) - h(0.25, 0.0), 0.0, h(0.0, -0.25) - h(0.0, 0.25)) * 2.0;
+                b.still = b.vel.length() < 0.8 && down.length() < 0.6;
+                b.vel = b.vel * Vec3::new(0.6, -0.22, 0.6) + down.clamp_length_max(1.0) * 0.5;
                 b.spin *= 0.4;
             }
         }

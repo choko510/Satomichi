@@ -282,7 +282,7 @@ impl Plugin for MissionPlugin {
             .add_systems(FixedPostUpdate, progress.run_if(resource_exists::<Sim>))
             .add_systems(
                 Update,
-                (flags, rings, bus, village_life).run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>),
+                (flags, bus, village_life).run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>),
             );
     }
 }
@@ -362,41 +362,6 @@ fn flags(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, mut done: L
             let q = p + Vec3::new(s * 1.5, 0.0, side);
             models.spawn(&mut commands, "stake", Transform::from_xyz(q.x, sim.surface(q.x, q.z), q.z));
         }
-    }
-}
-
-#[derive(Component)]
-struct Ring;
-
-/// 開通した坑口に、コンクリートの縁を付ける。
-fn rings(mut commands: Commands, m: Res<Mission>, sim: Res<Sim>, models: Res<Models>, old: Query<Entity, With<Ring>>) {
-    let want = if m.stage >= Stage::Bus { m.mouths.len().min(2) } else { 0 };
-    if old.iter().count() == want {
-        return;
-    }
-    for e in &old {
-        commands.entity(e).despawn();
-    }
-    if want == 0 {
-        return;
-    }
-    // 道筋が空から山に入る点と、山から空へ出る点に置く
-    let covered = |p: Vec3| sim.surface(p.x, p.z) > p.y + 3.0;
-    let mut n = 0;
-    for w in m.route.windows(7) {
-        let (a, b) = (covered(w[3]), covered(w[4]));
-        if a != b && n < want {
-            let (inner, outer) = if b { (w[6], w[0]) } else { (w[0], w[6]) };
-            let d = (outer - inner).with_y(0.0).normalize_or(Vec3::X);
-            let p = if b { w[4] } else { w[3] };
-            let t = Transform::from_translation(p.with_y(sim.ground(p + Vec3::Y))).looking_to(d, Vec3::Y);
-            let e = models.spawn(&mut commands, "portal_ring", t);
-            commands.entity(e).insert(Ring);
-            n += 1;
-        }
-    }
-    for _ in n..want {
-        commands.spawn((Ring, Transform::default(), Visibility::Hidden));
     }
 }
 
