@@ -133,3 +133,46 @@ pub fn finished(world: World, feat: sim_core::worldgen::Features, fresh: bool) -
     let _ = std::fs::write(path, s.world.save());
     s
 }
+
+/// 撮影用に、重機と作業灯を並べる。
+pub fn stage(sim: &Sim, fleet: &mut crate::machines::Machines) -> crate::player::Placed {
+    let l = Line::new(sim);
+    let d = l.dir();
+    let r = d.cross(Vec3::Y);
+    let yaw = f32::atan2(-d.x, -d.z);
+    let floor = |p: Vec3| p.with_y(sim.ground(p + Vec3::Y * 1.2));
+    let face = l.len() * 0.72;
+    for m in &mut fleet.0 {
+        m.driver = Some(100 + m.kind as u8);
+        match m.kind {
+            crate::machines::Kind::Digger => m.place(floor(l.at(face - 6.0)), yaw),
+            crate::machines::Kind::Shovel => m.place(floor(l.at(33.0) + r * 5.5), yaw + 0.5),
+            crate::machines::Kind::Dozer => m.place(floor(l.at(26.0) - r * 4.0), yaw + 2.9),
+            crate::machines::Kind::Paver => m.place(floor(l.at(36.0) - r * 8.0), yaw + 0.3),
+        }
+    }
+    let mut placed = crate::player::Placed::default();
+    let mut s = 56.0;
+    let mut side = 1.0;
+    while s < face - 8.0 {
+        placed.lamps.push((floor(l.at(s) + r * 2.7 * side), yaw + 0.25 * side));
+        s += 13.0;
+        side = -side;
+    }
+    placed
+}
+
+/// 撮影用の、コンベアの通り道。
+pub fn belt(sim: &Sim) -> crate::site::Belt {
+    let l = Line::new(sim);
+    let mut path = Vec::new();
+    let mut s = 20.0;
+    while s < l.len() * 0.72 - 10.0 {
+        let p = l.at(s);
+        path.push(p.with_y(sim.ground(p + Vec3::Y * 1.2)));
+        s += 3.0;
+    }
+    let mut b = crate::site::Belt::default();
+    b.path = path;
+    b
+}

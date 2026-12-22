@@ -338,6 +338,8 @@ fn kind_surface(kind: u32, t: Tri, fresh: f32) -> Surface {
 
 fn shotcrete(t: Tri) -> Surface {
     var s = sample_layer(12u, t, 1.9);
+    // 素材の黄みを抜いて、固まったばかりのセメントの灰色に寄せる
+    s.color = mix(s.color, vec3(dot(s.color, vec3(0.2126, 0.7152, 0.0722))) * vec3(1.0, 0.99, 0.95), 0.8);
     s.color *= mix(vec3(0.5, 0.51, 0.5), vec3(0.72, 0.72, 0.7), fbm3(t.p * 1.3));
     s.normal *= 1.5;
     return s;

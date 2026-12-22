@@ -5,10 +5,13 @@ mod cavelight;
 mod demo;
 mod foliage;
 mod ground;
+mod machines;
 mod mesher;
+mod player;
 mod props;
 mod shots;
 mod sim;
+mod site;
 mod sky;
 mod textures;
 mod voxels;
@@ -53,7 +56,7 @@ fn main() {
                 ..default()
             }),
     );
-    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin, props::PropsPlugin));
+    app.add_plugins((ground::GroundPlugin, voxels::VoxelPlugin, sky::SkyPlugin, foliage::FoliagePlugin, cavelight::CaveLightPlugin, water::WaterPlugin, props::PropsPlugin, machines::MachinesPlugin, player::PlayerPlugin, site::SitePlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -78,5 +81,16 @@ fn load(
         sky::camera_bundle(),
         Transform::from_xyz(150.0, 80.0, 220.0).looking_at(Vec3::new(240.0, 60.0, 255.0), Vec3::Y),
     ));
+    let at = sim::feature_point(s.feat.yard) + Vec3::new(-13.0, 0.0, 4.0);
+    let at = at.with_y(s.surface(at.x, at.z));
+    commands.insert_resource(player::Players(vec![player::Player::new(0, at, -std::f32::consts::FRAC_PI_2)]));
+    let mut fleet = machines::park(&s);
+    if args.shots.is_some() {
+        let placed = demo::stage(&s, &mut fleet);
+        commands.insert_resource(placed);
+        commands.insert_resource(demo::belt(&s));
+        commands.insert_resource(player::Local { auto: true, id: 99, ..default() });
+    }
+    commands.insert_resource(fleet);
     commands.insert_resource(s);
 }

@@ -1,0 +1,177 @@
+//! 工事現場に置くもの。作業灯と、自動で伸びるコンベア。
+
+use crate::machines::{Kind, Machines};
+use crate::player::Placed;
+use crate::props::Models;
+use crate::sim::{Sim, from_g};
+use bevy::prelude::*;
+
+pub struct SitePlugin;
+impl Plugin for SitePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Belt>()
+            .add_systems(FixedUpdate, trail.run_if(resource_exists::<Sim>))
+            .add_systems(Update, (lamps, near_shadows, belt).run_if(resource_exists::<Models>).run_if(resource_exists::<Sim>));
+    }
+}
+
+#[derive(Component)]
+struct WorkLamp;
+#[derive(Component)]
+struct WorkBeam;
+
+/// 影は重いので、カメラに近い作業灯だけに付ける。
+const SHADOWED: usize = 3;
+fn near_shadows(
+    cams: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
+    mut beams: Query<(&GlobalTransform, &mut SpotLight), With<WorkBeam>>,
+) {
+    let Some(eye) = cams.iter().next().map(|c| c.translation()) else { return };
+    let mut d: Vec<f32> = beams.iter().map(|(t, _)| t.translation().distance_squared(eye)).collect();
+    d.sort_by(f32::total_cmp);
+    let limit = d.get(SHADOWED - 1).copied().unwrap_or(f32::MAX).min(40.0 * 40.0);
+    for (t, mut l) in &mut beams {
+        let on = t.translation().distance_squared(eye) <= limit;
+        if l.shadow_maps_enabled != on {
+            l.shadow_maps_enabled = on;
+        }
+    }
+}
+
+/// 置いた作業灯の一覧と、画面の作業灯を合わせる。
+fn lamps(
+    mut commands: Commands,
+    placed: Res<Placed>,
+    models: Res<Models>,
+    old: Query<Entity, With<WorkLamp>>,
+) {
+    if !placed.is_changed() && !models.is_added() {
+        return;
+    }
+    for e in &old {
+        commands.entity(e).despawn();
+    }
+    let head = models.point("worklight", "lamp_0").translation;
+    for (p, yaw) in &placed.lamps {
+        let e = models.spawn(&mut commands, "worklight", Transform::from_translation(*p).with_rotation(Quat::from_rotation_y(*yaw)));
+        commands.entity(e).insert(WorkLamp).with_child((
+            WorkBeam,
+            SpotLight {
+                intensity: 420_000.0,
+                color: Color::srgb(1.0, 0.93, 0.8),
+                range: 45.0,
+                radius: 0.15,
+                inner_angle: 0.6,
+                outer_angle: 1.25,
+                shadow_maps_enabled: false,
+                shadow_depth_bias: 0.05,
+                shadow_normal_bias: 5.0,
+                shadow_map_near_z: 0.5,
+                ..default()
+            },
+            Transform::from_translation(head + Vec3::NEG_Z * 0.12).looking_to(Vec3::new(0.0, -0.1, -1.0), Vec3::Y),
+        ));
+    }
+}
+
+/// コンベアの通り道。掘削機が進んだ跡をたどる。
+#[derive(Resource, Default)]
+pub struct Belt {
+    pub path: Vec<Vec3>,
+    /// 描いたときの道と出口
+    drawn: (Vec<Vec3>, Option<[i32; 3]>),
+    parts: Vec<Entity>,
+    scroll: Vec<(Entity, Vec3, Vec3)>,
+    phase: f32,
+    lift: f32,
+}
+const PITCH: f32 = 3.0;
+
+fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>) {
+    let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger) else { return };
+    let tail = m.pose.at().transform_point(Vec3::new(0.0, 0.0, 4.3));
+    let tail = tail.with_y(sim.ground(tail + Vec3::Y * 1.0));
+    if sim.world.conveyor.outlet.is_none() {
+        belt.path.clear();
+        return;
+    }
+    // 戻ってきたら、その分だけ縮める
+    let n = belt.path.len();
+    if let Some(k) = belt.path.iter().take(n.saturating_sub(1)).position(|p| p.distance(tail) < PITCH * 0.8) {
+        belt.path.truncate(k + 1);
+        return;
+    }
+    match belt.path.last() {
+        None => belt.path.push(tail),
+        Some(p) if p.distance(tail) > PITCH * 8.0 => belt.path = vec![tail],
+        Some(p) if p.distance(tail) >= PITCH => belt.path.push(tail),
+        _ => {}
+    }
+}
+
+fn belt(
+    mut commands: Commands,
+    mut belt: ResMut<Belt>,
+    sim: Res<Sim>,
+    models: Res<Models>,
+    time: Res<Time>,
+    mut at: Query<&mut Transform>,
+) {
+    let belt = &mut *belt;
+    let outlet = sim.world.conveyor.outlet;
+    let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
+    belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);
+    belt.phase = (belt.phase + time.delta_secs() * 2.2 * belt.lift).rem_euclid(PITCH);
+    if belt.drawn.0 != belt.path || belt.drawn.1 != outlet {
+        belt.drawn = (belt.path.clone(), outlet);
+        for e in belt.parts.drain(..) {
+            commands.entity(e).despawn();
+        }
+        belt.scroll.clear();
+        if let (Some(o), false) = (outlet, belt.path.is_empty()) {
+            let end = from_g(o);
+            // 道の右端に寄せて置く
+            let mut line: Vec<Vec3> = Vec::new();
+            for (i, p) in belt.path.iter().enumerate() {
+                let a = belt.path[i.saturating_sub(1)];
+                let b = belt.path[(i + 1).min(belt.path.len() - 1)];
+                let d = (b - a).with_y(0.0).normalize_or_zero();
+                let q = *p + d.cross(Vec3::Y) * 2.35;
+                line.push(q.with_y(sim.ground(q + Vec3::Y * 1.2) + 1.0));
+            }
+            line.insert(0, end);
+            // 出口までの長い区間も、3m ずつに分ける
+            for w in line.windows(2) {
+                let n = (w[0].distance(w[1]) / PITCH).ceil().max(1.0);
+                for k in 0..n as usize {
+                    let a = w[0].lerp(w[1], k as f32 / n);
+                    let b = w[0].lerp(w[1], (k + 1) as f32 / n);
+                    if a.distance(b) < 0.05 {
+                        continue;
+                    }
+                    let mut t = Transform::from_translation((a + b) / 2.0).looking_to(a - b, Vec3::Y);
+                    t.scale.z = a.distance(b) / PITCH;
+                    t.translation -= t.up() * 1.0;
+                    belt.parts.push(models.spawn(&mut commands, "conveyor", t));
+                    let b2 = models.spawn(&mut commands, "conveyor_belt", t);
+                    belt.parts.push(b2);
+                    belt.scroll.push((b2, t.translation, t.forward().as_vec3()));
+                }
+            }
+            if let Some(next) = line.get(1) {
+                let d = (end - *next).with_y(0.0).normalize_or(Vec3::NEG_Z);
+                let mut t = Transform::from_translation(end).looking_to(d, Vec3::Y);
+                t.translation -= Vec3::Y * 1.0;
+                belt.parts.push(models.spawn(&mut commands, "conveyor_head", t));
+            }
+        }
+    }
+    let _ = (&belt.scroll, &mut at);
+}
+
+/// ベルトの上を流れる土の位置を求めるための、道の長さと進み。
+impl Belt {
+    pub fn moving(&self) -> f32 {
+        self.lift
+    }
+}

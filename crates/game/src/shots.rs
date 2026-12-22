@@ -51,10 +51,13 @@ fn views(sim: &Sim) -> Vec<View> {
     let d = l.dir();
     let r = d.cross(Vec3::Y);
     let v = |name, eye, look, hour, ev, mist| View { name, eye, look, hour, ev, mist };
+    let face = l.len() * 0.72;
     vec![
+        v("digger", l.at(face - 15.0) + Vec3::Y * 1.8 - r * 1.8, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
+        v("yard", l.at(20.0) + Vec3::Y * 2.4 + r * 6.0, l.at(33.0) + Vec3::Y * 1.2 - r * 1.0, 14.6, 0.0, 0.2),
         v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
         v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
-        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 9.0, 0.0, 0.3),
+        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 14.6, 0.0, 0.2),
         v("valley", g(60.0, 40.0, 60.0), Vec3::new(330.0, 40.0, 330.0), 7.2, 0.0, 0.5),
         v("rock", l.at(s + 14.0) + Vec3::Y * 1.6 + r * 1.0, l.at(s + 16.0) - r * 3.5 + Vec3::Y * 1.8, 9.0, 0.0, 0.0),
         v("forest", g(240.0, 330.0, 1.7), g(262.0, 345.0, 4.5), 9.5, 0.0, 0.4),

@@ -310,7 +310,7 @@ fn run(
 }
 
 /// 目の慣れ。見ている先の明るさに、ゆっくり露出を合わせる。
-fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLook>, sim: Option<Res<Sim>>, time: Res<Time<Real>>, mut cams: Query<(&GlobalTransform, &mut Exposure, &mut AtmosphereSettings), With<MainCamera>>) {
+fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLook>, sim: Option<Res<Sim>>, time: Res<Time<Real>>, spots: Query<(&GlobalTransform, &SpotLight, &InheritedVisibility)>, mut cams: Query<(&GlobalTransform, &mut Exposure, &mut AtmosphereSettings), With<MainCamera>>) {
     let Some(sim) = sim else { return };
     let sun_up = crate::sky::sun_direction(sky.hour).y;
     // 空の明るさ（lux）。日が沈むと急に暗くなる
@@ -321,15 +321,26 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
     let mut want = 0.0;
     let mut n = 0.0;
     for (t, ..) in &cams {
-        for (k, d) in [0.5, 3.0, 7.0, 13.0, 21.0].iter().enumerate() {
-            let p = t.translation() + t.forward() * *d;
-            if sim.world.solid(crate::sim::to_g(p)) && k > 0 {
-                break;
+        let eye = t.translation();
+        for (x, y) in [(0.0, 0.0), (-0.42, 0.0), (0.42, 0.0), (0.0, 0.24), (0.0, -0.24)] {
+            let d = (*t.forward() + *t.right() * x + *t.up() * y).normalize();
+            let hit = crate::machines::ray(&sim, eye, d, 26.0);
+            let end = hit.unwrap_or(eye + d * 26.0) - d * 0.5;
+            // 照明が当たっている面は、照り返しよりずっと明るい
+            let direct: f32 = if hit.is_none() { 0.0 } else {
+                spots.iter().filter(|(_, _, v)| v.get()).map(|(g, l, _)| {
+                    let v = end - g.translation();
+                    let r2 = v.length_squared().max(0.5);
+                    let c = v.normalize_or_zero().dot(*g.forward());
+                    l.intensity / 12.566 / r2 * smooth(l.outer_angle.cos(), l.inner_angle.cos(), c) * 0.7
+                }).sum()
+            };
+            for (p, w, add) in [(eye.lerp(end, 0.4), 0.6, 0.0), (end, 1.0, direct)] {
+                let l = cave.sample(p);
+                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w > 0.98 { 2.2 } else { 1.0 };
+                want += (lux.max(0.8) / 2.5).log2() * w;
+                n += w;
             }
-            let l = cave.sample(p);
-            let lux = (l.x + l.y + l.z) / 3.0 + l.w * day * if l.w > 0.98 { 2.2 } else { 1.0 };
-            want += (lux.max(0.8) / 2.5).log2();
-            n += 1.0;
         }
     }
     if n == 0.0 {

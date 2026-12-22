@@ -100,9 +100,16 @@ impl Models {
         }
         t
     }
-    /// 部品の、親に対する位置。
-    pub fn local(&self, model: &str, part: &str) -> Vec3 {
-        self.defs[model].iter().find(|p| p.name == part).map_or(Vec3::ZERO, |p| p.at.translation)
+    /// 部品から根の手前までの、名前と親に対する位置。
+    pub fn chain(&self, model: &str, part: &str) -> Vec<(&str, Transform)> {
+        let def = &self.defs[model];
+        let mut i = def.iter().position(|p| p.name == part);
+        let mut out = Vec::new();
+        while let Some(k) = i.filter(|k| *k > 0) {
+            out.push((def[k].name.as_str(), def[k].at));
+            i = def[k].parent;
+        }
+        out
     }
     pub fn names(&self, model: &str) -> impl Iterator<Item = &str> {
         self.defs[model].iter().map(|p| p.name.as_str())

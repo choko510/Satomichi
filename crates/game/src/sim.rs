@@ -23,7 +23,25 @@ pub struct Sim {
     /// 直前の計算にかかった時間（ミリ秒）
     pub step_ms: f32,
     pub paused: bool,
+    /// 建物など、通り抜けられない箱
+    pub solids: Vec<Solid>,
 }
+
+/// 向きのある箱。
+#[derive(Clone, Copy, Debug)]
+pub struct Solid {
+    pub at: Vec3,
+    pub yaw: f32,
+    pub half: Vec3,
+}
+impl Solid {
+    pub fn hits(&self, p: Vec3, r: f32) -> bool {
+        let q = Quat::from_rotation_y(-self.yaw) * (p - self.at);
+        q.x.abs() < self.half.x + r && q.z.abs() < self.half.z + r && q.y.abs() < self.half.y
+    }
+}
+
+const HOUSE: [[f32; 2]; 3] = [[5.3, 3.7], [4.2, 3.2], [3.5, 2.7]];
 
 /// 操作の記録。命令だけを残せば、同じ地形を作り直せる。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -62,7 +80,7 @@ impl Replay {
 
 impl Sim {
     pub fn new(world: World, feat: Features) -> Self {
-        Self {
+        let mut s = Self {
             world,
             feat,
             queue: Vec::new(),
@@ -74,7 +92,23 @@ impl Sim {
             changed_for_trees: Vec::new(),
             step_ms: 0.0,
             paused: false,
-        }
+            solids: Vec::new(),
+        };
+        s.solids = s
+            .feat
+            .houses
+            .iter()
+            .map(|h| {
+                let (x, z) = (h.x as f32 / METER_G as f32, h.z as f32 / METER_G as f32);
+                let [w, d] = HOUSE[h.kind as usize];
+                Solid {
+                    at: Vec3::new(x, s.surface(x, z) + 2.0, z),
+                    yaw: h.yaw as f32 / 256.0 * std::f32::consts::TAU,
+                    half: Vec3::new(w, 3.0, d),
+                }
+            })
+            .collect();
+        s
     }
 
     /// 命令を積む。次の刻みで実行される。
