@@ -21,6 +21,8 @@ mod sim;
 mod site;
 mod sky;
 mod textures;
+#[cfg(test)]
+mod tests;
 mod ui;
 mod voxels;
 mod water;

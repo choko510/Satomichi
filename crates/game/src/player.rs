@@ -217,16 +217,21 @@ pub struct Notice(pub String);
 pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Players>()
-            .init_resource::<Local>()
-            .init_resource::<Placed>()
-            .add_message::<Notice>()
-            .add_message::<Site>()
-            .insert_resource(Time::<Fixed>::from_hz(60.0))
+        steps(app);
+        app.init_resource::<Local>()
             .add_systems(PreUpdate, read_input.after(bevy::input::InputSystems).run_if(resource_exists::<Sim>))
-            .add_systems(FixedUpdate, (sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>))
             .add_systems(Update, (camera, cursor, grab).run_if(resource_exists::<Sim>));
     }
+}
+
+/// 地形の結果に関わる部分。60Hz の刻みだけで進み、画面や素材がなくても動く。
+pub fn steps(app: &mut App) {
+    app.init_resource::<Players>()
+        .init_resource::<Placed>()
+        .add_message::<Notice>()
+        .add_message::<Site>()
+        .insert_resource(Time::<Fixed>::from_hz(60.0))
+        .add_systems(FixedUpdate, (sense, walk, use_tool, drive, tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
