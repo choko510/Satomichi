@@ -37,6 +37,7 @@ enum Step {
     Hour(f32),
     Save,
     Load,
+    Restart,
     Shot(&'static str),
     /// 画面を開く（見た目の確認用）
     Page(crate::ui::Page),
@@ -52,6 +53,8 @@ pub struct Bot {
     stuck: f32,
     zone: (f32, f32),
     tidy: usize,
+    /// 保存したときの照合値
+    saved: Option<u64>,
 }
 
 pub struct BotPlugin;
@@ -107,6 +110,12 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         let floor = start + line * 41.0 + line.cross(Vec3::Y) * 5.0;
         s = vec![Wait(3.0), Walk(wall), Use(Tool::Drill), Hold(6.0), Shot("a"), Use(Tool::Spray), Hold(3.0), Shot("b"), Use(Tool::Lamp), Click(floor)];
         s.extend([Wait(0.5), Use(Tool::Outlet), Click(start + line * 8.0), Wait(1.0), Look(-1.45, -0.05), Hour(20.5), Wait(4.0), Shot("c"), Walk(start + line * 4.0 + Vec3::Y * 1.5), Shot("d"), Hour(24.0), Wait(4.0), Shot("e")]);
+    } else if what == "again" {
+        // 保存、読み込み、最初からやり直す、がゲームの中で正しく働くか
+        let wall = start + line * 52.0 + line.cross(Vec3::Y) * 6.0 + Vec3::Y * 1.2;
+        let floor = start + line * 49.0 + line.cross(Vec3::Y) * 4.0;
+        s = vec![Wait(3.0), Walk(wall), Use(Tool::Drill), Hold(4.0), Use(Tool::Lamp), Click(floor), Wait(1.0), Shot("a"), Wait(0.5), Save];
+        s.extend([Use(Tool::Drill), Hold(6.0), Shot("b"), Wait(0.5), Load, Wait(2.0), Shot("c"), Wait(0.5), Restart, Wait(3.0), Shot("d"), Wait(0.5)]);
     } else if what == "pages" {
         use crate::ui::Page as P;
         s = vec![Wait(1.0), Page(P::Title), Wait(5.0), Shot("a"), Wait(0.5)];
@@ -119,7 +128,7 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         s.extend([Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shot("dozer"), Shape, Shot("shaped"), Drive(goal - line * 4.0, false), Drive(aside(-9.0), false), Leave, Save, Board(Kind::Paver), Pave, Shot("paved"), Leave, Save, Ride, Shot("done")]);
     }
     let _ = a;
-    commands.insert_resource(Bot { steps: s.into(), t: 0.0, k: 0, done: false, best: 0.0, stuck: 0.0, zone: (0.0, 0.0), tidy: 0 });
+    commands.insert_resource(Bot { steps: s.into(), t: 0.0, k: 0, done: false, best: 0.0, stuck: 0.0, zone: (0.0, 0.0), tidy: 0, saved: None });
 }
 
 fn finish(
@@ -153,8 +162,23 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         bot.steps.pop_front();
         return;
     }
+    if let Some(Step::Restart) = bot.steps.front() {
+        all.restart();
+        info!("やり直し {:?} 灯り{} 掘った塊{} {}刻み", all.mission.stage, all.placed.lamps.len(), all.sim.world.voxels.blocks.len(), all.sim.world.tick);
+        bot.steps.pop_front();
+        return;
+    }
     if let Some(s @ (Step::Save | Step::Load)) = bot.steps.front() {
-        let r = if matches!(s, Step::Save) { all.save() } else { all.load() };
+        let saving = matches!(s, Step::Save);
+        let before = all.sim.world.checksum();
+        let r = if saving { all.save() } else { all.load() };
+        let now = all.sim.world.checksum();
+        if saving {
+            bot.saved = Some(now);
+        } else if let Some(want) = bot.saved {
+            let same = if now == want { "一致" } else { "不一致" };
+            info!("読み込み 保存時{want:016x} 直前{before:016x} 読んだ後{now:016x} {same} 灯り{}", all.placed.lamps.len());
+        }
         if let Err(e) = r {
             error!("{e}");
         }
@@ -367,7 +391,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             next = m.stage > Stage::Pave || bot.t > 400.0;
         }
-        Step::Save | Step::Load => {}
+        Step::Save | Step::Load | Step::Restart => {}
         Step::Hour(h) => {
             sky.hour = h;
             p.lamp_on = h > 19.0;

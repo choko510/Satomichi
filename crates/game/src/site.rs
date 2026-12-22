@@ -60,7 +60,6 @@ fn at_brow(eye: Transform) -> Transform {
     Transform { translation: eye.translation + eye.up() * 0.12, ..eye }
 }
 
-
 /// 影を付けられる灯り。影は1つごとに場面全体を描き直すので重く（CPUだけで約1ms）、
 /// 暗い場所にあって、カメラに近いものだけに付ける。数が小さいほど優先する。
 #[derive(Component)]

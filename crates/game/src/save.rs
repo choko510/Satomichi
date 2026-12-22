@@ -122,8 +122,7 @@ impl Everything<'_> {
 
     /// 最初からやり直す。
     pub fn restart(&mut self) {
-        let mut cfg = self.sim.world.cfg;
-        cfg.collapse = self.sim.world.cfg.collapse;
+        let cfg = self.sim.world.cfg; // 崩落の設定は引き継ぐ
         let fresh = match &self.sim.fresh {
             Some(b) => World::load(b, (*self.sim.base).clone()).ok(),
             None => None,

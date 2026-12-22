@@ -185,9 +185,12 @@ impl Sky {
     }
 }
 
+/// 太陽の影を描く下限の高さ。月はこれより後に出す。影と霧の光はどちらも重いので、同時には描かない。
+const SUN_GONE: f32 = -0.05;
+
 /// 月明かりの強さ（lux、大気に入る前）。満月で、日が沈みきるにつれて現れる。
 pub fn moonlight(sun_up: f32) -> f32 {
-    0.4 * crate::cavelight::smooth(-0.04, -0.14, sun_up)
+    0.4 * crate::cavelight::smooth(SUN_GONE, -0.15, sun_up)
 }
 
 /// 時刻から太陽の向きを求める。北緯35度、7月ごろ。z は南。
@@ -214,7 +217,7 @@ fn advance(
     for (mut t, mut l, mut v) in &mut suns {
         *t = Transform::default().looking_to(-d, Vec3::Y);
         l.illuminance = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
-        l.shadow_maps_enabled = d.y > -0.05;
+        l.shadow_maps_enabled = d.y > SUN_GONE;
         // 空の残照も消えたら、計算から外す
         v.set_if_neq(if d.y > -0.3 { Visibility::Inherited } else { Visibility::Hidden });
     }
