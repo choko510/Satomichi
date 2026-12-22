@@ -57,6 +57,16 @@ pub fn views(sim: &Sim) -> Vec<View> {
     let road: Vec<Vec3> = sim.feat.roads[2].points.iter().map(|p| Vec3::new(p[0] as f32 / 1024.0, p[2] as f32 / 1e5, p[1] as f32 / 1024.0)).collect();
     let k = road.len() / 2;
     let yard = crate::sim::feature_point(sim.feat.places[0].yard);
+    // 工事の道筋に沿った視点：進んだ距離、右、高さ
+    let plans = [1, 2].map(|k| crate::cliff::plan(sim, k));
+    let over = crate::cliff::across(sim, &plans[0]);
+    let on = |k: usize, name, a: [f32; 3], b: [f32; 3], hour| {
+        let p = |v: [f32; 3]| {
+            let q = crate::finish::at(&plans[k - 1], v[0]).map_or(Vec3::ZERO, |q| q.p + q.right() * v[1] + Vec3::Y * v[2]);
+            q.with_y(q.y.max(sim.surface(q.x, q.z) + 1.6))
+        };
+        v(name, p(a), p(b), hour, 0.0, 0.2)
+    };
     vec![
         v("road", road[k] + Vec3::Y * 1.7, road[k + 4] + Vec3::Y * 5.0, 15.0, 0.0, 0.2),
         v("digger", l.at(face - 12.5) + Vec3::Y * 2.0 - r * 1.7, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
@@ -76,6 +86,10 @@ pub fn views(sim: &Sim) -> Vec<View> {
         v("gorge", g(130.0, 548.0, 16.0), Vec3::new(166.0, 62.0, 440.0), 14.0, 0.0, 0.3),
         v("join", g(300.0, 330.0, 30.0), Vec3::new(210.0, 58.0, 290.0), 15.0, 0.0, 0.3),
         v("deep", g(610.0, 280.0, 22.0), Vec3::new(530.0, 76.0, 235.0), 15.5, 0.0, 0.3),
+        // 崖の道の上、その対岸、奥の集落への道
+        on(1, "cliff", [58.0, -1.5, 2.0], [88.0, 2.0, 3.2], 14.5),
+        v("across", over.0, over.1, 16.0, 0.0, 0.2),
+        on(2, "inner", [48.0, -1.0, 2.0], [66.0, 0.5, 3.0], 15.0),
         // 法面が折れる角。枠が浮いていないかを見る
         v("corner", yard + Vec3::new(4.0, 2.0, 2.0), yard + Vec3::new(20.0, 5.0, -14.0), 14.6, 0.0, 0.2),
         v("sun", road[k] + Vec3::Y * 3.0, road[k] + Vec3::Y * 3.0 + crate::sky::sun_direction(16.8) * 50.0 - Vec3::Y * 9.0, 16.8, 0.0, 0.2),

@@ -154,6 +154,96 @@ fn 重機が抜け出せない姿勢がない() {
     }
 }
 
+/// 倒れた木は、保存して読み込んでも倒れたまま。
+#[test]
+fn 倒れた木は読み込んでも戻らない() {
+    let mut sim = start();
+    let first = sim.trees.fallen();
+    let id = (0..).find(|i| sim.trees.get(*i).up).unwrap() as u32;
+    sim.trees.push_over(id, Vec2::X);
+    let saved = sim.trees.fallen();
+    assert_eq!(saved.len(), first.len() + 1);
+    let again = start();
+    sim.swap(again.world);
+    assert!(sim.trees.get(id as usize).up, "新しい世界では立っている");
+    sim.trees.lay(&saved);
+    assert_eq!(sim.trees.fallen(), saved);
+}
+
+/// 新しい舗装と元の道の間に、砂利が残らない。
+#[test]
+fn 終点で元の道につながる() {
+    let mut sim = start();
+    for place in 1..sim.feat.places.len() {
+        let plan = crate::cliff::plan(&sim, place);
+        let end = plan.last().unwrap().s;
+        let bare = |sim: &Sim| {
+            let t = &sim.world.terrain;
+            (-16..32)
+                .filter(|k| {
+                    let p = crate::finish::at(&plan, end + *k as f32 / 4.0).unwrap().p;
+                    t.kind(t.idx((p.x * 4.0) as i32, (p.z * 4.0) as i32)) != sim_core::Kind::Asphalt
+                })
+                .count()
+        };
+        // 舗装機が終点の手前 2m まで来たところ
+        for k in 4..16 {
+            let q = crate::finish::at(&plan, end - k as f32 / 2.0).unwrap();
+            let kind = sim_core::EditKind::Pave { at: crate::sim::to_g(q.p.with_y(sim.ground(q.p + Vec3::Y))), dir: crate::sim::dir2_g(q.d.xz()), half: [crate::sim::len_g(2.75), crate::sim::len_g(0.5)], grade: 0 };
+            sim.push(0, 0, kind);
+        }
+        sim.step();
+        let before = bare(&sim);
+        crate::mission::join(&mut sim, &plan);
+        sim.step();
+        assert!(before > 4, "場所{place}：はじめから砂利がない（{before}）");
+        assert_eq!(bare(&sim), 0, "場所{place}：砂利が残った（はじめは {before}）");
+    }
+}
+
+/// 細いトンネルは、中心がどこにあっても「通れる」とわかる。
+#[test]
+fn 細い坑道でも通れるとわかる() {
+    let sim = start();
+    for k in 0..8 {
+        // 掘る代わりに、広い平らな地面へ、両側だけ高い壁を立てる
+        let mut t = sim_core::Terrain::new(64);
+        let mid = 32 + k;
+        for z in 0..64usize {
+            for x in 0..64usize {
+                t.bedrock[z * 64 + x] = if (z as i32 - mid).abs() > 6 { 20 } else { 10 } * sim_core::METER;
+            }
+        }
+        let w = sim_core::World::from_terrain(sim_core::Config { size: 64, ..sim.world.cfg }, t);
+        for x in 3..13 {
+            assert!((3..13).any(|z| crate::mission::stand(&w, x, z, 10 * sim_core::METER, false).is_some()), "中心 {mid} の幅 3.25m の坑道に立てない（{x}）");
+        }
+    }
+}
+
+/// 前も後ろも土が高い、細いくぼみの底からでも、どちらかへは動ける。
+#[test]
+fn 土のくぼみから抜け出せる() {
+    let mut sim = start();
+    let yard = feature_point(sim.feat.places[0].yard);
+    let n = sim.world.terrain.size;
+    let floor = sim.world.terrain.height_clamped((yard.x * 4.0) as i32, (yard.z * 4.0) as i32);
+    for z in -40..=40 {
+        for x in -40..=40i32 {
+            let (cx, cz) = ((yard.x * 4.0) as i32 + x, (yard.z * 4.0) as i32 + z);
+            let i = cz as usize * n + cx as usize;
+            // 谷の向きが斜めに走る、うねった土
+            let k = (x * 3 + z * 2).rem_euclid(66);
+            let h = (k - 33).abs() * sim_core::METER / 11 + (x - z).rem_euclid(9) * sim_core::METER / 40;
+            let t = &mut sim.world.terrain;
+            t.soil[i] = (floor + h - t.bedrock[i]).max(0) as u32;
+        }
+    }
+    let (n, stuck) = crate::machines::stuck_poses(&mut sim, yard, 0.7);
+    assert!(n > 1000, "試せた姿勢が少なすぎる：{n}");
+    assert!(stuck.is_empty(), "{n} 通りのうち {} 通りで動けない：{:?}", stuck.len(), &stuck[..stuck.len().min(5)]);
+}
+
 #[test]
 fn 置き場の重機は乗ってすぐ走り出せる() {
     let mut sim = start();

@@ -57,7 +57,8 @@ impl VoxelView {
         }
     }
     pub fn is_idle(&self) -> bool {
-        self.pending.is_empty()
+        // 土が動いているあいだは、同じところが何度も待ちに入る。長く待たされているものがなければ、そろったとみなす
+        self.pending.values().all(|r| self.round.wrapping_sub(*r) < 20) && self.round > 20 || self.pending.is_empty()
     }
 }
 

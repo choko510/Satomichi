@@ -278,8 +278,12 @@ fn cell(v: i16) -> i32 {
 }
 
 /// その点に車が立てるなら、床の高さを返す。
-fn stand(w: &World, x: i16, z: i16, y_ref: i32, paved: bool) -> Option<i32> {
-    let (cx, cz) = (cell(x), cell(z));
+/// 調べる点は 1m おきなので、細い坑道の真ん中が点の間に来ることがある。だめなら半歩ずらして確かめる。
+pub fn stand(w: &World, x: i16, z: i16, y_ref: i32, paved: bool) -> Option<i32> {
+    [(0, 0), (0, 2), (0, -2), (2, 0), (-2, 0)].into_iter().find_map(|(dx, dz)| stand_at(w, cell(x) + dx, cell(z) + dz, y_ref, paved))
+}
+
+fn stand_at(w: &World, cx: i32, cz: i32, y_ref: i32, paved: bool) -> Option<i32> {
     if !w.terrain.inside(cx - 5, cz - 5) || !w.terrain.inside(cx + 5, cz + 5) {
         return None;
     }
@@ -458,6 +462,32 @@ pub fn cavity(w: &World, line: &[crate::works::Sta]) -> (usize, Vec<Vec3>) {
     best
 }
 
+/// 舗装が終点に着いたら、元の道の舗装に届くまで、残った砂利をすりつける。終点の手前 2m で「着いた」とみなすため、そこだけ残る。
+pub fn join(sim: &mut Sim, plan: &[crate::works::Sta]) {
+    let Some(end) = plan.last().map(|q| q.s) else { return };
+    let bare = |s: &f32| {
+        let t = &sim.world.terrain;
+        crate::finish::at(plan, *s).is_some_and(|q| t.kind(t.idx((q.p.x * 4.0) as i32, (q.p.z * 4.0) as i32)) != sim_core::Kind::Asphalt)
+    };
+    // 終点の前後で、舗装されていない区間。両側の舗装に少し重ねる
+    let gap: Vec<f32> = (-16..32).map(|k| end + k as f32 / 4.0).filter(bare).collect();
+    let (Some(a), Some(b)) = (gap.first().map(|s| s - 0.75), gap.last().map(|s| s + 0.75)) else { return };
+    let top = |s: f32| crate::finish::at(plan, s).map_or(0.0, |q| sim.ground(q.p + Vec3::Y * 0.8));
+    let (ya, yb) = (top(a), top(b));
+    let n = ((b - a) / 0.5).ceil() as usize;
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let Some(q) = crate::finish::at(plan, a + (b - a) * t) else { continue };
+        let kind = EditKind::Pave {
+            at: to_g(q.p.with_y(ya + (yb - ya) * t)),
+            dir: crate::sim::dir2_g(q.d.xz()),
+            half: [len_g(crate::machines::PAVE_HALF + (2.2 - crate::machines::PAVE_HALF) * t), len_g(0.35)],
+            grade: ((yb - ya) / (b - a) * 1024.0).round() as i16,
+        };
+        sim.push(0, 204, kind);
+    }
+}
+
 /// 道筋が、山に入るところと出るところ。
 pub fn markers(sim: &Sim, j: &Job) -> (Vec3, Vec3) {
     let p = &j.cliff.plan;
@@ -546,6 +576,9 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
     let k = (tick % 2) as usize;
     if !m.did([Stage::Shape, Stage::Pave][k]) {
         look(&sim, m, k, &mut say);
+        if k == 1 && m.did(Stage::Pave) {
+            join(&mut sim, &m.cliff.plan);
+        }
     }
     if !bore {
     } else if !m.did(Stage::Spray) {
@@ -775,13 +808,10 @@ fn bus(mut commands: Commands, mut m: ResMut<Mission>, sim: Res<Sim>, models: Re
         commands.entity(e).insert(Car { job: k, line, axle, s, v: 0.0, back: false, wait: 8.0 + k as f32 * 9.0 });
         // 崖の道は、対岸から見渡す
         if first && small && k == m.now {
-            let p = &m.jobs[k].cliff.plan;
-            let q = p[p.len() * 2 / 3];
-            let at = (30..60).step_by(4).map(|d| q.p - q.right() * d as f32 + Vec3::Y * 9.0).find(|v| sim.surface(v.x, v.z) > q.p.y - 2.0).unwrap_or(q.p - q.right() * 40.0 + Vec3::Y * 9.0);
-            let at = at.with_y((sim.surface(at.x, at.z) + 9.0).max(q.p.y + 9.0));
+            let (at, to) = crate::cliff::across(&sim, &m.jobs[k].cliff.plan);
             if let Some(me) = players.0.iter().find(|p| p.id == local.id) {
                 local.blend = Some((me.view(&sim, &machines, 1.0), 0.0));
-                local.fly = Some(crate::player::Fly::toward(at, q.p - Vec3::Y * 1.0));
+                local.fly = Some(crate::player::Fly::toward(at, to));
                 say.write(Notice("対岸から、最初の車を見送る。Tab で戻る".into()));
             }
         }

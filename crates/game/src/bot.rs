@@ -146,7 +146,7 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
     let what = args.bot.as_deref().unwrap_or("all");
     // 奥の道は木が深いので、道の上から見る
     let views = |n: [&'static str; 4]| {
-        let list = if what.contains("deep") || what == "cut2" {
+        let list = if what.contains("deep") || what == "cut2" || what == "last" {
             [([22.0, -1.5, 2.2], [40.0, 1.5, 3.0]), ([50.0, -1.0, 2.2], [66.0, 0.5, 3.0]), ([92.0, 0.0, 1.8], [110.0, 0.0, 2.2]), ([160.0, -1.5, 2.6], [142.0, 1.0, 2.8])]
         } else {
             [([48.0, -27.0, 7.0], [78.0, 4.0, 4.0]), ([58.0, -1.5, 2.2], [92.0, 2.5, 4.0]), ([8.0, -10.0, 9.0], [34.0, 5.0, 5.0]), ([128.0, -12.0, 9.0], [150.0, 5.0, 4.0])]
@@ -238,6 +238,14 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
             s.extend([Board(Kind::Roller), Press, Park, Posts, Save, Line, Save, Ride, Shot(["", "done1", "done2"][k]), Save, Board(Kind::Truck), Cruise, Shot(["", "truck1", "truck2"][k]), Leave]);
         }
         s.push(Save);
+    } else if what == "last" {
+        // 奥の道の白線だけを残した保存から、開通まで
+        s = vec![Load, Wait(1.0), Line, Save, Ride, Shot("done"), Save];
+        s.extend(views(["done_a", "done_b", "done_c", "done_d"]));
+        s.extend([Board(Kind::Truck), Cruise, Shot("truck")]);
+    } else if what == "shape" {
+        // 掘り抜いた保存から、ならしだけを通す
+        s = vec![Load, Wait(1.0), Board(Kind::Digger), Drive(goal, false), Drive(aside(9.0), false), Leave, Board(Kind::Dozer), Shape, Shot("shaped")];
     } else if what == "roll" || what == "roll_deep" {
         // 転圧だけ残した保存から、開通まで
         s = vec![Load, Wait(1.0), Board(Kind::Roller), Press, Park, Ride, Shot("done"), Save];
@@ -931,7 +939,11 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             match p.push {
                 None => match f.marker {
                     Some((q, _)) if p.near_cart.is_none() => {
-                        look_at(p, 0.0, q + Vec3::Y * 1.5);
+                        // 遠いあいだは、道に沿って歩く
+                        let on = |v: Vec3| crate::finish::project(&f.road, v).map_or(0.0, |s| s.0);
+                        let (a, b) = (on(p.pos), on(q));
+                        let via = crate::finish::at(&f.road, a + (b - a).clamp(-7.0, 7.0)).filter(|_| (b - a).abs() > 8.0);
+                        look_at(p, 0.0, via.map_or(q, |v| v.p) + Vec3::Y * 1.5);
                         p.input.go.y = 1.0;
                         p.input.run = p.pos.distance(q) > 4.0;
                     }
@@ -964,7 +976,10 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 (bot.best, bot.stuck) = (far, 0.0);
             }
             bot.stuck += dt;
-            next = m.did(Stage::Line) || bot.k > 3 || bot.stuck > 45.0;
+            if p.push.is_none() && sim.world.tick.is_multiple_of(300) {
+                info!("ラインマーカーへ 今{:.1} 台{:?} 手{:?} 乗る{:?} 詰まり{:.1}", p.pos, f.marker, p.near_cart, p.near, bot.jam.0);
+            }
+            next = m.did(Stage::Line) || bot.k > 3 || bot.stuck > if p.push.is_some() { 45.0 } else { 120.0 };
             if next {
                 info!("白線 {:.0}秒 {:.0}% できた{}", bot.t, f.painted() * 100.0, m.did(Stage::Line));
                 p.input.board = p.push.is_some();

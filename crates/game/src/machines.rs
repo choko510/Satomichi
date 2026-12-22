@@ -321,7 +321,8 @@ impl Machine {
         }
         for k in [-1.0, 1.0] {
             let q = self.pose.pos + f * (self.track[1] + self.track[2]) + f.cross(Vec3::Y) * k * self.track[0] / 2.0;
-            s += &format!(" 前{:+.2}", sim.ground(q + Vec3::Y * 0.8) - self.pose.pos.y);
+            let b = self.pose.pos - f * (self.track[1] + self.track[2]) + f.cross(Vec3::Y) * k * self.track[0] / 2.0;
+            s += &format!(" 前{:+.2} 後{:+.2}", sim.ground(q + Vec3::Y * 0.8) - self.pose.pos.y, sim.ground(b + Vec3::Y * 0.8) - self.pose.pos.y);
         }
         s
     }
@@ -455,7 +456,9 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)]
             sim.ground(q + Vec3::Y * 0.8) > p.pos.y + 1.25 + (m.pose.pitch * s).max(0.0) * 2.0
         })
     };
-    let bad = |sim: &Sim, p: &Pose| m.blocked(sim, p) || bump(p, &m.pose) || (m.speed != 0.0 && wall(sim, p));
+    // すでに段へ寄りかかっているときは、壁とみなさない。前も後ろも段だと、どちらへも動けなくなるため
+    let leaning = m.speed != 0.0 && wall(sim, &m.pose);
+    let bad = |sim: &Sim, p: &Pose| m.blocked(sim, p) || bump(p, &m.pose) || (m.speed != 0.0 && !leaning && wall(sim, p));
     if bad(sim, &next) && !m.blocked(sim, &m.pose) {
         // 回るだけ、進むだけ、を順に試す
         let turn = Pose { pos: m.pose.pos, ..next };

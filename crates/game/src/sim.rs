@@ -135,6 +135,18 @@ impl Trees {
             .map(|i| (*i, &self.list[*i as usize]))
             .filter(move |(_, t)| t.up && t.r > 0.0 && (-2.5..8.0).contains(&(y - t.base as f32 / METER as f32)) && t.at.distance_squared(p) < (r + t.r).powi(2))
     }
+    /// 倒れた木の番号。土が後から元の高さへ戻っても倒れたままなので、地形とは別に保存する。
+    pub fn fallen(&self) -> Vec<u32> {
+        (0..self.list.len() as u32).filter(|i| !self.list[*i as usize].up).collect()
+    }
+    /// 保存されていた木を、静かに倒しておく。
+    pub fn lay(&mut self, ids: &[u32]) {
+        for i in ids {
+            if let Some(t) = self.list.get_mut(*i as usize) {
+                t.up = false;
+            }
+        }
+    }
     /// 重機が押し倒す。
     pub fn push_over(&mut self, i: u32, dir: Vec2) {
         let t = &mut self.list[i as usize];

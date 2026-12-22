@@ -25,6 +25,9 @@ struct Meta {
     /// 現場の小物。無い保存（古い版）では、はじめの並べ方にする
     #[serde(default)]
     yard: Option<std::collections::BTreeMap<u32, crate::yard::Thing>>,
+    /// 倒れた木
+    #[serde(default)]
+    fallen: Vec<u32>,
 }
 #[derive(Serialize, Deserialize)]
 struct Who {
@@ -75,6 +78,7 @@ impl Everything<'_> {
             mist: self.sky.mist,
             belt: self.belt.path.clone(),
             yard: Some(self.yard.things.clone()),
+            fallen: self.sim.trees.fallen(),
         };
         let head = ron::to_string(&meta).map_err(|e| e.to_string())?;
         let mut b = MAGIC.to_vec();
@@ -102,6 +106,7 @@ impl Everything<'_> {
         let meta: Meta = ron::from_str(head).map_err(|e| e.to_string())?;
         let world = World::load(&b[8 + n..], (*self.sim.base).clone())?;
         self.sim.swap(world);
+        self.sim.trees.lay(&meta.fallen);
         let things = meta.yard.unwrap_or_else(|| crate::yard::Yard::new(&self.sim).things);
         self.yard.swap(things);
         *self.placed = meta.placed;

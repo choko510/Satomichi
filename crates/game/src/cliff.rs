@@ -127,6 +127,14 @@ pub fn plan(sim: &Sim, place: usize) -> Vec<Sta> {
     out
 }
 
+/// 対岸から道を見渡す、目と狙いの位置。
+pub fn across(sim: &Sim, p: &[Sta]) -> (Vec3, Vec3) {
+    let q = p[p.len() * 2 / 3];
+    let far = |d: f32| q.p - q.right() * d + Vec3::Y * 9.0;
+    let at = (30..60).step_by(4).map(|d| far(d as f32)).find(|v| sim.surface(v.x, v.z) > q.p.y - 2.0).unwrap_or(far(40.0));
+    (at.with_y((sim.surface(at.x, at.z) + 9.0).max(q.p.y + 9.0)), q.p - Vec3::Y)
+}
+
 impl Cliff {
     /// 切る所の点か。端は、もとの道につながっている。
     fn open(&self, q: &Sta) -> bool {
@@ -783,7 +791,7 @@ fn leaf_mesh(c: &Cliff) -> Mesh {
             let t = if k % 5 == 0 { (rows * 0.5 + r(k, 1) * r(k, 2) * 1.6).min(rows - 0.1) } else { (r(k, 1) * r(k, 2) * r(k, 3) * 3.4).min(rows - 0.1) };
             let p = q.pts[t as usize].lerp(q.pts[t as usize + 1], t.fract()) + q.along() * (r(k, 4) - 0.5) * COL + q.out * (0.03 + r(k, 5) * 0.05);
             let turn = Quat::from_rotation_arc(Vec3::Z, q.out) * Quat::from_euler(EulerRot::ZXY, r(k, 6) * 6.3, (r(k, 7) - 0.5) * 1.3, (r(k, 8) - 0.5) * 1.3);
-            let size = 0.028 + r(k, 9) * 0.032;
+            let size = 0.022 + r(k, 9) * 0.024;
             let tone = [[0.17, 0.085, 0.03], [0.25, 0.13, 0.04], [0.11, 0.062, 0.03], [0.20, 0.15, 0.05]][k % 4];
             let base = pos.len() as u32;
             for (x, y) in [(0.0, -1.5), (0.8, 0.0), (0.0, 1.5), (-0.8, 0.0)] {
