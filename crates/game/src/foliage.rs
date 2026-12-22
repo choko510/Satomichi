@@ -290,7 +290,7 @@ impl Stand {
     }
 }
 
-fn rnd(a: i32, b: i32, c: i32) -> f32 {
+pub fn rnd(a: i32, b: i32, c: i32) -> f32 {
     (hash3(a, b, c, 77) & 0xFFFF) as f32 / 65536.0
 }
 
@@ -308,7 +308,7 @@ const VIEWS: [(u8, f32, f32); LOOKS.len()] = [
 ];
 
 /// 木の種類（計算と共通の4つ）と場所から、見た目を選ぶ。林ごとにまとまり、混じり方も変わる。
-fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
+pub fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
     let g = |v: f32| (v * 256.0) as i64 * sim_core::METER_G as i64 / 256;
     let patch = |size: i64, k: u32| fbm(g(p.x), g(p.z), size * sim_core::METER_G as i64, 2, seed ^ k) as f32 / 65536.0;
     let r = rnd((p.x * 8.0) as i32, (p.z * 8.0) as i32, 41);

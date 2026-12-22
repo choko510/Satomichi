@@ -146,6 +146,9 @@ struct TaskList;
 const MAX_TASKS: usize = 14;
 #[derive(Component)]
 struct Marker;
+/// 上から見たときの、場所の旗
+#[derive(Component)]
+struct PlaceFlag(usize);
 #[derive(Component)]
 struct Dot;
 #[derive(Component)]
@@ -179,7 +182,7 @@ impl Plugin for UiPlugin {
                 RunFixedMainLoop,
                 title_view.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop).run_if(|ui: Res<Ui>| ui.over_title()),
             )
-            .add_systems(Update, (hud, marker, toast).run_if(resource_exists::<Sim>).after(pages))
+            .add_systems(Update, (hud, marker, flags, toast).run_if(resource_exists::<Sim>).after(pages))
             .add_observer(pressed);
     }
 }
@@ -275,7 +278,7 @@ fn pressed(
         }
         Act::Recall => {
             // 埋まったり落ちたりした重機を、置き場へ戻す
-            let park = crate::machines::park(&all.sim);
+            let park = crate::machines::park(&all.sim, all.mission.now);
             for (m, p) in all.machines.0.iter_mut().zip(park.0) {
                 if m.driver.is_none() {
                     m.place(p.pose.pos, p.pose.yaw);
@@ -522,7 +525,7 @@ fn pages(
                     ("Tab", "上から見る。W A S D と Space、Ctrl で飛び、ホイールで近づく"),
                     ("L", "灯り"),
                     ("R", "ブルドーザーの自動ならしの入と切"),
-                    ("1 〜 6", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物、トンネルの照明"),
+                    ("1 〜 6", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物、照明と支柱（トンネルでは照明、崖ではガードレールの支柱）"),
                     ("G", "掘削機に乗っているとき、トンネルの形の光の線を出す、消す"),
                     ("小物を持っているとき", "左 置く・つかむ　右 やめる　ホイール 種類　R 向き　X 片づける"),
                     ("F5 / H / F10 / F11", "保存 / 案内 / 画面の文字 / 全画面"),
@@ -590,10 +593,10 @@ fn title_view(sim: Option<Res<Sim>>, time: Res<Time>, local: Res<Local>, mut cam
     let Some(sim) = sim.filter(|_| !local.auto) else { return };
     let t = time.elapsed_secs() * 0.012;
     // 田んぼの上から、里と山をながめる。開けた場所なので、木の中に入り込まない
-    let eye = Vec3::new(322.0 + t.sin() * 9.0, 0.0, 318.0);
+    let eye = Vec3::new(322.0 + t.sin() * 9.0, 0.0, 830.0);
     let eye = eye.with_y(sim.surface(eye.x, eye.z) + 15.0);
     for mut c in &mut cams {
-        *c = Transform::from_translation(eye).looking_at(Vec3::new(362.0 + t.sin() * 14.0, eye.y - 5.0, 288.0 + t.cos() * 8.0), Vec3::Y);
+        *c = Transform::from_translation(eye).looking_at(Vec3::new(362.0 + t.sin() * 14.0, eye.y - 5.0, 800.0 + t.cos() * 8.0), Vec3::Y);
     }
 }
 
@@ -696,6 +699,17 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
                     r.spawn((Label::Toast, text(h, 23.0, PAPER, "")));
                 });
             });
+            for i in 0..3 {
+                p.spawn((
+                    PlaceFlag(i),
+                    Node { position_type: PositionType::Absolute, width: px(260), padding: UiRect::axes(px(12), px(7)), justify_content: JustifyContent::Center, ..default() },
+                    BackgroundColor(INK),
+                    Visibility::Hidden,
+                ))
+                .with_children(|q| {
+                    q.spawn((text(h, 17.0, PAPER, ""), TextLayout::justify(Justify::Center)));
+                });
+            }
             p.spawn((
                 Marker,
                 Node {
@@ -721,12 +735,15 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
 
 /// 今、向かうべきところ。
 fn target(sim: &Sim, m: &Mission, eye: Vec3, busy: bool) -> Option<(Vec3, &'static str)> {
-    let (a, b) = markers(sim);
+    let (a, b) = markers(sim, m);
     let f = &m.fin;
+    if let Some(t) = crate::cliff::target(&m.cliff, f, m.stage, eye) {
+        return Some(t);
+    }
     let near = |list: &mut dyn Iterator<Item = Vec3>| list.min_by(|a, b| a.distance_squared(eye).total_cmp(&b.distance_squared(eye)));
     match m.stage {
         Stage::Portal => Some((a + Vec3::Y * 2.5, "坑口")),
-        Stage::Through => Some((b + Vec3::Y * 2.5, "集落の側")),
+        Stage::Through => Some((b + Vec3::Y * 2.5, "向こう側")),
         Stage::Shape => m.gap(Stage::Shape).map(|g| (g + Vec3::Y * 1.0, "ここから先へ進めない")),
         Stage::Pave => m.gap(Stage::Pave).map(|g| (g + Vec3::Y * 1.0, "舗装の先端")),
         Stage::Spray => near(&mut f.coat.spots.iter().copied()).map(|p| (p, "塗り残し")),
@@ -739,7 +756,7 @@ fn target(sim: &Sim, m: &Mission, eye: Vec3, busy: bool) -> Option<(Vec3, &'stat
         Stage::Line if !busy => f.marker.map(|p| (p.0 + Vec3::Y * 1.2, "ラインマーカー")),
         Stage::Line => {
             let n = f.ticks();
-            let mut list = (0..3).flat_map(|l| (0..n).step_by(8).filter(move |i| !f.lines[l].get(*i)).map(move |i| (l, i as f32 * crate::finish::TICK))).filter_map(|(l, s)| crate::finish::at(&f.road, s).map(|q| q.p + q.right() * f.lane(l, s)));
+            let mut list = f.used().iter().copied().flat_map(|l| (0..n).step_by(8).filter(move |i| !f.lines[l].get(*i)).map(move |i| (l, i as f32 * crate::finish::TICK))).filter_map(|(l, s)| crate::finish::at(&f.road, s).map(|q| q.p + q.right() * f.lane(l, s)));
             near(&mut list).filter(|p| p.distance(eye) > 5.0).map(|p| (p + Vec3::Y * 0.3, "まだ線のない所"))
         }
         _ => None,
@@ -791,6 +808,60 @@ fn marker(
     }
 }
 
+/// 上から見ているときに、道を作る場所の旗を出す。真ん中にいちばん近いものを選べる。
+#[allow(clippy::type_complexity)]
+fn flags(
+    ui: Res<Ui>,
+    sim: Res<Sim>,
+    m: Res<Mission>,
+    mut local: ResMut<Local>,
+    cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    scale: Res<UiScale>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut marks: Query<(&PlaceFlag, &mut Node, &mut Visibility, &mut BackgroundColor, &Children)>,
+    mut texts: Query<&mut Text>,
+) {
+    let Some((cam, t)) = cams.iter().next() else { return };
+    let (k, size) = match (windows.iter().next(), cam.logical_viewport_size()) {
+        (Some(w), Some(v)) if v.x > 0.0 => (w.width() / v.x, Vec2::new(w.width(), w.height())),
+        _ => (1.0, Vec2::ONE),
+    };
+    // 最初の車を見送るあいだは、旗を出さない
+    let on = local.fly.is_some() && !(m.stage == Stage::Bus && m.bus > 0.0) && local.blend.is_none() && ui.page == Page::Play && !ui.hidden;
+    let mid = size / 2.0 / scale.0;
+    let at = |i: usize| {
+        let p = &m.jobs[i].cliff.plan;
+        let q = p.get(p.len() / 2)?.p;
+        let up = sim.surface(q.x, q.z).max(q.y) + 16.0;
+        // 画面の外にあるものは、ふちに寄せて出す
+        let v = cam.world_to_viewport(t, q.with_y(up)).ok()? * k / scale.0;
+        Some(v.clamp(Vec2::new(150.0, 60.0), size / scale.0 - Vec2::new(150.0, 120.0)))
+    };
+    let pick = (0..m.jobs.len()).filter(|_| on).filter_map(|i| Some((at(i)?.distance(mid), i))).filter(|(d, _)| *d < 190.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|p| p.1);
+    if local.pick != pick {
+        local.pick = pick;
+    }
+    for (f, mut n, mut v, mut c, kids) in &mut marks {
+        let p = (f.0 < m.jobs.len() && on).then(|| at(f.0)).flatten();
+        v.set_if_neq(if p.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+        let Some(p) = p else { continue };
+        n.left = px(p.x - 130.0);
+        n.top = px(p.y - 26.0);
+        c.set_if_neq(BackgroundColor(if pick == Some(f.0) { SHU } else { INK }));
+        let job = &m.jobs[f.0];
+        let list = job.list();
+        let done = list.iter().filter(|s| job.did(**s)).count();
+        let new = format!("{}　{}\n{}", f.0 + 1, sim.feat.places[f.0].name, if done == list.len() { "開通".into() } else if f.0 == m.now { format!("いま　{done} / {} できた", list.len()) } else { format!("{done} / {} できた", list.len()) });
+        for k in kids {
+            if let Ok(mut s) = texts.get_mut(*k)
+                && s.0 != new
+            {
+                s.0 = new.clone();
+            }
+        }
+    }
+}
+
 type Boxes<'w, 's, T, X> = Query<'w, 's, &'static mut Visibility, (With<T>, X)>;
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -816,6 +887,7 @@ fn hud(
     }
     let Some(p) = players.0.iter().find(|p| p.id == local.id) else { return };
     let on = p.on.and_then(|i| machines.0.get(i).map(|m| (i, m)));
+    let jobs = &m;
     let (name, gauge, keys) = match on {
         Some((_, m)) => {
             let slope = |g: f32| format!("{}{:.0}%", if g >= 0.004 { "上り " } else if g <= -0.004 { "下り " } else { "" }, g.abs() * 100.0);
@@ -836,12 +908,18 @@ fn hud(
                     if m.auto_level { "　自動" } else { "" }
                 ),
                 Kind::Paver => format!("勾配　{}\n舗装の幅　{:.1} m", slope(m.grade), crate::machines::PAVE_HALF * 2.0),
+                Kind::Lift => format!("道具　{}\n目の高さ　{:.1} m", if m.auto_level { "吹き付け" } else { "金網" }, m.basket(&m.pose, &m.j).y - m.pose.pos.y),
+                Kind::Roller => format!("締めた路面　{:.0}%", jobs.cliff.rolled_part(&jobs.fin) * 100.0),
+                Kind::Truck => format!("{:.0} km/h", m.speed.abs() * 3.6),
             };
             let keys = match m.kind {
                 Kind::Digger => "左 掘る　右 吹き付け　ホイール 勾配　B 出口　G 光の線　L 灯り　V 視点　Tab 上から　E 降りる",
                 Kind::Shovel => "左 すくう　右 あける　V 視点　Tab 上から　E 降りる",
                 Kind::Dozer => "左 刃を下ろす　ホイール 高さ　Shift+ホイール 勾配　R 自動　E 降りる",
                 Kind::Paver => "左を押したまま前へ 舗装　V 視点　E 降りる",
+                Kind::Lift => "左 作業　ホイール 高さ　右 見ている方へ回す　R 金網と吹き付け　WASD 走る　E 降りる",
+                Kind::Roller => "W S 前と後ろ　A D 曲がる　V 視点　E 降りる",
+                Kind::Truck => "W S 走る　A D ハンドル　Shift 速く　Space ブレーキ　L 灯り　V 視点　E 降りる",
             };
             (m.kind.name().to_string(), gauge, keys)
         }
@@ -859,7 +937,16 @@ fn hud(
                     };
                     h.snag.map_or(line.clone(), |s| format!("{line}\n{s}"))
                 }
-                Tool::Fit => format!("取り付けた数　{} / {}", m.fin.lamps.len(), m.fin.slots(&m.fin.blocks()).len()),
+                Tool::Fit => {
+                    let mut s = Vec::new();
+                    if m.kind.bore() {
+                        s.push(format!("照明　{} / {}", m.fin.lamps.len(), m.fin.slots(&m.fin.blocks()).len()));
+                    }
+                    if m.kind.cliff() {
+                        s.push(format!("支柱　{} / {}", m.cliff.posts.len(), m.cliff.slots(&m.fin).len()));
+                    }
+                    s.join("\n")
+                }
                 Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
             };
             let k = match p.tool {
@@ -869,7 +956,7 @@ fn hud(
                 Tool::Prop if p.hand.held.is_some() => "左 置く　R 向き　X 片づける　右 やめる",
                 Tool::Prop if p.hand.point.is_some() => "左 つかむ　X 片づける　ホイール 種類　1〜6 道具",
                 Tool::Prop => "左 置く　ホイール 種類　R 向き　1〜6 道具",
-                Tool::Fit => "左を押したまま、天井の赤い印を指す　1〜6 道具　L 灯り",
+                Tool::Fit => if m.kind.cliff() { "左を押したまま、赤い印を指す（照明、支柱）　1〜6 道具　L 灯り" } else { "左を押したまま、天井の赤い印を指す　1〜6 道具　L 灯り" },
                 Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜6 道具　L 灯り",
             };
             (p.tool.name().to_string(), g, k)
@@ -899,7 +986,7 @@ fn hud(
     };
     let fly = local.fly.is_some();
     let (name, gauge, keys) = if fly {
-        ("上から見る".into(), "見るだけ。工事は止めずに続いている".into(), "W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　Shift 速く　Tab 戻る")
+        ("上から見る".into(), "旗を真ん中に合わせて選ぶと、その場所へ移る".into(), "左 真ん中の旗へ移る　1〜3 場所　W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　Tab 戻る")
     } else {
         (name, gauge, keys)
     };
@@ -909,6 +996,8 @@ fn hud(
             Some(Cart::Form) => "E　型枠台車を押す".into(),
             _ => "E　ラインマーカーを押す".into(),
         },
+        _ if fly => local.pick.map_or(String::new(), |k| format!("左クリック　{}へ移る", sim.feat.places[k].name)),
+        (None, on) if m.kind.cliff() => crate::cliff::hint(&m.cliff, p, on.is_some_and(|(_, m)| m.kind == Kind::Lift && !m.auto_level)).unwrap_or("").into(),
         _ => String::new(),
     };
     for mut v in &mut prompts {
@@ -918,10 +1007,10 @@ fn hud(
         v.set_if_neq(show(set.hints));
     }
     for mut v in &mut dots {
-        v.set_if_neq(show(!fly && (on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel)))));
+        v.set_if_neq(show(fly || (on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel | Kind::Lift)))));
     }
     // 進み具合
-    let (a, b) = markers(&sim);
+    let (a, b) = markers(&sim, &m);
     let part = match m.stage {
         Stage::Portal => 0.0,
         Stage::Through => {
@@ -932,7 +1021,7 @@ fn hud(
             })
         }
         Stage::Done => 1.0,
-        s => m.part(s, &sim),
+        s => m.part(s),
     };
     for mut n in &mut fill {
         let w = percent(part * 100.0);
@@ -943,7 +1032,7 @@ fn hud(
     let list = m.list();
     for (l, mut t, mut c, mut n) in &mut labels {
         let new = match l {
-            Label::StageNo => format!("峠の道　{} / {} できた", list.iter().filter(|s| m.did(**s)).count(), list.len()),
+            Label::StageNo => format!("{}　{} / {} できた", sim.feat.places[m.now].name, list.iter().filter(|s| m.did(**s)).count(), list.len()),
             Label::StageTitle => m.stage.title().into(),
             Label::StageDetail => m.stage.detail().into(),
             Label::Task(k) => {
@@ -955,7 +1044,7 @@ fn hud(
                 } else if let Some(why) = m.needs(s) {
                     ("－", format!("　{why}"), Color::srgba(0.93, 0.915, 0.875, 0.3))
                 } else {
-                    let p = m.part(s, &sim);
+                    let p = m.part(s);
                     ("・", if p > 0.0 { format!("　{:.0}%", p * 100.0) } else { String::new() }, if s == m.stage { SHU } else { PAPER })
                 };
                 if c.0 != tint {

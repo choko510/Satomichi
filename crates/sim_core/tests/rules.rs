@@ -467,3 +467,39 @@ fn 舗装は土よりずっと硬い() {
     assert_ne!(w.terrain.kind(i), Kind::Asphalt, "続ければ抜ける");
     assert!(!w.paved.contains_key(&(i as u32)));
 }
+
+/// 川に落ちた土は下流へ消えて川は埋まらない。消えた量は記録に残り、総量は変わらない。
+#[test]
+fn 川に落ちた土は流れ去り総量は守られる() {
+    let mut w = flat(64, 10, 0);
+    // x が 24〜31 の帯を、岸より 1m 低い川にする
+    let mut bed = Vec::new();
+    for z in 0..64 {
+        for x in 24..32 {
+            let i = w.terrain.idx(x, z);
+            w.terrain.bedrock[i] = 9 * METER;
+            bed.push((i as u32, 9 * METER + METER / 20));
+        }
+    }
+    w.terrain.bed = bed.clone().into();
+    // 川の真ん中に、流れをせき止める高さ 5m の土の山
+    for z in 24..40 {
+        for x in 22..34 {
+            let i = w.terrain.idx(x, z);
+            w.terrain.soil[i] = 5 * METER as u32;
+            w.terrain.mark(x, z);
+        }
+    }
+    let start = w.loose_total();
+    for t in 0..2400u32 {
+        w.step(&[]);
+        if t % 100 == 0 {
+            check_total(&w, start);
+        }
+    }
+    check_total(&w, start);
+    assert!(w.ledger.washed > 0, "流れ去った量が残る");
+    for (i, top) in bed {
+        assert!(w.terrain.height(i as usize) <= top, "川が埋まらない");
+    }
+}

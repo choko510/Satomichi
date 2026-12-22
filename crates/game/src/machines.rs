@@ -1,4 +1,4 @@
-//! 重機4台。60Hz の刻みで動かし、描画のときに前後の刻みを補間する。
+//! 重機と軽トラ。60Hz の刻みで動かし、描画のときに前後の刻みを補間する。
 //!
 //! 車体の物理は自作。地面の高さと「そこが岩か」だけを聞けばよく、
 //! 掘った直後の形にそのまま追従できるため、剛体エンジンは使わない（PROGRESS.md に理由）。
@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// 走ったときに土を締める強さ（機種ごと）。排土板の重機は接地面が広く、沈みにくい
-const PACK: [u8; 4] = [12, 12, 6, 0];
+const PACK: [u8; KINDS] = [12, 12, 6, 0, 8, 60, 0];
+/// 乗れるものの種類の数
+pub const KINDS: usize = 7;
 
 /// 計算の刻み（秒）。
 pub const DT: f32 = 1.0 / 60.0;
@@ -24,25 +26,35 @@ pub enum Kind {
     Shovel,
     Dozer,
     Paver,
+    /// 高所作業車
+    Lift,
+    /// 振動ローラー
+    Roller,
+    /// 軽トラ
+    Truck,
 }
 impl Kind {
+    pub const ALL: [Kind; KINDS] = [Kind::Digger, Kind::Shovel, Kind::Dozer, Kind::Paver, Kind::Lift, Kind::Roller, Kind::Truck];
     pub fn model(self) -> &'static str {
-        ["digger", "shovel", "dozer", "paver"][self as usize]
+        ["digger", "shovel", "dozer", "paver", "lift", "roller", "truck"][self as usize]
     }
     pub fn name(self) -> &'static str {
-        ["掘削機", "ショベル", "ブルドーザー", "舗装機"][self as usize]
+        ["掘削機", "ショベル", "ブルドーザー", "舗装機", "高所作業車", "ローラー", "軽トラ"][self as usize]
     }
     /// 前後の長さの半分、左右の幅の半分、高さ（ぶつかりの判定に使う）
-    fn body(self) -> Vec3 {
+    pub fn body(self) -> Vec3 {
         [
             Vec3::new(1.26, 2.75, 2.1),
             Vec3::new(1.32, 2.6, 1.9),
             Vec3::new(1.26, 2.75, 1.7),
             Vec3::new(1.3, 2.9, 1.9),
+            Vec3::new(1.05, 1.6, 1.7),
+            Vec3::new(1.0, 1.6, 1.8),
+            Vec3::new(0.76, 1.65, 1.5),
         ][self as usize]
     }
     fn speed(self) -> f32 {
-        [2.4, 3.0, 3.4, 2.2][self as usize]
+        [2.4, 3.0, 3.4, 2.2, 2.6, 2.4, 14.0][self as usize]
     }
 }
 
@@ -147,6 +159,8 @@ const L2: f32 = 2.2;
 const TIP: Vec2 = Vec2::new(1.13, -0.85); // 前、上
 const EDGE: Vec3 = Vec3::new(0.0, 0.0, -2.74);
 pub const PAVE_HALF: f32 = 2.75;
+/// 高所作業車の腕の付け根から、かごまで（縮めたとき）
+const BASKET: f32 = 5.38;
 
 impl Machine {
     /// 履帯：左右の間隔、前後の半分、半径（m）
@@ -160,8 +174,10 @@ impl Machine {
             Kind::Shovel => [0.0, 0.75, -2.0, -0.6],
             Kind::Dozer => [0.0, 0.16, 0.0, 0.0],
             Kind::Paver => [0.0, 0.07, 0.0, 0.0],
+            Kind::Lift => [0.0, -0.2, 0.0, 0.0],
+            Kind::Roller | Kind::Truck => [0.0; 4],
         };
-        let track = [[1.95, 1.52, 0.43], [2.05, 1.43, 0.42], [1.9, 1.18, 0.47], [1.75, 1.07, 0.38]][kind as usize];
+        let track = [[1.95, 1.52, 0.43], [2.05, 1.43, 0.42], [1.9, 1.18, 0.47], [1.75, 1.07, 0.38], [1.9, 1.1, 0.4], [1.4, 1.12, 0.46], [1.24, 0.985, 0.272]][kind as usize];
         let j = Joints { a, ..default() };
         Self {
             kind,
@@ -176,7 +192,7 @@ impl Machine {
             track,
             cut_y: pos.y,
             grade: 0.0,
-            auto_level: true,
+            auto_level: kind != Kind::Lift,
             stroke: 0.0,
             stroke_at: Vec3::ZERO,
             working: 0.0,
@@ -255,6 +271,12 @@ impl Machine {
     pub fn edge(&self) -> Vec3 {
         let t = self.pose.at() * Transform::from_xyz(0.0, 0.5, 0.1).with_rotation(Quat::from_rotation_x(self.j.a[1]));
         t.transform_point(EDGE + Vec3::new(0.0, -0.5, -0.1))
+    }
+    /// かごに乗った人の目の位置（高所作業車）。
+    pub fn basket(&self, pose: &Pose, j: &Joints) -> Vec3 {
+        let turn = Quat::from_rotation_y(j.a[0]);
+        let t = pose.at() * Transform::from_xyz(0.0, 0.98, 0.0).with_rotation(turn) * Transform::from_xyz(0.0, 0.88, 0.72).with_rotation(Quat::from_rotation_x(j.a[1]));
+        t.transform_point(Vec3::NEG_Z * (BASKET + j.a[2])) + pose.rot() * turn * Vec3::new(0.0, 1.16, -0.7)
     }
     /// 舗装機の仕上げ板。
     pub fn screed(&self) -> Vec3 {
@@ -343,7 +365,7 @@ pub fn drive(mut sim: ResMut<Sim>, mut machines: ResMut<Machines>, players: Res<
     if sim.replay.is_some() {
         return; // 再生中は記録のとおりに動かす
     }
-    let spots: Vec<(Vec3, usize)> = machines.0.iter().enumerate().map(|(i, m)| (m.pose.pos, i)).collect();
+    let spots: Vec<(Pose, Kind)> = machines.0.iter().map(|m| (m.pose, m.kind)).collect();
     for (i, m) in machines.0.iter_mut().enumerate() {
         m.prev = m.pose;
         m.prev_j = m.j;
@@ -358,23 +380,46 @@ pub fn drive(mut sim: ResMut<Sim>, mut machines: ResMut<Machines>, players: Res<
                 m.moved = (f.dug + f.pushed) as f32 / 1.6e6 + f.paved as f32 * 0.001;
             }
         }
-        travel(sim, m, input, &spots, i);
+        if m.kind == Kind::Truck {
+            truck(sim, m, input, &spots, i);
+        } else {
+            travel(sim, m, input, &spots, i);
+        }
         if m.driver.is_some() {
             match m.kind {
                 Kind::Digger => digger(sim, m, input, who, i as u8),
                 Kind::Shovel => shovel(sim, m, input, who, i as u8),
                 Kind::Dozer => dozer(sim, m, input, who, i as u8),
                 Kind::Paver => paver(sim, m, input, who, i as u8),
+                Kind::Lift => lift(sim, m, input),
+                Kind::Roller => {
+                    // 走っている間、鉄の輪が細かくふるえる
+                    m.working = approach(m.working, (m.speed.abs() / 1.2).min(1.0), DT * 2.5);
+                    m.contact = (m.working > 0.3).then(|| m.pose.at().transform_point(Vec3::Z * 1.12 * m.speed.signum()));
+                }
+                Kind::Truck => m.working = 0.0,
             }
         } else {
             m.working = 0.0;
             m.contact = None;
         }
-        m.load += ((m.moved * [3.0, 4.0, 0.8, 1.0][m.kind as usize]).min(1.0) - m.load) * 0.12;
+        m.load += ((m.moved * [3.0, 4.0, 0.8, 1.0, 0.0, 0.0, 0.0][m.kind as usize]).min(1.0) - m.load) * 0.12;
     }
 }
 
-fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)], me: usize) {
+/// 重機どうしの、いちばん近いところのすき間。車体を、前後に並べた2つの丸とみなす。
+fn apart(a: &Pose, ka: Kind, b: &Pose, kb: Kind) -> f32 {
+    let rounds = |p: &Pose, k: Kind| {
+        let b = k.body();
+        let r = b.x + 0.12;
+        let f = Quat::from_rotation_y(p.yaw) * Vec3::NEG_Z * (b.y - r).max(0.0);
+        [(p.pos + f, r), (p.pos - f, r)]
+    };
+    let other = rounds(b, kb);
+    rounds(a, ka).iter().flat_map(|(p, r)| other.iter().map(move |(q, s)| (*p - *q).with_y(0.0).length() - r - s)).fold(f32::MAX, f32::min)
+}
+
+fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)], me: usize) {
     let busy = 1.0 - m.load * if m.kind == Kind::Dozer { 0.55 } else { 0.3 };
     let slow = if m.kind == Kind::Digger && input.primary { 0.42 } else if m.kind == Kind::Paver && input.primary { 0.6 } else { 1.0 };
     let fast = if input.run && !input.primary { 2.0 } else { 1.0 };
@@ -393,10 +438,12 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
     let edge = sim.world.terrain.size as f32 / 4.0 - 6.0;
     next.pos.x = next.pos.x.clamp(6.0, edge);
     next.pos.z = next.pos.z.clamp(6.0, edge);
-    let bump = |p: &Pose, now: Vec3| {
-        others.iter().any(|(q, k)| {
-            let d = |a: Vec3| (a - *q).with_y(0.0).length();
-            *k != me && (p.pos.y - q.y).abs() < 4.0 && d(p.pos) < 4.6 && d(p.pos) < d(now)
+    let bump = |p: &Pose, now: &Pose| {
+        others.iter().enumerate().any(|(k, (q, kind))| {
+            k != me && (p.pos.y - q.pos.y).abs() < 4.0 && {
+                let d = apart(p, m.kind, q, *kind);
+                d < 0.0 && d < apart(now, m.kind, q, *kind)
+            }
         })
     };
     // 前の履帯の足元が急に高ければ、壁とみなす
@@ -408,7 +455,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
             sim.ground(q + Vec3::Y * 0.8) > p.pos.y + 1.25 + (m.pose.pitch * s).max(0.0) * 2.0
         })
     };
-    let bad = |sim: &Sim, p: &Pose| m.blocked(sim, p) || bump(p, m.pose.pos) || (m.speed != 0.0 && wall(sim, p));
+    let bad = |sim: &Sim, p: &Pose| m.blocked(sim, p) || bump(p, &m.pose) || (m.speed != 0.0 && wall(sim, p));
     if bad(sim, &next) && !m.blocked(sim, &m.pose) {
         // 回るだけ、進むだけ、を順に試す
         let turn = Pose { pos: m.pose.pos, ..next };
@@ -513,6 +560,145 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Vec3, usize)
             }
         }
     }
+}
+
+/// 高所作業車の腕。ホイールで上げ下げし、右ボタンの間は見ている方へ回す。
+fn lift(sim: &Sim, m: &mut Machine, input: &Input) {
+    m.stroke_at.y = (m.stroke_at.y + input.wheel * 0.075).clamp(0.0, 1.0);
+    let want = -0.2 + m.stroke_at.y * 1.28;
+    let was = m.j;
+    m.j.a[1] = approach(m.j.a[1], want, DT * 0.42);
+    m.j.a[2] = approach(m.j.a[2], crate::cavelight::smooth(0.1, 1.0, m.stroke_at.y) * 3.5, DT * 1.5);
+    if input.secondary {
+        let d = m.pose.rot().inverse() * input.look;
+        let turn = wrap(f32::atan2(-d.x, -d.z) - m.j.a[0]);
+        m.j.a[0] = wrap(m.j.a[0] + turn.clamp(-DT * 0.8, DT * 0.8));
+    }
+    // かごが岩に当たる手前で止める
+    let near = |m: &Machine| {
+        let e = m.basket(&m.pose, &m.j);
+        [Vec3::ZERO, Vec3::NEG_Y * 1.0, m.forward() * 0.8].iter().any(|d| sim.world.solid(to_g(e + *d)))
+    };
+    if near(m) {
+        let now = m.j;
+        m.j = was;
+        if near(m) {
+            m.j = now; // はじめから当たっているなら、動けるようにする
+        }
+    }
+    let moved = (m.j.a[0] - was.a[0]).abs() + (m.j.a[1] - was.a[1]).abs();
+    m.working = approach(m.working, if moved > 1e-4 || input.primary { 0.6 } else { 0.0 }, DT * 3.0);
+    m.contact = None;
+}
+
+/// 軽トラ。タイヤで走り、曲がり、横転しても少したつと起き上がる。
+fn truck(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)], me: usize) {
+    const BASE: f32 = 1.97;
+    let v = m.speed;
+    // 横転の残り時間。その間は何もできない
+    let tipped = m.stroke > 0.0;
+    let go = if tipped || m.driver.is_none() { Vec2::ZERO } else { input.go };
+    let top = if input.run { 19.0 } else { 12.5 };
+    let push = if go.y > 0.05 {
+        if v < -0.2 { 8.0 } else { 3.9 * (1.0 - (v / top).max(0.0).powi(2)) }
+    } else if go.y < -0.05 {
+        if v > 0.2 { -8.5 } else { -2.6 * (1.0 + (v / 4.5).min(0.0)) }
+    } else {
+        -v.signum() * (0.9f32).min(v.abs() / DT) - if input.jump { v.signum() * 7.0f32.min(v.abs() / DT) } else { 0.0 }
+    };
+    // 道を外れると、タイヤが取られる
+    let g = &sim.world.terrain;
+    let c = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(g.size - 1);
+    let i = c(m.pose.pos.z) * g.size + c(m.pose.pos.x);
+    let hard = matches!(g.kind(i), sim_core::Kind::Asphalt | sim_core::Kind::Gravel) || m.pose.pos.y < g.height(i) as f32 / METER as f32 - 2.0;
+    let drag = if hard { 0.006 } else { 0.05 } * v * v.abs() + if hard { 0.0 } else { v * 0.35 };
+    let hill = if v.abs() > 0.15 || go.y != 0.0 { -m.pose.pitch.sin() * 7.0 } else { 0.0 };
+    m.speed = v + (push - drag + hill) * DT;
+    if go.y == 0.0 && m.speed.abs() < 0.12 {
+        m.speed = 0.0;
+    }
+    let sharp = 0.56 / (1.0 + (v.abs() / 7.5).powi(2));
+    m.j.a[0] = approach(m.j.a[0], -go.x * sharp, DT * if go.x == 0.0 { 2.4 } else { 1.5 });
+    let grip = if hard { 7.5 } else { 4.2 };
+    let rate = (m.speed * m.j.a[0].tan() / BASE).clamp(-grip / v.abs().max(1.0), grip / v.abs().max(1.0));
+    m.turn += (rate - m.turn) * 0.25;
+    let mut next = m.pose;
+    next.yaw = wrap(next.yaw + m.turn * DT);
+    let f = Quat::from_rotation_y(next.yaw) * Vec3::NEG_Z;
+    next.pos += f * m.speed * DT;
+    let edge = sim.world.terrain.size as f32 / 4.0 - 5.0;
+    next.pos.x = next.pos.x.clamp(5.0, edge);
+    next.pos.z = next.pos.z.clamp(5.0, edge);
+    let bump = |p: &Pose| {
+        others.iter().enumerate().any(|(k, (q, kind))| k != me && (p.pos.y - q.pos.y).abs() < 3.0 && apart(p, m.kind, q, *kind) < apart(&m.pose, m.kind, q, *kind).min(0.0))
+            || sim.trees.near(p.pos, 0.95).any(|(_, t)| (Vec2::new(p.pos.x, p.pos.z) - t.at).length() < (m.pose.pos.xz() - t.at).length())
+    };
+    let ahead = next.pos + f * (BASE / 2.0 + 0.6) * m.speed.signum();
+    let step = m.speed != 0.0 && sim.ground(ahead + Vec3::Y * 0.9) > next.pos.y + 0.75 + (m.pose.pitch * m.speed.signum()).max(0.0) * 1.8;
+    if (m.blocked(sim, &next) || bump(&next) || step) && !m.blocked(sim, &m.pose) {
+        // こすれるだけなら、壁に沿ってすべる
+        let r = f.cross(Vec3::Y);
+        let slide = [r, -r].into_iter().map(|d| Pose { pos: next.pos + d * 0.05, ..next }).find(|q| !m.blocked(sim, q) && !bump(q) && !step);
+        match slide {
+            Some(q) => {
+                next = q;
+                m.speed *= 0.98;
+            }
+            None => {
+                m.load = (m.speed.abs() / 6.0).min(1.0);
+                next = m.pose;
+                m.speed *= -0.22;
+            }
+        }
+    }
+    let r = f.cross(Vec3::Y);
+    let (w, h) = (0.62, BASE / 2.0);
+    let y = |a: f32, b: f32| sim.ground(next.pos + f * a * h + r * b * w + Vec3::Y * 0.7);
+    let (fl, fr, bl, br) = (y(1.0, -1.0), y(1.0, 1.0), y(-1.0, -1.0), y(-1.0, 1.0));
+    let lean = ((fl + bl - fr - br) / 2.0 / (2.0 * w)).atan();
+    let side = m.speed * m.turn;
+    if !tipped && m.driver.is_some() && (lean.abs() > 0.72 || (side.abs() > 6.8 && lean.abs() > 0.2 && lean.signum() == side.signum())) {
+        m.stroke = 1.9;
+        m.stroke_at.x = lean.signum();
+    }
+    let pitch = ((fl + fr - bl - br) / 2.0 / (2.0 * h)).atan().clamp(-0.8, 0.8) + (push * 0.007).clamp(-0.05, 0.05);
+    let mut roll = -lean.clamp(-0.7, 0.7) - side * 0.011;
+    let mut soft = 11.0;
+    if tipped {
+        m.stroke = (m.stroke - DT).max(0.0);
+        m.speed *= 0.97;
+        if m.stroke > 0.7 {
+            roll = -m.stroke_at.x * 1.45;
+            soft = 5.0;
+        }
+    }
+    let k = 1.0 - (-soft * DT).exp();
+    next.pitch += (pitch - next.pitch) * k;
+    next.roll += (roll - next.roll) * k;
+    let target = (fl + fr + bl + br) / 4.0 + next.roll.sin().abs() * 0.55;
+    if target < next.pos.y - 0.1 {
+        m.fall += 9.8 * DT;
+        next.pos.y = (next.pos.y - m.fall * DT).max(target);
+    } else {
+        if m.fall > 2.5 {
+            m.load = (m.fall / 7.0).min(1.0); // 着地の衝撃
+        }
+        m.fall = 0.0;
+        next.pos.y += (target - next.pos.y) * (1.0 - (-20.0 * DT).exp());
+    }
+    let moved = (next.pos - m.pose.pos).dot(f);
+    m.j.track[0] += moved;
+    m.j.track[1] += moved;
+    m.pose = next;
+    // 川に落ちたら、いちばん近い置き場のそばへ引き上げる
+    if sim.world.tick.is_multiple_of(20) && sim.water(m.pose.pos).is_some_and(|y| y > m.pose.pos.y + 0.75) {
+        let near = sim.feat.places.iter().map(|p| crate::sim::feature_point(p.start)).min_by(|a, b| a.distance_squared(m.pose.pos).total_cmp(&b.distance_squared(m.pose.pos)));
+        if let Some(p) = near {
+            m.place(p.with_y(sim.surface(p.x, p.z)), m.pose.yaw);
+            m.stroke = 0.0;
+        }
+    }
+    m.contact = (!hard && m.speed.abs() > 3.0).then(|| m.pose.pos - f * 1.1);
 }
 
 /// 車体から見た方向に直す。返すのは左右の角度と上下の角度。
@@ -814,8 +1000,9 @@ fn build_bodies(mut commands: Commands, models: Option<Res<Models>>, machines: R
     let (shoe, shoe_mat) = models.mesh("track_shoe");
     for (i, m) in machines.0.iter().enumerate().skip(n) {
         let e = models.spawn(&mut commands, m.kind.model(), m.pose.at());
-        let count = (loop_len(m.track) / SHOE).round() as usize;
-        let width = [0.52, 0.55, 0.56, 0.36][m.kind as usize];
+        // 履帯のないものには、板を付けない
+        let count = if matches!(m.kind, Kind::Roller | Kind::Truck) { 0 } else { (loop_len(m.track) / SHOE).round() as usize };
+        let width = [0.52, 0.55, 0.56, 0.36, 0.4, 0.0, 0.0][m.kind as usize];
         let shoes = [0, 1].map(|_| {
             (0..count)
                 .map(|_| {
@@ -887,6 +1074,7 @@ fn pose_bodies(
         }
         let model = m.kind.model();
         let mut rot: BTreeMap<&str, Quat> = BTreeMap::new();
+        let mut slip: Option<(&str, Vec3)> = None;
         let x = Quat::from_rotation_x;
         let y = Quat::from_rotation_y;
         match m.kind {
@@ -913,11 +1101,37 @@ fn pose_bodies(
                 rot.insert("wing_L", Quat::from_rotation_z(-w));
                 rot.insert("wing_R", Quat::from_rotation_z(w));
             }
+            Kind::Lift => {
+                rot.insert("turret", y(j.a[0]));
+                rot.insert("boom", x(j.a[1]));
+                rot.insert("basket", x(-j.a[1]));
+                slip = Some(("tele", Vec3::NEG_Z * j.a[2]));
+            }
+            Kind::Roller => {
+                let q = x(-j.track[0].midpoint(j.track[1]) / m.track[2]);
+                rot.insert("drum_F", q);
+                rot.insert("drum_B", q);
+            }
+            Kind::Truck => {
+                let q = x(-j.track[0] / m.track[2]);
+                for n in ["wheel_0L", "wheel_0R"] {
+                    rot.insert(n, y(j.a[0]) * q);
+                }
+                for n in ["wheel_1L", "wheel_1R"] {
+                    rot.insert(n, q);
+                }
+                rot.insert("handle", Quat::from_axis_angle(Vec3::new(0.0, 0.69, 0.72).normalize(), j.a[0] * 7.0));
+            }
         }
         for (name, q) in &rot {
             if let Some(mut p) = parts.0.get(*name).and_then(|e| at.get_mut(*e).ok()) {
                 p.rotation = *q;
             }
+        }
+        if let Some((n, to)) = slip
+            && let Some(mut p) = parts.0.get(n).and_then(|e| at.get_mut(*e).ok())
+        {
+            p.translation = to;
         }
         // 油圧の筒と棒を、互いに向き合わせる
         let world = |part: &str| -> Transform {
@@ -960,18 +1174,38 @@ fn at_rot(rot: &BTreeMap<&str, Quat>, n: &str) -> Quat {
     rot.get(n).copied().unwrap_or(Quat::IDENTITY)
 }
 
-/// 起点の近くに4台を並べる。
-pub fn park(sim: &Sim) -> Machines {
-    let y = crate::sim::feature_point(sim.feat.yard);
+/// 場所 `k` の置き場に、全部を並べる。
+pub fn park(sim: &Sim, k: usize) -> Machines {
+    let place = &sim.feat.places[k];
+    let y = crate::sim::feature_point(place.yard);
     // 乗ってすぐ前へ出られるよう、ほかの重機の正面には置かない
-    let list = [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -7.5), (Kind::Paver, -1.0, -12.5)];
-    Machines(
-        list.map(|(k, x, z)| {
+    let list: [(Kind, f32, f32); KINDS - 1] = if place.kind.cliff() {
+        [(Kind::Digger, -1.8, -3.5), (Kind::Shovel, -8.2, 1.0), (Kind::Dozer, 1.9, 3.0), (Kind::Paver, -5.0, 6.0), (Kind::Lift, 5.2, -2.5), (Kind::Roller, 8.0, 3.0)]
+    } else {
+        [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -7.5), (Kind::Paver, -1.0, -12.5), (Kind::Lift, -2.0, 14.5), (Kind::Roller, 2.0, 5.5)]
+    };
+    let yaw = if place.kind.cliff() { 0.0 } else { -FRAC_PI_2 };
+    let mut all: Vec<Machine> = list
+        .map(|(k, x, z)| {
             let p = Vec3::new(y.x + x, 0.0, y.z + z);
-            Machine::new(k, p.with_y(sim.surface(p.x, p.z)), -FRAC_PI_2)
+            Machine::new(k, p.with_y(sim.surface(p.x, p.z)), yaw)
         })
-        .into(),
-    )
+        .into();
+    // 軽トラは、もとからある道の端に、工事の起点を向けて止める
+    let (a, b) = (crate::sim::feature_point(place.line[0]), crate::sim::feature_point(place.line[1]));
+    // 起点に近すぎると、そこに置いた道具や、出入りする重機のじゃまになる
+    let road = sim.feat.roads.iter().flat_map(|r| r.points.windows(2)).flat_map(|w| {
+        let (p, q) = (crate::sim::feature_point(w[0]), crate::sim::feature_point(w[1]));
+        (0..8).map(move |k| p.lerp(q, k as f32 / 8.0))
+    });
+    let road = road.filter(|p| p.with_y(0.0).distance(a.with_y(0.0)) > 9.0);
+    let back = (a - b).with_y(0.0).normalize_or(Vec3::NEG_X);
+    let want = a + back * 11.0;
+    let p = road.min_by(|p, q| p.distance_squared(want).total_cmp(&q.distance_squared(want))).unwrap_or(want);
+    let d = (p - a).with_y(0.0).normalize_or(back);
+    let p = p + d.cross(Vec3::Y) * 1.1;
+    all.push(Machine::new(Kind::Truck, p.with_y(sim.surface(p.x, p.z)), f32::atan2(d.x, d.z)));
+    Machines(all)
 }
 
 /// いろいろな場所と向きに重機を置き、前後左右のどの操作でも動けない姿勢を集める。返すのは、試した数と動けない姿勢。
@@ -979,7 +1213,7 @@ pub fn park(sim: &Sim) -> Machines {
 pub fn stuck_poses(sim: &mut Sim, near: Vec3, step: f32) -> (usize, Vec<(Kind, Vec3, f32)>) {
     let (mut n, mut all) = (0, vec![]);
     let gos = [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::Y, Vec2::NEG_Y];
-    for kind in [Kind::Digger, Kind::Shovel, Kind::Dozer, Kind::Paver] {
+    for kind in [Kind::Digger, Kind::Shovel, Kind::Dozer, Kind::Paver, Kind::Lift, Kind::Roller] {
         for k in 0..13 * 13 * 12 {
             let (ix, iz, iy) = (k % 13 - 6, k / 13 % 13 - 6, k / 169);
             let at = near + Vec3::new(ix as f32, 0.0, iz as f32) * step;
@@ -1010,9 +1244,9 @@ pub fn stuck_poses(sim: &mut Sim, near: Vec3, step: f32) -> (usize, Vec<(Kind, V
 
 /// 置き場の `i` 番目の重機をまっすぐ走らせ、前へ進めた距離と、よけて横へそれた距離を返す。
 #[cfg(test)]
-pub fn drive_off(sim: &mut Sim, i: usize) -> (f32, f32) {
-    let mut all = park(sim).0;
-    let spots: Vec<_> = all.iter().enumerate().map(|(k, m)| (m.pose.pos, k)).collect();
+pub fn drive_off(sim: &mut Sim, k: usize, i: usize) -> (f32, f32) {
+    let mut all = park(sim, k).0;
+    let spots: Vec<_> = all.iter().map(|m| (m.pose, m.kind)).collect();
     let (from, f) = (all[i].pose.pos, all[i].forward());
     for _ in 0..60 * 4 {
         travel(sim, &mut all[i], &Input { go: Vec2::Y, ..default() }, &spots, i);

@@ -66,10 +66,12 @@ pub struct Trunk {
     pub r: f32,
     /// もとの地表（0.01mm）
     base: i32,
+    /// 根元の広がり（m）。竹は、ひと株に何本も生える
+    wide: f32,
     pub up: bool,
 }
 impl Trees {
-    fn new(sites: &[sim_core::worldgen::Site], base: &sim_core::Terrain) -> Self {
+    fn new(sites: &[sim_core::worldgen::Site], base: &sim_core::Terrain, seed: u32) -> Self {
         use sim_core::worldgen::tree;
         let n = base.tiles();
         let mut t = Self { tiles: vec![Vec::new(); n * n], ..default() };
@@ -80,7 +82,9 @@ impl Trees {
             let tile = (z as usize / sim_core::TILE).min(n - 1) * n + (x as usize / sim_core::TILE).min(n - 1);
             t.tiles[tile].push(t.list.len() as u32);
             let at = Vec2::new(s.x as f32, s.z as f32) / METER_G as f32;
-            t.list.push(Trunk { at, r, base: base.height_clamped(x, z), up: true });
+            let y = base.height_clamped(x, z);
+            let bamboo = crate::foliage::look(s.kind, Vec3::new(at.x, y as f32 / METER as f32, at.y), seed) == 9;
+            t.list.push(Trunk { at, r, base: y, wide: if bamboo { 2.3 * k } else { 0.7 }, up: true });
         }
         t
     }
@@ -103,7 +107,13 @@ impl Trees {
                 }
                 let h = |dx: f32, dz: f32| t.height_clamped(((q.at.x + dx) * 4.0) as i32, ((q.at.y + dz) * 4.0) as i32);
                 let d = h(0.0, 0.0) - q.base;
-                let up = (-METER * 45 / 100..METER * 16 / 10).contains(&d);
+                // 舗装の上や、そのすぐ脇には残さない
+                let paved = (0..17i32).any(|k: i32| {
+                    let v = q.at + Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * q.wide * ((k + 7) / 8) as f32 / 2.0;
+                    let c = |v: f32| ((v * 4.0) as i32).clamp(0, t.size as i32 - 1);
+                    t.kind(t.idx(c(v.x), c(v.y))) == sim_core::Kind::Asphalt
+                });
+                let up = !paved && (-METER * 45 / 100..METER * 16 / 10).contains(&d);
                 if !all && !up {
                     // 低いほうへ倒れる
                     let down = Vec2::new((h(-1.0, 0.0) - h(1.0, 0.0)) as f32, (h(0.0, -1.0) - h(0.0, 1.0)) as f32);
@@ -211,7 +221,7 @@ impl Sim {
             })
             .collect();
         s.houses = s.solids.len();
-        s.trees = Trees::new(&s.feat.trees, &s.base);
+        s.trees = Trees::new(&s.feat.trees, &s.base, s.world.cfg.seed);
         s.trees.refresh(&s.world.terrain, true);
         s
     }
@@ -275,6 +285,14 @@ impl Sim {
         let r = (p.y * METER as f32) as i32;
         let g = |i: i32, j: i32| self.world.ground(x as i32 + i, z as i32 + j, r) as f32 / METER as f32;
         (g(0, 0) * (1.0 - a) + g(1, 0) * a) * (1.0 - b) + (g(0, 1) * (1.0 - a) + g(1, 1) * a) * b
+    }
+
+    /// 川や支流の中なら、その水面の高さ（m）。
+    pub fn water(&self, p: Vec3) -> Option<f32> {
+        [(&self.feat.river, self.feat.river_half), (&self.feat.stream, self.feat.stream_half)].into_iter().find_map(|(line, half)| {
+            let q = line.iter().map(|q| feature_point(*q)).min_by(|a, b| a.xz().distance_squared(p.xz()).total_cmp(&b.xz().distance_squared(p.xz())))?;
+            (q.xz().distance(p.xz()) < half as f32 / METER_G as f32 + 2.0).then_some(q.y)
+        })
     }
 
     /// 工事を始める前の、地表の高さ（m）。

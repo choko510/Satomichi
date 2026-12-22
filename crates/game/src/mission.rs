@@ -3,6 +3,7 @@
 //! 道筋は決めつけない。どこを通っても、起点から終点まで「車が走れる」ことだけを調べる。
 //! 進み具合は全員で一致させるものなので、判定は整数と刻み番号だけで行う。
 
+use crate::cliff::Cliff;
 use crate::finish::{Cart, Cue, Dir2Bits, Finish, Sfx};
 use crate::player::{Notice, Players, Site};
 use crate::props::{Models, VillageLight};
@@ -10,6 +11,7 @@ use crate::sim::{Sim, feature_point, len_g, to_g};
 use crate::sky::Sky;
 use bevy::{light::VolumetricLight, prelude::*};
 use serde::{Deserialize, Serialize};
+use sim_core::worldgen::SiteKind;
 use sim_core::{CELL, EditKind, METER, Shape, SimEvent, Sink, World};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::cmp::Reverse;
@@ -18,13 +20,23 @@ use std::cmp::Reverse;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 pub enum Stage {
     #[default]
+    /// 山側を切る
+    Cut,
     Portal,
     Through,
     Shape,
+    /// 浮いた石を落とす
+    Scale,
+    /// 法面を守る
+    Slope,
     Spray,
     Pave,
     Form,
     Lamp,
+    /// 締め固める
+    Roll,
+    /// ガードレール
+    Rail,
     Line,
     Bus,
     Done,
@@ -32,18 +44,28 @@ pub enum Stage {
 impl Stage {
     pub const TUNNEL: [Stage; 9] =
         [Stage::Portal, Stage::Through, Stage::Shape, Stage::Spray, Stage::Pave, Stage::Form, Stage::Lamp, Stage::Line, Stage::Bus];
+    pub const CLIFF: [Stage; 9] =
+        [Stage::Cut, Stage::Shape, Stage::Scale, Stage::Slope, Stage::Pave, Stage::Roll, Stage::Rail, Stage::Line, Stage::Bus];
+    pub const DEEP: [Stage; 14] = [
+        Stage::Cut, Stage::Portal, Stage::Through, Stage::Shape, Stage::Scale, Stage::Slope, Stage::Spray, Stage::Pave, Stage::Roll, Stage::Form, Stage::Lamp, Stage::Rail, Stage::Line, Stage::Bus,
+    ];
     /// (見出し、一覧での短い名前、やること)
     const fn words(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Stage::Cut => ("山側を切る", "切り開く", "掘削機で道筋に沿って進む。上の岩は勾配どおりに切れ、土は谷側へ落ちる"),
+            Stage::Scale => ("浮いた石を落とす", "浮石", "手持ちの削岩機（1キー）で突く。高い所は高所作業車から"),
+            Stage::Slope => ("法面を守る", "法面", "高所作業車で網を垂らして留めるか、吹き付ける。混ぜてもいい"),
+            Stage::Roll => ("路面を締める", "転圧", "ローラーで、舗装の端から端まで走る"),
+            Stage::Rail => ("ガードレールを立てる", "ガードレール", "谷側の印に、支柱を打ち込む（6キー）"),
             Stage::Portal => ("坑口をあける", "坑口", "掘削機に乗り、旗の立つ岩壁を掘り始める"),
-            Stage::Through => ("山を貫く", "貫通", "集落の側まで掘り抜く。光の線に沿って掘ると、きれいな形になる"),
-            Stage::Shape => ("道の形にする", "道の形", "ずりを谷に盛り、ならして、端から端まで走れる坂にする"),
+            Stage::Through => ("山を貫く", "貫通", "向こう側まで掘り抜く。光の線に沿って掘ると、きれいな形になる"),
+            Stage::Shape => ("道の形にする", "道の形", "土を低い所へ押してならし、端から端まで走れる道にする"),
             Stage::Spray => ("岩肌を吹き付ける", "吹き付け", "坑内の壁と天井を、灰色に塗りつぶす"),
-            Stage::Pave => ("舗装する", "舗装", "舗装機で、起点から集落の道までつなぐ"),
+            Stage::Pave => ("舗装する", "舗装", "舗装機で、起点から終点の道までつなぐ"),
             Stage::Form => ("壁を作る", "型枠", "型枠台車を押し、コンクリートを流して外す"),
             Stage::Lamp => ("照明を付ける", "照明", "天井の赤い印に、照明を取り付ける（6キー）"),
-            Stage::Line => ("白線を引く", "白線", "ラインマーカーを押して、道の両端と真ん中に線を引く"),
-            Stage::Bus => ("一番バスを迎える", "開通", "峠の向こうから、最初のバスがやって来る"),
+            Stage::Line => ("白線を引く", "白線", "ラインマーカーを押して、目安の赤い線をなぞる"),
+            Stage::Bus => ("最初の車を迎える", "開通", "つながった道を、最初の車がやって来る"),
             Stage::Done => ("開通", "開通", "道がつながった。このまま好きに掘ってもいい"),
         }
     }
@@ -57,10 +79,14 @@ impl Stage {
         self.words().2
     }
     /// これより先に終えておく作業。
-    fn after(self) -> &'static [Stage] {
+    fn after(self, kind: SiteKind) -> &'static [Stage] {
         match self {
+            Stage::Portal if kind.cliff() => &[Stage::Cut],
             Stage::Through => &[Stage::Portal],
-            Stage::Shape | Stage::Spray | Stage::Pave => &[Stage::Through],
+            Stage::Shape | Stage::Spray | Stage::Pave if kind.bore() => &[Stage::Through],
+            Stage::Scale if kind.bore() => &[Stage::Shape],
+            Stage::Shape | Stage::Pave | Stage::Scale => &[Stage::Cut],
+            Stage::Slope => &[Stage::Scale],
             _ => &[],
         }
     }
@@ -69,6 +95,10 @@ impl Stage {
 /// 1つの場所の依頼。
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// 場所の番号と種類
+    pub place: usize,
+    pub kind: SiteKind,
+    pub cliff: Cliff,
     /// 今のおすすめの作業。ほかの作業も、できる所から進めてよい
     pub stage: Stage,
     pub done: BTreeSet<Stage>,
@@ -94,7 +124,11 @@ pub struct Job {
 }
 impl Job {
     pub fn list(&self) -> &'static [Stage] {
-        &Stage::TUNNEL
+        match self.kind {
+            SiteKind::Tunnel => &Stage::TUNNEL,
+            SiteKind::Cliff => &Stage::CLIFF,
+            SiteKind::Deep => &Stage::DEEP,
+        }
     }
     pub fn did(&self, s: Stage) -> bool {
         self.done.contains(&s)
@@ -102,11 +136,11 @@ impl Job {
     /// 今できる作業か。
     pub fn can(&self, s: Stage) -> bool {
         !self.did(s)
-            && s.after().iter().all(|a| self.did(*a))
+            && s.after(self.kind).iter().all(|a| self.did(*a))
             && match s {
                 Stage::Form => !self.fin.blocks().is_empty(),
                 Stage::Lamp => self.fin.blocks > 0,
-                Stage::Line => self.fin.len() > 6.0,
+                Stage::Line | Stage::Roll | Stage::Rail => self.fin.len() > 6.0,
                 Stage::Bus => self.list().iter().all(|a| *a == Stage::Bus || self.did(*a)),
                 _ => true,
             }
@@ -118,8 +152,11 @@ impl Job {
         }
         Some(match s {
             Stage::Through => "坑口の後",
-            Stage::Shape | Stage::Spray | Stage::Pave => "貫通の後",
-            Stage::Form | Stage::Line => "舗装した所から",
+            Stage::Scale if self.kind.bore() => "道の形の後",
+            Stage::Portal | Stage::Scale => "切り開いた後",
+            Stage::Slope => "浮石の後",
+            Stage::Shape | Stage::Spray | Stage::Pave => if self.kind.bore() { "貫通の後" } else { "切り開いた後" },
+            Stage::Form | Stage::Line | Stage::Roll | Stage::Rail => "舗装した所から",
             Stage::Lamp => "壁ができた所から",
             _ => "全部の後",
         })
@@ -129,15 +166,22 @@ impl Job {
         self.gaps[usize::from(s == Stage::Pave)]
     }
     /// 進み具合（0〜1）。
-    pub fn part(&self, s: Stage, sim: &Sim) -> f32 {
+    pub fn part(&self, s: Stage) -> f32 {
         if self.did(s) {
             return 1.0;
         }
-        let f = &self.fin;
+        let (f, c) = (&self.fin, &self.cliff);
+        let whole = if f.whole { 1.0 } else { 0.5 };
+        let near = |v: f32| (v / crate::finish::ENOUGH).min(0.99);
         match s {
+            Stage::Cut => (c.cut / CUT_ENOUGH).min(0.99),
+            Stage::Scale if !c.rocks.is_empty() => c.rocks.iter().filter(|r| r.fell).count() as f32 / c.rocks.len() as f32,
+            Stage::Slope => near(c.slope_part()),
+            Stage::Roll => near(c.rolled_part(f)) * whole,
+            Stage::Rail => (c.posts.len() as f32 / c.slots(f).len().max(1) as f32).min(0.99) * whole,
             Stage::Shape | Stage::Pave => self.gap(s).map_or(0.0, |g| {
-                let (a, b) = (feature_point(sim.feat.start), feature_point(sim.feat.goal));
-                ((g - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 0.99)
+                let p = &self.cliff.plan;
+                crate::finish::project(p, g).map_or(0.0, |(s, _)| s / p[p.len() - 1].s).clamp(0.0, 0.99)
             }),
             Stage::Spray => (f.coat.share.unwrap_or(0.0) / crate::finish::ENOUGH).min(0.99),
             Stage::Form => f.blocks as f32 / f.blocks().len().max(1) as f32 * if f.whole { 1.0 } else { 0.5 },
@@ -159,15 +203,35 @@ impl Job {
     }
 }
 
+/// 切り開いたとみなす割合
+const CUT_ENOUGH: f32 = 0.97;
+
 /// すべての場所の依頼。`now` は、今いる場所の番号で、その依頼の中身は直接読み書きできる。
 #[derive(Resource, Clone, Serialize, Deserialize)]
 pub struct Mission {
     pub jobs: Vec<Job>,
     pub now: usize,
 }
+/// 山ができるまでの、仮の1件。
 impl Default for Mission {
     fn default() -> Self {
         Self { jobs: vec![Job::default()], now: 0 }
+    }
+}
+impl Mission {
+    pub fn new(sim: &Sim) -> Self {
+        let one = |(place, p): (usize, &sim_core::worldgen::Place)| {
+            let mut j = Job { place, kind: p.kind, ..default() };
+            j.fin.narrow = p.kind.cliff();
+            j.cliff.plan = crate::cliff::plan(sim, place);
+            j.refresh();
+            j
+        };
+        Self { jobs: sim.feat.places.iter().enumerate().map(one).collect(), now: 0 }
+    }
+    /// 開通した道の数。
+    pub fn opened(&self) -> usize {
+        self.jobs.iter().filter(|j| j.did(Stage::Bus)).count()
     }
 }
 impl std::ops::Deref for Mission {
@@ -253,16 +317,19 @@ fn stand(w: &World, x: i16, z: i16, y_ref: i32, paved: bool) -> Option<i32> {
 }
 
 impl Search {
-    fn new(sim: &Sim, paved: bool) -> Option<Self> {
+    fn new(sim: &Sim, place: usize, paved: bool) -> Option<Self> {
         let m = |p: [i64; 3]| [(p[0] / 1024) as i32, (p[1] / 1024) as i32];
-        let (a, b) = (m(sim.feat.start), m(sim.feat.goal));
+        let (a, b) = (m(sim.feat.places[place].start), m(sim.feat.places[place].goal));
         // 起点の少し手前（すでにある道の上）から始める
-        let y0 = sim.feat.start[2] as i32;
+        let y0 = sim.feat.places[place].start[2] as i32;
         let mut first = None;
+        let to = feature_point(sim.feat.places[place].line[1]) - feature_point(sim.feat.places[place].start);
+        let back = to.with_y(0.0).normalize_or(Vec3::X) * -2.0;
+        let back = [back.x.round() as i32, back.z.round() as i32];
         'find: for r in 0..6 {
             for dz in -r..=r {
                 for dx in -r..=r {
-                    let (x, z) = ((a[0] - 2 + dx) as i16, (a[1] + dz) as i16);
+                    let (x, z) = ((a[0] + back[0] + dx) as i16, (a[1] + back[1] + dz) as i16);
                     if let Some(y) = stand(&sim.world, x, z, y0, paved) {
                         first = Some(Node { x, z, level: (y / (METER * 2)) as i16, y });
                         break 'find;
@@ -271,8 +338,10 @@ impl Search {
             }
         }
         let n = first?;
-        let lo = [a[0].min(b[0]) - 40, a[1].min(b[1]) - 45];
-        let hi = [a[0].max(b[0]) + 30, a[1].max(b[1]) + 45];
+        let line: Vec<[i32; 2]> = sim.feat.places[place].line.iter().map(|p| m(*p)).collect();
+        let edge = |k: usize, f: fn(i32, i32) -> i32| line.iter().map(|p| p[k]).reduce(f).unwrap_or(0);
+        let lo = [edge(0, i32::min) - 40, edge(1, i32::min) - 45];
+        let hi = [edge(0, i32::max) + 30, edge(1, i32::max) + 45];
         let mut s = Search {
             paved,
             goal: b,
@@ -342,13 +411,17 @@ impl Node {
     }
 }
 
-/// 坑内のつながりを調べる。返すのは、いちばん大きい空洞の大きさ（m³）と、外への口。
-pub fn cavity(w: &World) -> (usize, Vec<Vec3>) {
+/// 坑内のつながりを、道筋 `line` のまわりだけで調べる。返すのは、いちばん大きい空洞の大きさ（m³）と、外への口。
+pub fn cavity(w: &World, line: &[crate::works::Sta]) -> (usize, Vec<Vec3>) {
     let void = |p: [i32; 3]| {
         w.voxels.get(p[0], p[1], p[2]) < 0 && w.terrain.height_clamped(p[0], p[2]) > p[1] * CELL
     };
     let mut left: BTreeSet<[i32; 3]> = BTreeSet::new();
     for k in w.voxels.blocks.keys() {
+        let mid = Vec2::new(k[0] as f32, k[2] as f32) * 8.0 + 4.0;
+        if !line.iter().step_by(4).any(|s| s.p.xz().distance_squared(mid) < 1600.0) {
+            continue;
+        }
         for i in 0..512 {
             let o = [i & 7, (i >> 3) & 7, i >> 6];
             let p = [0, 1, 2].map(|a| k[a] as i32 * 32 + o[a] * 4 + 2);
@@ -385,18 +458,12 @@ pub fn cavity(w: &World) -> (usize, Vec<Vec3>) {
     best
 }
 
-/// 起点と終点を結ぶ直線が、山に入るところと出るところ。
-pub fn markers(sim: &Sim) -> (Vec3, Vec3) {
-    let (a, b) = (feature_point(sim.feat.start), feature_point(sim.feat.goal));
-    let n = a.distance(b) as i32 * 2;
-    let deep = |k: i32| {
-        let p = a.lerp(b, k as f32 / n as f32);
-        let size = sim.base_height(p.x, p.z);
-        size > p.y + 4.0
-    };
-    let first = (0..n).find(|k| deep(*k)).unwrap_or(0);
-    let last = (0..n).rev().find(|k| deep(*k)).unwrap_or(n);
-    (a.lerp(b, first as f32 / n as f32), a.lerp(b, last as f32 / n as f32))
+/// 道筋が、山に入るところと出るところ。
+pub fn markers(sim: &Sim, j: &Job) -> (Vec3, Vec3) {
+    let p = &j.cliff.plan;
+    let deep = |s: &&crate::works::Sta| if j.kind.cliff() { s.covered } else { sim.base_height(s.p.x, s.p.z) > s.p.y + 4.0 };
+    let end = |s: Option<&crate::works::Sta>, k: usize| s.or(p.get(k)).map_or(Vec3::ZERO, |s| s.p);
+    (end(p.iter().find(deep), 0), end(p.iter().rev().find(deep), p.len().wrapping_sub(1)))
 }
 
 pub struct MissionPlugin;
@@ -406,11 +473,26 @@ impl Plugin for MissionPlugin {
             .init_resource::<VillageLight>()
             .init_resource::<crate::finish::Shown>()
             .add_message::<Cue>()
-            .add_systems(FixedPostUpdate, progress.run_if(resource_exists::<Sim>))
+            .add_systems(FixedPostUpdate, (nearest, progress).chain().run_if(resource_exists::<Sim>))
             .add_systems(
                 Update,
-                (flags, bus, village_life).run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>),
+                (flags, bus, traffic, village_life).run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>),
             );
+    }
+}
+
+/// ほかの場所へ歩いたり走ったりして行ったら、その場所の依頼に切り替える。
+fn nearest(sim: Res<Sim>, mut m: ResMut<Mission>, players: Res<Players>, local: Res<crate::player::Local>) {
+    if !sim.world.tick.is_multiple_of(40) {
+        return;
+    }
+    let Some(p) = players.0.iter().find(|p| p.id == local.id).filter(|p| p.push.is_none()) else { return };
+    let far = |j: &Job| j.cliff.plan.iter().map(|s| s.p.distance(p.pos)).fold(f32::MAX, f32::min);
+    let here = far(&m.jobs[m.now]);
+    if here > 70.0
+        && let Some((k, _)) = m.jobs.iter().enumerate().map(|(k, j)| (k, far(j))).filter(|(k, d)| *k != m.now && *d < 35.0).min_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        m.now = k;
     }
 }
 
@@ -425,13 +507,17 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
     if !m.did(Stage::Bus) && m.stage != Stage::Bus {
         m.ticks += 1;
     }
+    if m.kind.cliff() && !m.did(Stage::Cut) && m.cliff.cut >= CUT_ENOUGH {
+        m.finish(Stage::Cut, &mut say);
+    }
     // 穴が外へ抜けたら、すぐに調べる
     if site.read().any(|Site(e)| matches!(e, SimEvent::Opened { .. })) {
         m.opened.get_or_insert(tick + 4);
     }
-    if !m.did(Stage::Through) && (tick.is_multiple_of(90) || m.opened.is_some_and(|t| t <= tick)) {
+    let bore = m.kind.bore();
+    if bore && (!m.kind.cliff() || m.did(Stage::Cut)) && !m.did(Stage::Through) && (tick.is_multiple_of(90) || m.opened.is_some_and(|t| t <= tick)) {
         m.opened = None;
-        let (n, mouths) = cavity(&sim.world);
+        let (n, mouths) = cavity(&sim.world, &m.cliff.plan);
         if !m.did(Stage::Portal) && n >= 90 && !mouths.is_empty() {
             m.mouths = mouths.clone();
             m.finish(Stage::Portal, &mut say);
@@ -453,7 +539,7 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
             m.finish(Stage::Through, &mut say);
         }
     }
-    if !m.did(Stage::Through) {
+    if !m.did(if bore { Stage::Through } else { Stage::Cut }) {
         return;
     }
     // 走れる道と、舗装した道を、交互に少しずつ探す
@@ -461,8 +547,9 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
     if !m.did([Stage::Shape, Stage::Pave][k]) {
         look(&sim, m, k, &mut say);
     }
-    if !m.did(Stage::Spray) {
-        let route = if m.route.is_empty() { vec![] } else { m.route.clone() };
+    if !bore {
+    } else if !m.did(Stage::Spray) {
+        let route = if m.route.is_empty() { m.cliff.plan.iter().map(|s| s.p).collect() } else { m.route.clone() };
         crate::finish::inspect(&mut sim, &mut m.fin, &route, false);
         if m.fin.coat.share.is_some_and(|s| s >= crate::finish::ENOUGH) {
             m.finish(Stage::Spray, &mut say);
@@ -472,12 +559,26 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
         let route = m.route.clone();
         crate::finish::inspect(&mut sim, &mut m.fin, &route, true);
     }
+    if m.kind.cliff() {
+        let c = &m.cliff;
+        let ok = [
+            (Stage::Scale, !c.rocks.is_empty() && c.rocks.iter().all(|r| r.fell)),
+            (Stage::Slope, m.did(Stage::Scale) && c.slope_part() >= crate::finish::ENOUGH),
+            (Stage::Roll, m.fin.whole && c.rolled_part(&m.fin) >= crate::finish::ENOUGH),
+            (Stage::Rail, m.fin.whole && !m.did(Stage::Rail) && c.slots(&m.fin).iter().all(|s| c.posts.contains(&s.0))),
+        ];
+        for (s, _) in ok.into_iter().filter(|o| o.1) {
+            if !m.did(s) {
+                m.finish(s, &mut say);
+            }
+        }
+    }
     if m.fin.whole {
         let n = m.fin.blocks().len();
-        if !m.did(Stage::Form) && m.fin.blocks >= n {
+        if bore && !m.did(Stage::Form) && m.fin.blocks >= n {
             m.finish(Stage::Form, &mut say);
         }
-        if !m.did(Stage::Lamp) && m.did(Stage::Form) && m.fin.lamps.len() >= m.fin.slots(&m.fin.blocks()).len() {
+        if bore && !m.did(Stage::Lamp) && m.did(Stage::Form) && m.fin.lamps.len() >= m.fin.slots(&m.fin.blocks()).len() {
             m.finish(Stage::Lamp, &mut say);
         }
         if !m.did(Stage::Line) && m.fin.painted() >= crate::finish::ENOUGH {
@@ -503,7 +604,7 @@ fn look(sim: &Sim, m: &mut Job, k: usize, say: &mut MessageWriter<Notice>) {
         return;
     }
     let paved = k == 1;
-    let Some(mut s) = m.search[k].take().or_else(|| Search::new(sim, paved)) else {
+    let Some(mut s) = m.search[k].take().or_else(|| Search::new(sim, m.place, paved)) else {
         m.wait[k] = 30;
         return;
     };
@@ -539,32 +640,45 @@ fn bus_speed(s: f32) -> f32 {
     (1.0 + s * 0.35).min(8.5)
 }
 
-/// 目標の杭と旗。
-fn flags(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, mut done: Local<bool>) {
+/// 目標の杭と旗。山を貫く場所の、入口と出口に立てる。
+fn flags(mut commands: Commands, sim: Res<Sim>, m: Res<Mission>, models: Res<Models>, mut done: Local<bool>) {
     if *done {
         return;
     }
     *done = true;
-    let (a, b) = markers(&sim);
-    for (p, s) in [(a, -1.0), (b, 1.0)] {
-        for side in [-4.6, 4.6] {
-            let q = p + Vec3::new(s * 1.5, 0.0, side);
-            models.spawn(&mut commands, "stake", Transform::from_xyz(q.x, sim.surface(q.x, q.z), q.z));
+    for j in m.jobs.iter().filter(|j| j.kind.bore()) {
+        let (a, b) = markers(&sim, j);
+        let d = (b - a).with_y(0.0).normalize_or(Vec3::X);
+        for (p, s) in [(a, -1.0), (b, 1.0)] {
+            for side in [-4.6, 4.6] {
+                let q = p + d * s * 1.5 + d.cross(Vec3::Y) * side;
+                models.spawn(&mut commands, "stake", Transform::from_xyz(q.x, sim.surface(q.x, q.z), q.z));
+            }
         }
     }
 }
 
-/// バスの通り道。本道 → 起点 → 新しい道 → 集落のバス停。
-fn bus_line(sim: &Sim, m: &Mission) -> Vec<Vec3> {
+/// 開通した道を通る車の道筋。もとの道 → 新しい道 → 先の集落。
+fn bus_line(sim: &Sim, m: &Mission, k: usize) -> Vec<Vec3> {
     let road = |i: usize| sim.feat.roads[i].points.iter().map(|p| feature_point(*p)).collect::<Vec<_>>();
-    let (main, branch, village) = (road(0), road(1), road(2));
-    let join = branch[0];
-    let mut line: Vec<Vec3> = main.into_iter().filter(|p| p.z < join.z - 3.0 && p.z > 4.0).collect();
-    line.extend(branch);
-    line.extend(m.route.iter().copied());
-    let end = m.route.last().copied().unwrap_or(village[0]);
-    let k = (0..village.len()).min_by(|a, b| village[*a].distance(end).total_cmp(&village[*b].distance(end))).unwrap_or(0);
-    line.extend(village.into_iter().skip(k + 1).take(26));
+    let edge = sim.world.terrain.size as f32 / 4.0 - 4.0;
+    let job = &m.jobs[k];
+    let main = |z: f32| road(0).into_iter().rev().filter(move |p| p.z > z && p.z < edge);
+    let mut line: Vec<Vec3> = match k {
+        0 => {
+            let branch = road(1);
+            main(branch[0].z + 3.0).chain(branch).collect()
+        }
+        1 => main(0.0).collect(),
+        // 手前の崖の道ができていれば、そこから続けて来る
+        _ if m.jobs[1].did(Stage::Bus) => main(0.0).filter(|p| p.z < 620.0).chain(m.jobs[1].route.iter().copied()).chain(road(4)).collect(),
+        _ => road(4),
+    };
+    line.extend(job.route.iter().copied());
+    let far = road([2, 4, 5][k.min(2)]);
+    let end = job.route.last().copied().unwrap_or(far[0]);
+    let near = (0..far.len()).min_by(|a, b| far[*a].distance(end).total_cmp(&far[*b].distance(end))).unwrap_or(0);
+    line.extend(far.into_iter().skip(near + 1).take([26, 99, 34][k.min(2)]));
     // 角をならす
     let mut even = vec![line[0]];
     for p in &line[1..] {
@@ -583,105 +697,176 @@ fn bus_line(sim: &Sim, m: &Mission) -> Vec<Vec3> {
     even
 }
 
+/// 道を走る車。開通のときに来た車が、そのあとも行き来する。
 #[derive(Component)]
-struct Bus {
+struct Car {
+    job: usize,
     line: Vec<Vec3>,
+    /// 前輪、後輪の位置と、車輪の半径（m）
+    axle: [f32; 3],
+    /// 道の始まりから走った距離
+    s: f32,
+    v: f32,
+    /// 終点の側から戻っているか
+    back: bool,
+    wait: f32,
 }
 
-fn bus(
-    mut commands: Commands,
-    mut m: ResMut<Mission>,
-    sim: Res<Sim>,
-    models: Res<Models>,
-    mut buses: Query<(Entity, &Bus, &crate::props::Parts, &mut Transform)>,
-    mut parts: Query<&mut Transform, Without<Bus>>,
-    mut say: MessageWriter<Notice>,
-) {
-    if m.bus <= 0.0 && m.stage != Stage::Done {
-        for (e, ..) in &buses {
+/// 開通のときの、最初の車。
+fn bus(mut commands: Commands, mut m: ResMut<Mission>, sim: Res<Sim>, models: Res<Models>, mut cars: Query<(Entity, &mut Car)>, mut local: ResMut<crate::player::Local>, players: Res<Players>, machines: Res<crate::machines::Machines>, time: Res<Time>, mut say: MessageWriter<Notice>, mut epoch: Local<(u32, f32)>) {
+    if epoch.0 != sim.epoch {
+        *epoch = (sim.epoch, 0.0);
+        for (e, _) in &cars {
             commands.entity(e).despawn();
         }
         return;
     }
-    if buses.is_empty() {
-        let line = bus_line(&sim, &m);
-        let e = models.spawn(&mut commands, "bus", Transform::from_translation(line[0]));
-        for x in [-0.82, 0.82] {
+    // 対岸からの眺めは、少し余韻を残してから戻す
+    if epoch.1 > 0.0 {
+        epoch.1 -= time.delta_secs();
+        if epoch.1 <= 0.0
+            && let Some(f) = local.fly.take()
+        {
+            local.blend = Some((f.view(), 0.0));
+        }
+    }
+    for k in 0..m.jobs.len() {
+        let (on, first) = (m.jobs[k].bus > 0.0 || m.jobs[k].did(Stage::Bus), !m.jobs[k].did(Stage::Bus));
+        let mut have = cars.iter_mut().find(|c| c.1.job == k);
+        if !on {
+            if let Some((e, _)) = have {
+                commands.entity(e).despawn();
+            }
+            continue;
+        }
+        if let Some((_, c)) = &mut have {
+            if first {
+                c.s = m.jobs[k].bus;
+                c.v = bus_speed(c.s);
+                if c.s >= c.line.len() as f32 - 3.0 {
+                    c.wait = 14.0;
+                    m.jobs[k].done.insert(Stage::Bus);
+                    m.jobs[k].refresh();
+                    if m.jobs[k].kind == SiteKind::Cliff {
+                        epoch.1 = 3.0;
+                    }
+                    say.write(Notice(["開通。集落に、明かりがともりました", "開通。川沿いの道がつながりました", "開通。奥の集落に、車が来るようになりました"][k.min(2)].into()));
+                }
+            }
+            continue;
+        }
+        let line = bus_line(&sim, &m, k);
+        let small = m.jobs[k].kind == SiteKind::Cliff;
+        let e = models.spawn(&mut commands, if small { "truck" } else { "bus" }, Transform::from_translation(line[0]));
+        let (x, y, z) = if small { (0.54, 0.74, -1.75) } else { (0.82, 0.86, -3.7) };
+        for x in [-x, x] {
             let mut l = commands.spawn((
-                SpotLight {
-                    intensity: 90_000.0,
-                    color: Color::srgb(1.0, 0.93, 0.8),
-                    range: 55.0,
-                    inner_angle: 0.15,
-                    outer_angle: 0.6,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_xyz(x, 0.86, -3.7).looking_to(Vec3::new(0.0, -0.07, -1.0), Vec3::Y),
+                SpotLight { intensity: 90_000.0, color: Color::srgb(1.0, 0.93, 0.8), range: 55.0, inner_angle: 0.15, outer_angle: 0.6, shadow_maps_enabled: false, ..default() },
+                Transform::from_xyz(x, y, z).looking_to(Vec3::new(0.0, -0.07, -1.0), Vec3::Y),
                 ChildOf(e),
             ));
             if x < 0.0 {
                 l.insert((VolumetricLight, crate::site::Beam(2)));
             }
         }
-        commands.entity(e).insert(Bus { line });
-        return;
-    }
-    for (_, b, p, mut t) in &mut buses {
-        let last = b.line.len() as f32 - 3.0;
-        let s = m.bus.min(last);
-        let at = |s: f32| {
-            let s = s.clamp(0.0, last + 1.0);
-            let k = s as usize;
-            let q = b.line[k].lerp(b.line[k + 1], s.fract());
-            // 路面のわずかな凹凸を拾いすぎないよう、道の高さと地面の高さをまぜる
-            q.with_y(sim.ground(q + Vec3::Y * 0.8))
-        };
-        let side = |a: Vec3, c: Vec3| (a - c).with_y(0.0).normalize_or(Vec3::NEG_Z).cross(Vec3::Y) * -1.2;
-        let (front, rear) = (at(s + 2.3), at(s - 2.1));
-        let off = side(front, rear);
-        let (front, rear) = (front + off, rear + off);
-        let mid = rear.lerp(front, 0.477);
-        let want = Transform::from_translation(mid).looking_at(front + (front - rear), Vec3::Y);
-        t.translation = if t.translation.distance(want.translation) > 3.0 {
-            want.translation
-        } else {
-            Vec3::new(want.translation.x, t.translation.y + (want.translation.y - t.translation.y) * 0.2, want.translation.z)
-        };
-        t.rotation = t.rotation.slerp(want.rotation, 0.2);
-        for (n, e) in p.0.iter().filter(|(n, _)| n.starts_with("wheel_")) {
-            if let Ok(mut w) = parts.get_mut(*e) {
-                let steer = if n.starts_with("wheel_0") {
-                    let f = at(s + 5.0) - at(s + 2.3);
-                    let b = at(s + 2.3) - at(s - 2.1);
-                    crate::machines::wrap(f32::atan2(-f.x, -f.z) - f32::atan2(-b.x, -b.z)) * 0.8
-                } else {
-                    0.0
-                };
-                w.rotation = Quat::from_rotation_y(steer) * Quat::from_rotation_x(-s / 0.42);
+        let axle = if small { [0.985, 0.985, 0.272] } else { [2.3, 2.1, 0.42] };
+        // 読み込んだときは、道の先で待っているところから始める
+        let s = if first { 0.0 } else { line.len() as f32 - 3.0 };
+        commands.entity(e).insert(Car { job: k, line, axle, s, v: 0.0, back: false, wait: 8.0 + k as f32 * 9.0 });
+        // 崖の道は、対岸から見渡す
+        if first && small && k == m.now {
+            let p = &m.jobs[k].cliff.plan;
+            let q = p[p.len() * 2 / 3];
+            let at = (30..60).step_by(4).map(|d| q.p - q.right() * d as f32 + Vec3::Y * 9.0).find(|v| sim.surface(v.x, v.z) > q.p.y - 2.0).unwrap_or(q.p - q.right() * 40.0 + Vec3::Y * 9.0);
+            let at = at.with_y((sim.surface(at.x, at.z) + 9.0).max(q.p.y + 9.0));
+            if let Some(me) = players.0.iter().find(|p| p.id == local.id) {
+                local.blend = Some((me.view(&sim, &machines, 1.0), 0.0));
+                local.fly = Some(crate::player::Fly::toward(at, q.p - Vec3::Y * 1.0));
+                say.write(Notice("対岸から、最初の車を見送る。Tab で戻る".into()));
             }
-        }
-        if m.stage == Stage::Bus && s >= last {
-            m.done.insert(Stage::Bus);
-            m.refresh();
-            say.write(Notice("開通。集落に、明かりがともりました".into()));
         }
     }
 }
 
-/// 開通したら夕方になり、灯りが増える。
-fn village_life(m: Res<Mission>, mut life: ResMut<VillageLight>, mut sky: ResMut<Sky>, time: Res<Time>, mut evening: Local<bool>) {
-    let want = if m.stage >= Stage::Done { 1.2 } else { 0.4 };
+/// 車を道に沿って動かす。
+fn traffic(m: Res<Mission>, sim: Res<Sim>, time: Res<Time>, mut cars: Query<(&mut Car, &crate::props::Parts, &mut Transform)>, mut parts: Query<&mut Transform, Without<Car>>) {
+    let dt = time.delta_secs().min(0.1);
+    if sim.paused {
+        return;
+    }
+    for (mut c, p, mut t) in &mut cars {
+        let c = &mut *c;
+        let last = c.line.len() as f32 - 3.0;
+        if m.jobs.get(c.job).is_none_or(|j| j.did(Stage::Bus)) {
+            // 開通のあと。端で少し休んでは、行ったり来たりする
+            let left = if c.back { c.s } else { last - c.s };
+            if c.wait > 0.0 {
+                c.wait -= dt;
+                c.v = 0.0;
+                if c.wait <= 0.0 && left < 1.0 {
+                    c.back = !c.back;
+                }
+            } else {
+                c.v += (9.0f32.min((left * 2.4).sqrt() + 0.3) - c.v) * (dt * 0.9).min(1.0);
+                c.s += c.v * dt * if c.back { -1.0 } else { 1.0 };
+                if left < 0.6 {
+                    c.wait = 18.0 + (c.s as i32 % 7) as f32 * 3.0;
+                }
+            }
+        }
+        let s = c.s.clamp(0.0, last);
+        let way = if c.back { -1.0 } else { 1.0 };
+        let at = |s: f32| {
+            let s = s.clamp(0.0, last + 1.0);
+            let k = s as usize;
+            let q = c.line[k].lerp(c.line[k + 1], s.fract());
+            // 路面のわずかな凹凸を拾いすぎないよう、道の高さと地面の高さをまぜる
+            q.with_y(sim.ground(q + Vec3::Y * 0.8))
+        };
+        let [a, b, r] = c.axle;
+        let (front, rear) = (at(s + a * way), at(s - b * way));
+        // 左側を走る。せまい道では真ん中寄り
+        let off = (front - rear).with_y(0.0).normalize_or(Vec3::NEG_Z).cross(Vec3::Y) * if m.jobs.get(c.job).is_some_and(|j| j.kind.cliff()) { -0.5 } else { -1.2 };
+        let (front, rear) = (front + off, rear + off);
+        let mid = rear.lerp(front, b / (a + b));
+        let want = Transform::from_translation(mid).looking_at(front + (front - rear), Vec3::Y);
+        t.translation = if t.translation.distance(want.translation) > 3.0 {
+            want.translation
+        } else {
+            let flat = t.translation.lerp(want.translation, if c.wait > 0.0 { 0.03 } else { 1.0 });
+            Vec3::new(flat.x, t.translation.y + (want.translation.y - t.translation.y) * 0.2, flat.z)
+        };
+        t.rotation = t.rotation.slerp(want.rotation, if c.wait > 0.0 { 0.03 } else { 0.2 });
+        for (n, e) in p.0.iter().filter(|(n, _)| n.starts_with("wheel_")) {
+            if let Ok(mut w) = parts.get_mut(*e) {
+                let steer = if n.starts_with("wheel_0") {
+                    let f = (at(s + (a + 2.7) * way) - at(s + a * way)) * way;
+                    let b = (at(s + a * way) - at(s - b * way)) * way;
+                    crate::machines::wrap(f32::atan2(-f.x, -f.z) - f32::atan2(-b.x, -b.z)) * 0.8
+                } else {
+                    0.0
+                };
+                w.rotation = Quat::from_rotation_y(steer) * Quat::from_rotation_x(-s * way / r);
+            }
+        }
+    }
+}
+
+/// 開通したら夕方になり、道が増えるほど灯りも増える。
+fn village_life(m: Res<Mission>, mut life: ResMut<VillageLight>, mut sky: ResMut<Sky>, time: Res<Time>, mut evening: Local<Option<usize>>) {
+    let want = [0.4, 1.0, 1.25, 1.5][m.opened().min(3)];
     life.life += (want - life.life) * (time.delta_secs() * 0.4).min(1.0);
-    if m.stage == Stage::Bus && !*evening {
-        *evening = true;
-        sky.hour = 18.2;
+    // 川沿いの道は、対岸からよく見えるよう、まだ明るいうちに
+    let (from, to) = if m.kind == SiteKind::Cliff { (15.6, 17.0) } else { (18.2, 19.2) };
+    if m.stage == Stage::Bus && *evening != Some(m.now) {
+        *evening = Some(m.now);
+        sky.hour = from;
         sky.speed = 0.75 / 60.0;
     }
-    if *evening && sky.hour >= 19.2 {
+    if *evening == Some(m.now) && sky.hour >= to {
         sky.speed = 0.0;
     }
     if m.stage < Stage::Bus {
-        *evening = false;
+        *evening = None;
     }
 }

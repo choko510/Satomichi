@@ -21,7 +21,7 @@ fn start() -> Sim {
 /// 刻みの番号だけで決まる操作。掘削機で坑口を削り、降りて手持ちの工具も使う。
 fn script(sim: Res<Sim>, mut players: ResMut<Players>, mut machines: ResMut<Machines>) {
     let t = sim.world.tick;
-    let goal = feature_point(sim.feat.goal);
+    let goal = feature_point(sim.feat.places[0].goal);
     for p in &mut players.0 {
         let who = p.id as u32;
         if who == 0 {
@@ -49,10 +49,10 @@ fn play(mut sim: Sim, dts: &[f64], ticks: u32) -> Sim {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     steps(&mut app);
-    let digger = park(&sim);
-    let near = feature_point(sim.feat.yard);
+    let digger = park(&sim, 0);
+    let near = feature_point(sim.feat.places[0].yard);
     app.insert_resource(Players(vec![Player::new(0, near, 0.0), Player::new(1, near + Vec3::new(3.0, 1.0, 2.0), 0.0)]))
-        .insert_resource(Placed::new(&sim))
+        .insert_resource(Placed::new(&sim, 0))
         .insert_resource(digger)
         .insert_resource(sim)
         .add_systems(FixedPreUpdate, script);
@@ -126,7 +126,7 @@ fn 見本の記録が最後まで一致する() {
         }
     }
     // 掘り抜いた坑道は、どの重機でも端から端まで走れる。まっすぐでも、横にずれたところから斜めに入っても
-    let (start, goal) = (feature_point(s.feat.start), feature_point(s.feat.goal));
+    let (start, goal) = (feature_point(s.feat.places[0].start), feature_point(s.feat.places[0].goal));
     let line = (goal - start).with_y(0.0).normalize();
     let at = |m: f32, side: f32| start + line * m + line.cross(Vec3::Y) * side;
     let far = (goal - start).dot(line);
@@ -144,8 +144,8 @@ fn 見本の記録が最後まで一致する() {
 #[test]
 fn 重機が抜け出せない姿勢がない() {
     let mut sim = start();
-    let yard = feature_point(sim.feat.yard);
-    let road = feature_point(sim.feat.start);
+    let yard = feature_point(sim.feat.places[0].yard);
+    let road = feature_point(sim.feat.places[0].start);
     // 岩壁のそばの作業場、起点の道ばた、沢の斜面
     for near in [yard + Vec3::X * 8.0, road, yard.lerp(road, 0.6)] {
         let (n, stuck) = crate::machines::stuck_poses(&mut sim, near, 1.0);
@@ -157,10 +157,13 @@ fn 重機が抜け出せない姿勢がない() {
 #[test]
 fn 置き場の重機は乗ってすぐ走り出せる() {
     let mut sim = start();
-    let all = park(&sim);
-    for i in 0..all.0.len() {
-        let (gone, side) = crate::machines::drive_off(&mut sim, i);
-        assert!(gone > 6.0 && side < 0.1, "{}：前へ {gone:.1}m、横へ {side:.1}m", all.0[i].kind.name());
+    for k in 0..sim.feat.places.len() {
+        let all = park(&sim, k);
+        // 軽トラは、もとからある道の上なので、ここでは調べない
+        for (i, m) in all.0.iter().enumerate().filter(|(_, m)| m.kind != Kind::Truck) {
+            let (gone, side) = crate::machines::drive_off(&mut sim, k, i);
+            assert!(gone > 7.5 && side < 0.1, "場所{k} {}：前へ {gone:.1}m、横へ {side:.1}m", m.kind.name());
+        }
     }
 }
 
@@ -195,7 +198,7 @@ fn hand(app: &mut App, look: Vec3, edit: impl Fn(&mut Player)) {
 fn 小物を置いて動かして消せる() {
     use crate::yard::{KINDS, Yard, handle};
     let sim = start();
-    let yard = feature_point(sim.feat.yard);
+    let yard = feature_point(sim.feat.places[0].yard);
     let at = |x: f32, z: f32| {
         let p = yard + Vec3::new(x, 0.0, z);
         p.with_y(sim.surface(p.x, p.z))

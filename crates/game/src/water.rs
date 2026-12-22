@@ -55,37 +55,43 @@ fn setup(
     // UV：流れに沿った距離と、中心からの横の距離（m）。頂点色：流れの向きと速さ（田は 0）
     const COLS: u32 = 8;
     let mut flow = Vec::new();
-    let r = &sim.feat.river;
-    let p: Vec<Vec3> = r.iter().map(|q| Vec3::new(m(q[0]), q[2] as f32 / METER as f32, m(q[1]))).collect();
-    // 点の間（約6m）を4つに分け、曲がりをなめらかにする
-    let p: Vec<Vec3> = (0..(p.len() - 1) * 4 + 1)
-        .map(|i| {
-            let (k, t) = (i / 4, (i % 4) as f32 / 4.0);
-            let g = |k: isize| p[k.clamp(0, p.len() as isize - 1) as usize];
-            let k = k as isize;
-let (a, b, c, d) = (g(k - 1), g(k), g(k + 1), g(k + 2));
-            0.5 * (b * 2.0 + (c - a) * t + (a * 2.0 - b * 5.0 + c * 4.0 - d) * t * t + (b * 3.0 - a - c * 3.0 + d) * t * t * t)
-        })
-        .collect();
-    let w = m(sim.feat.river_half) + 5.0;
-    let mut s = 0.0;
-    for k in 0..p.len() {
-        let d = (p[(k + 1).min(p.len() - 1)] - p[k.saturating_sub(1)]).with_y(0.0).normalize_or_zero();
-        let side = Vec3::new(-d.z, 0.0, d.x);
-        if k > 0 {
-            s += p[k].distance(p[k - 1]);
+    // 川と、そこへ合わさる支流
+    for (r, half) in [(&sim.feat.river, sim.feat.river_half), (&sim.feat.stream, sim.feat.stream_half)] {
+        if r.len() < 2 {
+            continue;
         }
-        for c in 0..=COLS {
-            let l = (c as f32 / COLS as f32 * 2.0 - 1.0) * w;
-            pos.push((p[k] + side * l).to_array());
-            uv.push([s, l]);
-            flow.push([d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, 1.0, 1.0]);
-        }
-        if k > 0 {
-            for c in 0..COLS {
-                let i = (k as u32) * (COLS + 1) + c;
-                let o = i - COLS - 1;
-                idx.extend([o, o + 1, i, o + 1, i + 1, i]);
+        let p: Vec<Vec3> = r.iter().map(|q| Vec3::new(m(q[0]), q[2] as f32 / METER as f32, m(q[1]))).collect();
+        // 点の間（約6m）を4つに分け、曲がりをなめらかにする
+        let p: Vec<Vec3> = (0..(p.len() - 1) * 4 + 1)
+            .map(|i| {
+                let (k, t) = (i / 4, (i % 4) as f32 / 4.0);
+                let g = |k: isize| p[k.clamp(0, p.len() as isize - 1) as usize];
+                let k = k as isize;
+                let (a, b, c, d) = (g(k - 1), g(k), g(k + 1), g(k + 2));
+                0.5 * (b * 2.0 + (c - a) * t + (a * 2.0 - b * 5.0 + c * 4.0 - d) * t * t + (b * 3.0 - a - c * 3.0 + d) * t * t * t)
+            })
+            .collect();
+        let w = m(half) + 5.0;
+        let mut s = 0.0;
+        let first = pos.len() as u32;
+        for k in 0..p.len() {
+            let d = (p[(k + 1).min(p.len() - 1)] - p[k.saturating_sub(1)]).with_y(0.0).normalize_or_zero();
+            let side = Vec3::new(-d.z, 0.0, d.x);
+            if k > 0 {
+                s += p[k].distance(p[k - 1]);
+            }
+            for c in 0..=COLS {
+                let l = (c as f32 / COLS as f32 * 2.0 - 1.0) * w;
+                pos.push((p[k] + side * l).to_array());
+                uv.push([s, l]);
+                flow.push([d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, 1.0, 1.0]);
+            }
+            if k > 0 {
+                for c in 0..COLS {
+                    let i = first + (k as u32) * (COLS + 1) + c;
+                    let o = i - COLS - 1;
+                    idx.extend([o, o + 1, i, o + 1, i + 1, i]);
+                }
             }
         }
     }

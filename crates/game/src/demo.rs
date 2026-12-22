@@ -11,7 +11,7 @@ pub struct Line {
 }
 impl Line {
     pub fn new(sim: &Sim) -> Self {
-        Self { a: feature_point(sim.feat.start), b: feature_point(sim.feat.goal) }
+        Self { a: feature_point(sim.feat.places[0].start), b: feature_point(sim.feat.places[0].goal) }
     }
     pub fn len(&self) -> f32 {
         self.a.distance(self.b)
@@ -134,6 +134,7 @@ pub fn stage(sim: &Sim, fleet: &mut crate::machines::Machines) -> crate::player:
             crate::machines::Kind::Shovel => m.place(floor(l.at(33.0) + r * 5.5), yaw + 0.5),
             crate::machines::Kind::Dozer => m.place(floor(l.at(26.0) - r * 4.0), yaw + 2.9),
             crate::machines::Kind::Paver => m.place(floor(l.at(36.0) - r * 8.0), yaw + 0.3),
+            _ => m.driver = None,
         }
     }
     let mut placed = crate::player::Placed::default();
@@ -166,7 +167,7 @@ pub fn belt(sim: &Sim) -> crate::site::Belt {
 pub fn operator(fleet: &crate::machines::Machines) -> crate::player::Player {
     let mut p = crate::player::Player::new(100, fleet.0[0].pose.pos, 0.0);
     p.on = Some(0);
-    p.outside = [false; 4];
+    p.outside = [false; crate::machines::KINDS];
     p.yaw = -0.35;
     p.pitch = 0.05;
     p.input.primary = true;

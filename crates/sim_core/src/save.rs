@@ -5,7 +5,7 @@ use crate::units::*;
 use crate::voxel::{Block, Key};
 use crate::world::*;
 
-const MAGIC: &[u8; 8] = b"SATOM001";
+const MAGIC: &[u8; 8] = b"SATOM002";
 
 struct W(Vec<u8>);
 impl W {
@@ -95,7 +95,7 @@ impl World {
         w.u32(mode_id(self.cfg.collapse));
         w.u32(self.tick);
         let l = &self.ledger;
-        for v in [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending] {
+        for v in [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending, l.washed] {
             w.u64(v as u64);
         }
         w.u64(self.conveyor.queue);
@@ -178,12 +178,12 @@ impl World {
         let mut r = R(&bytes[20..]);
         let mut w = World::from_terrain(cfg, base);
         w.tick = r.u32()?;
-        let mut led = [0i64; 6];
+        let mut led = [0i64; 7];
         for v in &mut led {
             *v = r.u64()? as i64;
         }
         w.ledger =
-            Ledger { rock: led[0], loosened: led[1], rem: led[2], imported: led[3], rubble: led[4], pending: led[5] };
+            Ledger { rock: led[0], loosened: led[1], rem: led[2], imported: led[3], rubble: led[4], pending: led[5], washed: led[6] };
         w.conveyor.queue = r.u64()?;
         let has = r.u32()? != 0;
         let at = [r.i32()?, r.i32()?, r.i32()?];

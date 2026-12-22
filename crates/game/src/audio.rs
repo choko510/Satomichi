@@ -534,16 +534,19 @@ fn listen(
     }
     let (g, m) = top;
     d.set(K::Engine, g);
-    let closed = inside && m.is_some_and(|m| matches!(m.kind, Kind::Shovel | Kind::Dozer));
+    let closed = inside && m.is_some_and(|m| matches!(m.kind, Kind::Shovel | Kind::Dozer | Kind::Truck));
     d.set(K::Muffle, if closed { 0.75 } else { 0.0 });
     if let Some(m) = m {
-        d.set(K::Rpm, (m.speed.abs() / 4.0 + m.working * 0.55).min(1.0));
+        d.set(K::Rpm, (m.speed.abs() / if m.kind == Kind::Truck { 17.0 } else { 4.0 } + m.working * 0.55).min(1.0));
         d.set(K::Load, m.load);
         let grind = match m.kind {
             Kind::Digger => 1.0,
             Kind::Shovel => 0.45,
             Kind::Dozer => 0.5,
             Kind::Paver => 0.2,
+            Kind::Lift => 0.04,
+            Kind::Roller => 0.42,
+            Kind::Truck => 0.0,
         };
         d.set(K::Drum, m.working * g * grind);
         d.set(K::Spray, if m.spraying.is_some() { g } else { 0.0 });
@@ -573,6 +576,7 @@ fn listen(
         .river
         .iter()
         .step_by(3)
+        .chain(sim.feat.stream.iter().step_by(3))
         .map(|r| Vec3::new(q(r[0]), r[2] as f32 / 1e5, q(r[1])).distance(eye))
         .fold(400.0f32, f32::min);
     d.set(K::Water, 0.55 / (1.0 + (river / 16.0).powi(2)) + 0.02);
@@ -600,6 +604,10 @@ fn listen(
             }
             Sfx::Pop if near => d.hit(K::Pop),
             Sfx::Fit | Sfx::Relay if near => d.hit(K::Relay),
+            Sfx::Drop if near => {
+                d.hit(K::Crack);
+                d.hit(K::Fall);
+            }
             Sfx::Breach(_) => {
                 d.hit(K::Fall);
                 *gust = 1.0;

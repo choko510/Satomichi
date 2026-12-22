@@ -112,6 +112,19 @@ impl Fx {
         let k = (self.next + BITS - 1) % BITS;
         self.bits[k].life = 0.9 + self.r() * 1.3;
     }
+    /// 落ちた石があげる土ぼこりと、かけら。
+    pub fn dust(&mut self, pos: Vec3, vel: Vec3, size: f32) {
+        self.puff(pos, vel, 0.5 * size, 2.2, 0.3, Vec3::new(0.42, 0.38, 0.33));
+        let v = self.ball() * 1.6 + vel + Vec3::Y * 1.4;
+        let size = 0.05 + self.r() * 0.06;
+        self.bit(pos, v, size, 1);
+    }
+    /// 斜面をころがり落ちる小石。もろい所を知らせる。
+    pub fn pebble(&mut self, pos: Vec3, out: Vec3, rock: u8) {
+        let v = out * (0.5 + self.r() * 0.7) + self.ball() * 0.25;
+        let size = 0.035 + self.r() * 0.05;
+        self.bit(pos, v, size, rock);
+    }
     fn puff(&mut self, pos: Vec3, vel: Vec3, size: f32, max: f32, alpha: f32, color: Vec3) {
         if self.puffs.len() < PUFFS {
             let (grow, seed) = (0.5 + self.r() * 0.6, (self.r() * 200.0).floor());
@@ -209,6 +222,8 @@ fn emit(
                 Kind::Shovel => (0.7, 0.10, 0.5, 1.0),
                 Kind::Dozer => (0.6, 0.12, 1.6, 1.0),
                 Kind::Paver => (0.0, 0.2, 1.8, 0.2),
+                Kind::Truck => (0.0, 0.16, 0.7, 0.8),
+                Kind::Lift | Kind::Roller => (0.0, 0.0, 0.0, 0.0),
             };
             let back = (m.pose.pos + Vec3::Y * 1.5 - c).normalize_or_zero();
             let rock = kind_at(c - back * 0.4);

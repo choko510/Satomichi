@@ -147,9 +147,15 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     return out;
 }
 
-fn cut_hole(xz: vec2<f32>) {
+fn holed(xz: vec2<f32>) -> bool {
     let b = vec2<i32>(floor(xz / 8.0));
-    if (textureLoad(holes, clamp(b, vec2(0), vec2<i32>(textureDimensions(holes)) - 1), 0).r != 0u) { discard; }
+    return textureLoad(holes, clamp(b, vec2(0), vec2<i32>(textureDimensions(holes)) - 1), 0).r != 0u;
+}
+// 境目の 20cm だけは残して、岩の面と重ねる。土が動いているあいだ、作り直しの遅れで線が透けるのを防ぐ。
+// 空間は、境目から 50cm より内側にしかない（voxels.rs の block_holes）
+fn cut_hole(xz: vec2<f32>) {
+    let e = 0.2;
+    if (holed(xz + vec2(e, e)) && holed(xz + vec2(-e, e)) && holed(xz + vec2(e, -e)) && holed(xz + vec2(-e, -e))) { discard; }
 }
 
 @if(PREPASS_PIPELINE && PREPASS_FRAGMENT)
@@ -507,7 +513,13 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
     let mided = f32((done & 2u) != 0u);
     // まだ引いていない所には、墨出しの細い線を点々と見せる
     let guide = max(step(side, 0.4) * (1.0 - sided) * (1.0 - smoothstep(0.008, 0.008 + fw, side)), select(0.0, (1.0 - mided) * (1.0 - smoothstep(0.008, 0.008 + fw, abs(v.r))), how > 1.5))
-        * step(0.4, fract(v.g * 1.0)) * min(1.0, 0.012 / fw) * step(paint, 6.99);
+        * step(0.4, fract(v.g * 1.0)) * min(1.0, 0.012 / fw) * step(fract(paint / 8.0) * 8.0, 6.99);
+    // 締め固める前の舗装は、粒が立って黒くつやがある。ローラーが通ると、なめらかになる
+    let loose_ = (1.0 - f32((done & 8u) != 0u)) * (1.0 - smoothstep(edge + 0.2, edge + 0.6, abs(v.r)));
+    let grit = fbm2(p.xz * 19.0);
+    s.color = mix(s.color, vec3(0.018, 0.018, 0.019) + grit * grit * 0.05, loose_ * 0.85);
+    s.rough = mix(s.rough, 0.5 + grit * 0.35, loose_);
+    s.normal += vec3(grit - 0.5, 0.0, fbm2(p.xz * 19.0 + 31.0) - 0.5) * loose_ * 0.55 * (1.0 - smoothstep(0.02, 0.09, fw));
     s.color = mix(s.color, vec3(0.62, 0.16, 0.1), guide * 0.85);
     var k = sided * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, side)) * mix(thin, 1.0, 0.25);
     var color = vec3(0.7, 0.7, 0.67);
@@ -587,6 +599,19 @@ fn laser(p: vec3<f32>, n: vec3<f32>, fw: f32) -> vec3<f32> {
     let up = cross(r, f);
     let x = dot(v, r);
     let y = dot(v, up);
+    if (P.laser.w > 1.5) {
+        // 崖の道：床の幅と、山側の斜面の線。まだ切れていない所を朱色の点で示す
+        let wall = x - 3.35 - max(y, 0.0) * 0.32;
+        let w = max(0.02, fw * 0.9);
+        let fade = 1.0 - smoothstep(P.laser_dir.w * 0.55, P.laser_dir.w, z);
+        let face = smoothstep(w * 1.6, w * 0.5, abs(wall)) * step(-0.2, y) * step(y, 9.0);
+        let ends = smoothstep(w * 1.6, w * 0.5, abs(x + 2.9)) * step(abs(y), 1.2);
+        let floor_ = smoothstep(w * 1.6, w * 0.5, abs(y)) * step(-2.9, x) * step(wall, 0.0) * step(n.y, 0.93);
+        var k = vec3(0.12, 1.0, 0.35) * min(face + ends + floor_, 1.0) * min(1.0, 0.03 / w + 0.35);
+        let q = abs(fract(vec2(z, y) * 2.0) - 0.5) / 2.0;
+        k += vec3(1.0, 0.25, 0.05) * smoothstep(0.05 + fw, 0.03, length(q)) * step(0.35, y) * step(wall, -0.25) * step(-2.9, x) * step(z, 8.0) * min(1.0, 0.05 / (fw + 0.02));
+        return k * fade;
+    }
     // 型枠より 35cm 外側
     let R = 3.8;
     let S = 2.1;

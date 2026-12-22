@@ -176,13 +176,21 @@ const PITCH: f32 = 3.0;
 
 fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>, mission: Res<Mission>) {
     // 貫通したら、もう伸ばさない
-    if mission.did(Stage::Through) && !belt.path.is_empty() {
+    let open = |p: Vec3| mission.cliff.plan.iter().min_by(|a, b| a.p.distance_squared(p).total_cmp(&b.p.distance_squared(p))).is_none_or(|q| !q.covered);
+    if mission.kind.bore() && mission.did(Stage::Through) && !belt.path.is_empty() {
         return;
     }
     let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger) else { return };
     let tail = m.pose.at().transform_point(Vec3::new(0.0, 0.0, 4.3));
     let tail = tail.with_y(sim.ground(tail + Vec3::Y * 1.0));
-    if sim.world.conveyor.outlet.is_none() {
+    // 崖では、掘削機のすぐ後ろから谷側へ落とす短いベルトだけ
+    if mission.kind.cliff() && open(m.pose.pos) && mission.cliff.plan.iter().any(|q| q.p.distance(m.pose.pos) < 6.0) {
+        if belt.path.len() != 1 || belt.path[0].distance(tail) > 0.4 {
+            belt.path = vec![tail];
+        }
+        return;
+    }
+    if sim.world.conveyor.outlet.is_none() || mission.kind.cliff() && open(m.pose.pos) {
         belt.path.clear();
         return;
     }

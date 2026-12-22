@@ -17,6 +17,8 @@ pub struct Terrain {
     pub touched: Vec<bool>,
     /// 前回の取り出し以降に変わったタイル（描画へ送る対象）
     pub dirty: Vec<bool>,
+    /// 川の流れの中のマスと、そこに残ってよい土の高さ。地形を作ったときに決まり、変わらない
+    pub bed: std::sync::Arc<[(u32, i32)]>,
 }
 
 impl Terrain {
@@ -31,6 +33,7 @@ impl Terrain {
             active: vec![false; t],
             touched: vec![false; t],
             dirty: vec![true; t],
+            bed: Vec::new().into(),
         }
     }
 

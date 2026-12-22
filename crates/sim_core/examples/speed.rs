@@ -5,7 +5,7 @@ use std::time::Instant;
 
 fn main() {
     let (mut w, feat) = worldgen::generate(Config::default());
-    let (a, b) = (feat.start, feat.goal);
+    let (a, b) = (feat.places[0].start, feat.places[0].goal);
     let len = (((b[0] - a[0]).pow(2) + (b[1] - a[1]).pow(2)) as f64).sqrt();
     let at = |s: f64| {
         let k = s * METER_G as f64 / len;

@@ -43,6 +43,7 @@ impl Plugin for GroundPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<GroundMat>::default())
             .init_resource::<HoleMask>()
+            .init_resource::<Sprayed>()
             .init_resource::<Uploads>()
             .init_resource::<GroundLook>()
             .add_systems(Update, update_params)
@@ -180,6 +181,24 @@ pub struct GroundMaterials {
 #[derive(Resource, Default)]
 pub struct HoleMask(pub Vec<[i16; 2]>);
 
+/// 工事で吹き付けたマスと、そのときの高さ。土がかぶったり削れたりしたら、もとの見た目に戻る。
+#[derive(Resource, Default)]
+pub struct Sprayed {
+    pub epoch: u32,
+    cells: BTreeMap<u32, i32>,
+    tiles: BTreeSet<usize>,
+}
+impl Sprayed {
+    pub fn new(epoch: u32) -> Self {
+        Self { epoch, ..default() }
+    }
+    pub fn add(&mut self, i: usize, t: &sim_core::Terrain) {
+        if self.cells.insert(i as u32, t.height(i)).is_none() {
+            self.tiles.insert(i / t.size / TILE * t.tiles() + i % t.size / TILE);
+        }
+    }
+}
+
 /// 見た目だけの設定。計算には戻さない。
 #[derive(Resource, Default)]
 pub struct GroundLook {
@@ -251,9 +270,9 @@ const ROCK: u8 = 8;
 /// コンクリートを吹き付けた面。掘ったり土が積もったりして高さが変わると、ただの岩や土に戻る
 const FACED: u8 = 9;
 
-fn cell_bytes(t: &sim_core::Terrain, i: usize, faced: bool, base: &sim_core::Terrain) -> [u8; 4] {
+fn cell_bytes(t: &sim_core::Terrain, i: usize, faced: Option<i32>) -> [u8; 4] {
     let m = t.meta[i];
-    if faced && (t.height(i) - base.height(i)).abs() < METER / 4 {
+    if faced.is_some_and(|h| (t.height(i) - h).abs() < METER / 4) {
         return [FACED, 70, 255, 0];
     }
     // 土が 1cm に満たないところは岩に見せる
@@ -278,7 +297,7 @@ pub fn setup(
     let n = t.size;
     let heights: Vec<u8> = (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect();
     let faced = crate::works::facing(sim);
-    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i], &sim.base)).collect();
+    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect();
     let g = &sim.world.geology;
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
@@ -494,6 +513,7 @@ fn upload_dirty(
     patches: Option<ResMut<Patches>>,
     mut mask: ResMut<HoleMask>,
     mut up: ResMut<Uploads>,
+    mut sprayed: ResMut<Sprayed>,
     mut epoch: Local<u32>,
 ) {
     let (Some(mats), Some(mut patches)) = (mats, patches) else { return };
@@ -506,6 +526,9 @@ fn upload_dirty(
         mask.0.clear();
         let n = tiles as u32;
         up.push(&mats.holes, [0; 3], [n, n, 1], n, vec![0; tiles * tiles]);
+    }
+    for k in std::mem::take(&mut sprayed.tiles) {
+        sim.world.terrain.dirty[k] = true;
     }
     if sim.world.terrain.dirty.iter().any(|d| *d) {
         for tz in 0..tiles {
@@ -521,7 +544,8 @@ fn upload_dirty(
                     for x in 0..TILE {
                         let i = (tz * TILE + z) * t.size + tx * TILE + x;
                         h.extend(height_m(t, i).to_le_bytes());
-                        c.extend(cell_bytes(t, i, patches.faced[i], &sim.base));
+                        let faced = sprayed.cells.get(&(i as u32)).copied().or_else(|| patches.faced[i].then(|| sim.base.height(i)));
+                        c.extend(cell_bytes(t, i, faced));
                     }
                 }
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);

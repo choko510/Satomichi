@@ -13,17 +13,22 @@ pub const DIRS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1
 /// 1刻みに流れを計算する回数。
 pub const SUBSTEPS: usize = 4;
 
+/// 土が立っていられる段差（縦横、斜め）。
+#[inline]
+pub fn limits(meta: u32) -> (i32, i32) {
+    let kind = (kind_of(meta) as usize).min(KINDS - 1);
+    // 締まった土はわずかに急な斜面でも立つ
+    let firm = 256 + compaction_of(meta) as i32 / 4;
+    (REPOSE[kind] / 64 * firm / 4, REPOSE_DIAG[kind] / 64 * firm / 4)
+}
+
 /// 1マスから8方向へ流れる量。すべて32bitに収まる。
 #[inline]
 pub fn outflow(h: i32, soil: u32, meta: u32, nh: [i32; 8]) -> [u32; 8] {
     if soil == 0 {
         return [0; 8];
     }
-    let kind = (kind_of(meta) as usize).min(KINDS - 1);
-    // 締まった土はわずかに急な斜面でも立つ
-    let firm = 256 + compaction_of(meta) as i32 / 4;
-    let lim = REPOSE[kind] / 64 * firm / 4;
-    let lim_d = REPOSE_DIAG[kind] / 64 * firm / 4;
+    let (lim, lim_d) = limits(meta);
     let mut f = [0u32; 8];
     let mut sum = 0u32;
     for k in 0..8 {

@@ -48,9 +48,10 @@ pub enum Sfx {
     Fit,
     /// 照明が灯った
     Relay,
-    /// 杭を打った、留め具を打った（崖の道で使う）
-    #[allow(dead_code)]
+    /// 杭を打った、留め具を打った
     Drive,
+    /// 浮いた石が落ちた
+    Drop,
     /// 貫通した。向きは外の側
     Breach(Dir2Bits),
 }
@@ -144,7 +145,7 @@ impl Bits {
     pub fn count(&self, n: usize) -> usize {
         (0..n).filter(|i| self.get(*i)).count()
     }
-    fn last(&self) -> usize {
+    pub fn last(&self) -> usize {
         (0..self.0.len() * 64).rev().find(|i| self.get(*i)).map_or(0, |i| i + 1)
     }
 }
@@ -174,6 +175,9 @@ pub struct Finish {
     pub road: Vec<Sta>,
     /// 端から端まで舗装できたか
     pub whole: bool,
+    /// せまい道。真ん中の線は引かない
+    #[serde(default)]
+    pub narrow: bool,
     pub form: Form,
     /// 仕上がった覆工の区間の数
     pub blocks: usize,
@@ -288,13 +292,18 @@ impl Finish {
         let e = (-4..=4).filter_map(|i| at(&self.road, (s + i as f32).clamp(0.0, self.len()))).map(|q| edge(&q)).sum::<f32>() / 9.0;
         if k == 0 { -e } else { e }
     }
+    /// 引く線の番号。
+    pub fn used(&self) -> &'static [usize] {
+        if self.narrow { &[0, 2] } else { &[0, 1, 2] }
+    }
     /// 線の目盛りの数。
     pub fn ticks(&self) -> usize {
         (self.len() / TICK) as usize
     }
     pub fn painted(&self) -> f32 {
         let n = self.ticks();
-        if n == 0 { 0.0 } else { self.lines.iter().map(|l| l.count(n)).sum::<usize>() as f32 / (n * 3) as f32 }
+        let used = self.used();
+        if n == 0 { 0.0 } else { used.iter().map(|k| self.lines[*k].count(n)).sum::<usize>() as f32 / (n * used.len()) as f32 }
     }
     /// 仕上げた所の終わり。ここまでの道の形は変えない。
     fn locked(&self) -> f32 {
@@ -349,7 +358,7 @@ impl Finish {
         }
         if did.contains(&Stage::Line) {
             // 塗り残しは、道に沿って自然に埋まっていく
-            for l in 0..3 {
+            for l in self.used().iter().copied() {
                 if let Some(i) = (0..self.ticks()).find(|i| !self.lines[l].get(*i)) {
                     for j in i..(i + 3).min(self.ticks()) {
                         self.lines[l].set(j);
@@ -375,8 +384,9 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
     let now = mission.now;
     let job = &mut mission.jobs[now];
     let done = job.done.clone();
+    let bore = job.kind.bore();
     let f = &mut job.fin;
-    let blocks = f.blocks();
+    let blocks = if bore { f.blocks() } else { vec![] };
     f.form.was = f.form.s;
     f.marker_was = f.marker;
     let has_form = !blocks.is_empty() && !done.contains(&Stage::Form);
@@ -414,6 +424,10 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
             p.near_cart = Some(Cart::Form);
         } else if f.marker.is_some_and(|m| near(m.0 - Quat::from_rotation_y(m.1) * Vec3::NEG_Z * 0.7, 1.6)) {
             p.near_cart = Some(Cart::Marker);
+        }
+        // 重機と並んでいるときは、押す道具のほうを先につかむ
+        if p.near_cart.is_some() {
+            p.near = None;
         }
         if p.input.board && p.near.is_none() {
             p.push = p.near_cart.take();
@@ -578,7 +592,7 @@ fn paint(f: &mut Finish, sim: &Sim, players: &mut [Player]) {
         // もう引いてある線には吸い付かない。次の線へ移りやすくなる
         let ahead = ((s + 0.75 * along.signum()) / TICK).max(0.0) as usize;
         let free = p.input.go.x.abs() < 0.3;
-        let best = (0..3).filter(|k| free && (!f.lines[*k].get(ahead) || was.is_some_and(|w| w.0 == *k))).map(|k| (k, f.lane(k, s) - lat)).min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        let best = f.used().iter().copied().filter(|k| free && (!f.lines[*k].get(ahead) || was.is_some_and(|w| w.0 == *k))).map(|k| (k, f.lane(k, s) - lat)).min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
         if let Some((k, off)) = best.filter(|(_, o)| o.abs() < 0.8 && along.abs() > 0.8) {
             // 目安の線に吸い付く。押す人は、端の線では少し内側を歩く（道の縁の岩や段差に当たらないように）
             let inner = [0.45, 0.0, -0.45][k];
@@ -709,7 +723,7 @@ pub fn inspect(sim: &mut Sim, f: &mut Finish, route: &[Vec3], fill: bool) {
 /// 型枠台車、ラインマーカー、照明の印。
 #[derive(Resource, Default)]
 pub struct Shown {
-    epoch: u32,
+    epoch: (u32, usize),
     form: Option<Entity>,
     marker: Option<Entity>,
     fill: Option<(Entity, f32, usize)>,
@@ -729,11 +743,11 @@ pub fn show(
     mut at_: Query<&mut Transform>,
 ) {
     let sh = &mut *shown;
-    if sh.epoch != sim.epoch {
+    if sh.epoch != (sim.epoch, mission.now) {
         for e in [sh.form.take(), sh.marker.take(), sh.fill.take().map(|f| f.0)].into_iter().flatten().chain(std::mem::take(&mut sh.marks).into_values()) {
             commands.entity(e).despawn();
         }
-        sh.epoch = sim.epoch;
+        sh.epoch = (sim.epoch, mission.now);
     }
     let f = &mission.fin;
     let u = fixed.overstep_fraction();

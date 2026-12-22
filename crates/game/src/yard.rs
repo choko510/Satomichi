@@ -253,7 +253,7 @@ fn layout(sim: &Sim) -> Vec<Thing> {
     let mut out = Vec::new();
     // 高さは工事前の地形から決め、読み込んだときも同じに扱う
     let mut put = |name: &str, at: Vec3, yaw: f32, flag: u8| out.push(Thing { model: name.into(), pos: at.with_y(sim.base_height(at.x, at.z)), yaw, flag });
-    let yard = feature_point(sim.feat.yard);
+    let yard = feature_point(sim.feat.places[0].yard);
     let y = |x: f32, z: f32| yard + Vec3::new(x, 0.0, z);
     for (name, x, z, yaw) in [("office", -1.5, 17.0, 0.0), ("toilet", 3.4, 17.2, 0.0), ("scaffold", 11.6, 12.2, FRAC_PI_2), ("hbeams", 6.6, -15.0, FRAC_PI_2), ("tank", 5.2, 17.0, 0.4), ("generator", 8.0, 16.8, PI)] {
         put(name, y(x, z), yaw, 0);
@@ -308,19 +308,28 @@ fn layout(sim: &Sim) -> Vec<Thing> {
         put("plate_road", y(x, z), FRAC_PI_2, FLAT);
     }
     // 集落の側の行き止まり
-    let goal = feature_point(sim.feat.goal);
+    let goal = feature_point(sim.feat.places[0].goal);
     let v: Vec<Vec3> = sim.feat.roads[2].points.iter().map(|p| feature_point(*p)).collect();
     let d = (v[1] - v[0]).with_y(0.0).normalize();
     let (r, back) = (d.cross(Vec3::Y), f32::atan2(-d.x, -d.z));
     for (s, side, name) in [(5.0, -1.7, "barricade"), (5.0, 0.0, "barricade"), (5.0, 1.7, "barricade"), (4.2, 3.1, "sign_stop"), (4.0, -3.6, "sign_work"), (6.2, -2.3, "cone"), (6.2, 2.3, "cone"), (6.2, 0.0, "cone")] {
         put(name, goal + d * s + r * side, back + PI * f32::from(name == "none"), UNTIL_OPEN);
     }
+    // 崖の2か所の置き場。奥の壁ぎわに、小さくまとめる
+    for (k, p) in sim.feat.places.iter().enumerate().filter(|(_, p)| p.kind.cliff()) {
+        let c = feature_point(p.yard);
+        let (w, l) = (p.yard_half[0] as f32 / 1024.0, p.yard_half[1] as f32 / 1024.0);
+        let y = |x: f32, z: f32| c + Vec3::new(x, 0.0, z);
+        for (name, x, z, yaw) in [("office", w - 3.2, l - 1.8, 0.0), ("toilet", w - 7.2, l - 1.4, 0.0), ("sign_permit", w - 8.6, l - 1.6, 0.1), ("bigbag", -w + 1.0, l - 1.4, 0.3), ("bigbag", -w + 2.3, l - 1.2, 1.1), ("tools", 0.2 - k as f32 * 0.6, l - 1.0, 0.0)] {
+            put(name, y(x, z), yaw, 0);
+        }
+    }
     out
 }
 
 /// 一覧に合わせて、モデルを出したり消したりする。
 fn place(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, m: Res<Mission>, mut yard: ResMut<Yard>, old: Query<(Entity, &Item)>, mut made: Local<Option<(u32, u32, bool)>>) {
-    let open = m.stage >= Stage::Bus;
+    let open = m.jobs[0].stage >= Stage::Bus;
     if *made == Some((sim.epoch, yard.rev, open)) {
         return;
     }

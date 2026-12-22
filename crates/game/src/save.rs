@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sim_core::World;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 4] = b"STM2";
+const MAGIC: &[u8; 4] = b"STM3";
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
@@ -44,7 +44,7 @@ pub fn dir() -> PathBuf {
 pub static FOR_BOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn slot() -> PathBuf {
     let bot = FOR_BOT.load(std::sync::atomic::Ordering::Relaxed);
-    dir().join(if bot { "bot2.sav" } else { "satomichi2.sav" })
+    dir().join(if bot { "bot3.sav" } else { "satomichi3.sav" })
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -106,6 +106,9 @@ impl Everything<'_> {
         self.yard.swap(things);
         *self.placed = meta.placed;
         *self.mission = meta.mission;
+        for j in &mut self.mission.jobs {
+            j.cliff.plan = crate::cliff::plan(&self.sim, j.place);
+        }
         self.sky.hour = meta.hour;
         self.sky.mist = meta.mist;
         self.belt.path = meta.belt;
@@ -140,13 +143,13 @@ impl Everything<'_> {
         self.sim.swap(w);
         let things = crate::yard::Yard::new(&self.sim).things;
         self.yard.swap(things);
-        *self.placed = Placed::new(&self.sim);
-        *self.mission = Mission::default();
+        *self.placed = Placed::new(&self.sim, 0);
+        *self.mission = Mission::new(&self.sim);
         self.belt.path.clear();
         let hour = Sky::default().hour;
         (self.sky.hour, self.sky.speed) = (hour, 0.0);
-        *self.machines = crate::machines::park(&self.sim);
-        let (at, yaw) = spawn_point(&self.sim);
+        *self.machines = crate::machines::park(&self.sim, 0);
+        let (at, yaw) = spawn_point(&self.sim, 0);
         for p in &mut self.players.0 {
             p.on = None;
             p.teleport(at);
@@ -155,8 +158,17 @@ impl Everything<'_> {
     }
 }
 
-/// 最初に立つ場所と向き。
-pub fn spawn_point(sim: &Sim) -> (Vec3, f32) {
-    let at = crate::sim::feature_point(sim.feat.yard) + Vec3::new(-14.0, 0.0, 3.0);
+/// 場所 `k` で、最初に立つ場所と向き。
+pub fn spawn_point(sim: &Sim, k: usize) -> (Vec3, f32) {
+    let place = &sim.feat.places[k];
+    let yard = crate::sim::feature_point(place.yard);
+    if place.kind.cliff() {
+        // 置き場の手前から、重機と、これから切る崖を見る
+        let to = crate::sim::feature_point(place.line[place.line.len() / 6]);
+        let at = yard + Vec3::new(-1.6, 0.0, place.yard_half[1] as f32 / 1024.0 - 1.6);
+        let d = to - at;
+        return (at.with_y(sim.surface(at.x, at.z)), f32::atan2(-d.x, -d.z));
+    }
+    let at = yard + Vec3::new(-14.0, 0.0, 3.0);
     (at.with_y(sim.surface(at.x, at.z)), -std::f32::consts::FRAC_PI_2 + 0.1)
 }

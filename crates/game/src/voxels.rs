@@ -31,10 +31,14 @@ impl Plugin for VoxelPlugin {
 #[derive(Resource, Default)]
 pub struct VoxelView {
     entities: BTreeMap<Key, Entity>,
-    pending: BTreeSet<Key>,
+    /// 作り直しを待つブロックと、待ち始めた回
+    pending: BTreeMap<Key, u32>,
+    round: u32,
     /// ブロック → そのブロックが地表に開けた穴の列
     holes_by_block: BTreeMap<Key, BTreeSet<[i16; 2]>>,
     pub holes: BTreeSet<[i16; 2]>,
+    /// これから地面に穴を開ける列と、その前にそろえる面。先に開けると、面ができるまで向こう側が透ける
+    opening: BTreeMap<[i16; 2], BTreeSet<Key>>,
     /// 覆工で囲んだ区間。内側へ出っぱった岩は、覆工の裏に隠れるものとして描かない
     lined: std::sync::Arc<Vec<Sta>>,
 }
@@ -43,8 +47,14 @@ impl VoxelView {
     pub fn line_with(&mut self, l: std::sync::Arc<Vec<Sta>>) {
         let near = |l: &[Sta], k: &Key| l.iter().any(|s| touches(s, *k));
         let list: Vec<Key> = self.entities.keys().copied().filter(|k| near(&l, k) || near(&self.lined, k)).collect();
-        self.pending.extend(list);
+        self.wait(list);
         self.lined = l;
+    }
+    /// 待ちに入れる。すでに待っているものは、待ち始めた回をそのままにする。
+    fn wait(&mut self, list: impl IntoIterator<Item = Key>) {
+        for k in list {
+            self.pending.entry(k).or_insert(self.round);
+        }
     }
     pub fn is_idle(&self) -> bool {
         self.pending.is_empty()
@@ -158,31 +168,39 @@ pub fn update_voxels(
             // 一度ボクセルで描いた列は戻さない。描き方の切り替えが目立つため
             let new: Vec<_> = holes.difference(&view.holes).copied().collect();
             for c in &new {
-                view.pending.extend(column_blocks(w, *c).map(|y| [c[0], y, c[1]]));
+                view.wait(column_blocks(w, *c).map(|y| [c[0], y, c[1]]));
                 // 描き方が変わるので、同じ列の坑内も作り直す
-                view.pending.extend(w.voxels.blocks.keys().filter(|k| k[0] == c[0] && k[2] == c[1]));
+                view.wait(w.voxels.blocks.keys().copied().filter(|k| k[0] == c[0] && k[2] == c[1]));
             }
             view.holes.extend(&new);
-            mask.0.extend(new);
+            view.opening.extend(new.into_iter().map(|c| (c, column_blocks(w, c).map(|y| [c[0], y, c[1]]).collect())));
         }
-        view.pending.extend(dirty);
+        view.wait(dirty);
         for t in &dirty_tiles {
-            for c in view.holes.iter().filter(|c| (c[0] - t[0]).abs() <= 1 && (c[1] - t[1]).abs() <= 1) {
-                view.pending.extend(column_blocks(w, *c).map(|y| [c[0], y, c[1]]));
+            let near: Vec<_> = view.holes.iter().copied().filter(|c| (c[0] - t[0]).abs() <= 1 && (c[1] - t[1]).abs() <= 1).collect();
+            for c in near {
+                view.wait(column_blocks(w, c).map(|y| [c[0], y, c[1]]));
             }
         }
     }
     if view.pending.is_empty() {
         return;
     }
-    // カメラに近いブロックから作る
+    // カメラに近いブロックから作る。ただし半分は、待っている順に作る。
+    // 近くの土が動き続けていても、遠くの面がいつまでも残されないようにするため
+    view.round += 1;
     let eye = cameras.iter().next().map_or(Vec3::ZERO, |t| t.translation());
-    let mut list: Vec<Key> = view.pending.iter().copied().collect();
+    let mut list: Vec<Key> = view.pending.keys().copied().collect();
     list.sort_by_key(|k| {
         (Vec3::new(k[0] as f32 * 8.0 + 4.0, k[1] as f32 * 8.0 + 4.0, k[2] as f32 * 8.0 + 4.0).distance_squared(eye)
             * 4.0) as i64
     });
-    list.truncate(if fresh { 600 } else { PER_FRAME });
+    if fresh {
+        list.truncate(600);
+    } else if list.len() > PER_FRAME {
+        list[PER_FRAME / 2..].sort_by_key(|k| view.pending[k]);
+        list.truncate(PER_FRAME);
+    }
     let holes = &view.holes;
     let lined = &view.lined;
     let built = ComputeTaskPool::get().scope(|s| {
@@ -200,6 +218,9 @@ pub fn update_voxels(
     });
     for (k, m) in built {
         view.pending.remove(&k);
+        if let Some(o) = view.opening.get_mut(&[k[0], k[2]]) {
+            o.remove(&k);
+        }
         let m = m.filter(|m| !m.index.is_empty());
         match (m, view.entities.get(&k)) {
             (Some(m), old) => {
@@ -231,4 +252,10 @@ pub fn update_voxels(
             (None, None) => {}
         }
     }
+    view.opening.retain(|c, left| {
+        if left.is_empty() {
+            mask.0.push(*c);
+        }
+        !left.is_empty()
+    });
 }

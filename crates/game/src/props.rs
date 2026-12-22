@@ -135,7 +135,7 @@ impl Models {
     }
 }
 
-const FILES: [&str; 10] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works"];
+const FILES: [&str; 14] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works", "lift", "roller", "truck", "slope"];
 
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);
@@ -184,7 +184,7 @@ fn load(
     let mut out = Models::default();
     for (f, file) in files.0.iter().zip(FILES) {
         let g = gltfs.get(f).expect("モデル");
-        let machine = matches!(file, "digger" | "shovel" | "dozer" | "paver" | "track_shoe");
+        let machine = matches!(file, "digger" | "shovel" | "dozer" | "paver" | "track_shoe" | "lift" | "roller");
         let table: BTreeMap<&str, Handle<PropMat>> = g
             .named_materials
             .iter()
@@ -316,6 +316,7 @@ fn village(
     let road = |i: usize| -> Vec<Vec3> {
         sim.feat.roads[i].points.iter().map(|p| Vec3::new(m(p[0]), p[2] as f32 / METER as f32, m(p[1]))).collect()
     };
+    let edge = sim.world.terrain.size as f32 / 4.0 - 3.0;
     // 道沿いを一定の間隔で歩き、横に物を置く
     let walk = |line: &[Vec3], gap: f32, side: f32, f: &mut dyn FnMut(usize, Vec3, Vec3)| {
         let (mut left, mut n) = (gap * 0.5, 0);
@@ -326,7 +327,7 @@ fn village(
             let mut t = left;
             while t < l {
                 let p = w[0] + d * (t / l) + Vec3::new(-dir.z, 0.0, dir.x) * side;
-                let inside = p.x > 3.0 && p.z > 3.0 && p.x < 509.0 && p.z < 509.0;
+                let inside = p.x > 3.0 && p.z > 3.0 && p.x < edge && p.z < edge;
                 if inside {
                     f(n, p, dir);
                 }
@@ -365,7 +366,7 @@ fn village(
     put(&mut commands, "mirror", &v, 17, 3.6, PI);
     put(&mut commands, "sign_curve", &v, 12, -3.4, PI);
     put(&mut commands, "shrine", &v, 9, 9.0, FRAC_PI_2);
-    let k = main.iter().position(|p| p.z > 215.0).unwrap_or(1);
+    let k = main.iter().position(|p| p.z > 727.0).unwrap_or(1);
     put(&mut commands, "sign_guide", &main, k, -4.2, PI);
 }
 

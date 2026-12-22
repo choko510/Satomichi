@@ -6,7 +6,7 @@
 use crate::cavelight::smooth;
 use crate::finish::{Cart, Cue};
 use crate::ground::GroundLook;
-use crate::machines::{DT, Kind, Machines, drive, ray, wrap};
+use crate::machines::{DT, KINDS, Kind, Machines, drive, ray, wrap};
 use crate::sim::{Sim, len_g, to_g};
 use crate::sky::MainCamera;
 use bevy::{
@@ -55,13 +55,13 @@ pub enum Tool {
     Outlet,
     /// 現場の小物を置く、動かす、消す
     Prop,
-    /// トンネルの照明を取り付ける
+    /// トンネルの照明を取り付ける。崖の道では、ガードレールの支柱を打つ
     Fit,
 }
 impl Tool {
     pub const ALL: [Tool; 6] = [Tool::Drill, Tool::Spray, Tool::Lamp, Tool::Outlet, Tool::Prop, Tool::Fit];
     pub fn name(self) -> &'static str {
-        ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物", "トンネルの照明"][self as usize]
+        ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物", "照明と支柱"][self as usize]
     }
 }
 
@@ -79,7 +79,7 @@ pub struct Player {
     pub radius: f32,
     pub input: Input,
     /// 機種ごとに、外から見るか
-    pub outside: [bool; 4],
+    pub outside: [bool; KINDS],
     /// 歩いた距離（足音と揺れに使う）
     pub walked: f32,
     /// 作業中か（音と粉じんに使う）
@@ -114,7 +114,7 @@ impl Player {
             radius: 0.35,
             input: Input::default(),
             // 外からのほうが、まわりと工具の先が見やすい
-            outside: [true; 4],
+            outside: Kind::ALL.map(|k| k != Kind::Lift),
             walked: 0.0,
             working: 0.0,
             spraying: None,
@@ -154,11 +154,14 @@ impl Player {
                 Kind::Shovel => Vec3::Y * 1.02 + Quat::from_rotation_y(j.a[0]) * Vec3::new(-0.72, 1.32, -0.5),
                 Kind::Dozer => Vec3::new(0.0, 2.38, 0.4),
                 Kind::Paver => Vec3::new(-0.62, 2.98, 0.42),
+                Kind::Lift => return Transform::from_translation(m.basket(&pose, &j)).with_rotation(rot),
+                Kind::Roller => Vec3::new(0.0, 2.5, 0.4),
+                Kind::Truck => Vec3::new(0.32, 1.5, -0.84),
             };
             return Transform::from_translation(pose.at().transform_point(eye)).with_rotation(rot);
         }
         // 外からの視点。車体の右上の後ろから、工具の先を見る。壁にめり込まないよう、当たる手前で止める
-        let (up, right) = [(3.3, 1.9), (3.3, 2.1), (3.6, 0.0), (3.4, 0.0)][m.kind as usize];
+        let (up, right) = [(3.3, 1.9), (3.3, 2.1), (3.6, 0.0), (3.4, 0.0), (4.6, 2.0), (3.2, 0.0), (2.7, 0.0)][m.kind as usize];
         let base = pose.pos + Vec3::Y * 2.0;
         let clear = |from: Vec3, to: Vec3| {
             let d = to - from;
@@ -187,6 +190,9 @@ pub struct Local {
     pub fly: Option<Fly>,
     /// 切羽に、トンネルの形の光の線を映すか
     pub laser: bool,
+    /// 上から見ているときに、画面の真ん中にある場所と、選んだ場所
+    pub pick: Option<usize>,
+    pub go: Option<usize>,
     /// 視点の切り替えの途中：始まりの位置と、進み（0〜1）
     pub blend: Option<(Transform, f32)>,
 }
@@ -200,7 +206,7 @@ pub struct Fly {
 }
 impl Default for Local {
     fn default() -> Self {
-        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, laser: true, blend: None }
+        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, laser: true, pick: None, go: None, blend: None }
     }
 }
 
@@ -227,8 +233,15 @@ pub struct Placed {
 impl Placed {
     pub const NAMES: [&'static str; 2] = ["盛土", "捨て場"];
     /// 起点のそばの、いちばん低いところ（沢）と、その横の広い斜面を選んでおく。
-    pub fn new(sim: &Sim) -> Self {
-        let a = crate::sim::feature_point(sim.feat.start);
+    /// 崖の道では、谷の側を選ぶ。掘削機が進むと、出口も一緒に動く（cliff.rs）
+    pub fn new(sim: &Sim, k: usize) -> Self {
+        let place = &sim.feat.places[k];
+        let a = crate::sim::feature_point(place.start);
+        if place.kind.cliff() {
+            let d = (crate::sim::feature_point(place.line[1]) - a).with_y(0.0).normalize_or(Vec3::NEG_Z);
+            let q = a + d * 4.0 - d.cross(Vec3::Y) * 7.0;
+            return Self { outlets: [q + Vec3::Y * 1.5, q + Vec3::Y * 3.0], told: true, ..default() };
+        }
         let mut low = (f32::MAX, a);
         for i in 4..24 {
             let p = a + Vec3::X * i as f32;
@@ -274,7 +287,7 @@ impl Plugin for PlayerPlugin {
                     .run_if(resource_exists::<Sim>)
                     .run_if(|ui: Res<crate::ui::Ui>| !ui.over_title()),
             )
-            .add_systems(Update, (fly, cursor, laser, grab).run_if(resource_exists::<Sim>));
+            .add_systems(Update, (fly, travel.run_if(resource_exists::<crate::mission::Mission>), cursor, laser, grab).run_if(resource_exists::<Sim>));
     }
 }
 
@@ -286,7 +299,7 @@ pub fn steps(app: &mut App) {
         .add_message::<Site>()
         .add_message::<Cue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::cliff::work.run_if(resource_exists::<crate::mission::Mission>), crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
@@ -323,6 +336,15 @@ fn read_input(
         f.yaw = wrap(f.yaw - motion.delta.x * k);
         f.pitch = (f.pitch - motion.delta.y * k).clamp(-1.55, 1.3);
         p.input = Input { eye: p.input.eye, look: p.input.look, aim: p.input.aim, ..default() };
+        // 旗を選ぶと、その場所へ移る
+        if mouse.just_pressed(MouseButton::Left) {
+            local.go = local.pick;
+        }
+        for (k, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().enumerate() {
+            if keys.just_pressed(key) {
+                local.go = Some(k);
+            }
+        }
         return;
     }
     p.yaw = wrap(p.yaw - motion.delta.x * k);
@@ -362,10 +384,10 @@ impl Fly {
     pub fn above(sim: &Sim, now: Transform) -> Self {
         let f = now.forward().with_y(0.0).normalize_or(Vec3::NEG_Z);
         let at = now.translation;
-        let mut pos = at - f * 38.0;
+        let mut pos = at - f * 62.0;
         let edge = sim.world.terrain.size as f32 / 4.0;
         let q = pos.clamp(Vec3::ZERO, Vec3::splat(edge));
-        pos.y = (at.y + 42.0).max(sim.surface(q.x, q.z) + 30.0);
+        pos.y = (at.y + 88.0).max(sim.surface(q.x, q.z) + 45.0);
         let d = at - pos;
         Self { pos, vel: Vec3::ZERO, yaw: f32::atan2(-f.x, -f.z), pitch: d.y.atan2(d.xz().length()) }
     }
@@ -377,6 +399,27 @@ impl Fly {
     pub fn view(&self) -> Transform {
         Transform::from_translation(self.pos).with_rotation(Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0))
     }
+}
+
+/// 選んだ場所へ移る。重機も、その場所の置き場にそろう。
+#[allow(clippy::too_many_arguments)]
+fn travel(sim: Res<Sim>, mut local: ResMut<Local>, mut mission: ResMut<crate::mission::Mission>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut belt: ResMut<crate::site::Belt>, mut say: MessageWriter<Notice>) {
+    let Some(k) = local.go.take().filter(|k| *k < mission.jobs.len()) else { return };
+    let now = local.fly.map(|f| f.view());
+    local.fly = None;
+    mission.now = k;
+    *machines = crate::machines::park(&sim, k);
+    let lamps = std::mem::take(&mut placed.lamps);
+    *placed = Placed { lamps, ..Placed::new(&sim, k) };
+    belt.path.clear();
+    let (at, yaw) = crate::save::spawn_point(&sim, k);
+    for (i, p) in players.0.iter_mut().enumerate() {
+        (p.on, p.push) = (None, None);
+        p.teleport(at + Vec3::X * i as f32 * 1.2);
+        (p.yaw, p.pitch) = (yaw, 0.0);
+    }
+    local.blend = now.map(|t| (t, 0.0));
+    say.write(Notice(sim.feat.places[k].name.into()));
 }
 
 /// 上から見る視点を動かす。地面や岩の中には入らず、坑内には入れる。
@@ -439,6 +482,10 @@ fn switches(sim: Res<Sim>, mut players: ResMut<Players>, mut machines: ResMut<Ma
         }
         if let Some(m) = machine {
             m.lights ^= i.lamp;
+            if i.level && m.kind == Kind::Lift {
+                m.auto_level = !m.auto_level;
+                notice.write(Notice(if m.auto_level { "吹き付け" } else { "金網" }.into()));
+            }
             if i.level && m.kind == Kind::Dozer {
                 m.auto_level = !m.auto_level;
                 notice.write(Notice(if m.auto_level { "自動ならし：入" } else { "自動ならし：切" }.into()));
@@ -506,7 +553,7 @@ fn sense(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
         } else {
             let at = |m: &crate::machines::Machine| {
                 let q = m.pose.at().compute_affine().inverse().transform_point3(p.pos + Vec3::Y * 0.5);
-                (q.abs() - Vec3::new(1.4, 2.5, 2.9)).max(Vec3::ZERO).length()
+                (q.abs() - Vec3::new(m.kind.body().x + 0.14, 2.5, m.kind.body().y + 0.15)).max(Vec3::ZERO).length()
             };
             machines
                 .0
@@ -556,7 +603,8 @@ fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
         let hit_machine = |q: Vec3| {
             machines.0.iter().any(|m| {
                 let l = m.pose.at().compute_affine().inverse().transform_point3(q + Vec3::Y * 0.9);
-                let inside = |v: Vec3| v.x.abs() < 1.55 && v.y > 0.0 && v.y < 2.6 && v.z.abs() < 2.8;
+                let b = m.kind.body();
+                let inside = |v: Vec3| v.x.abs() < b.x + 0.28 && v.y > 0.0 && v.y < 2.6 && v.z.abs() < b.y + 0.1;
                 let was = m.pose.at().compute_affine().inverse().transform_point3(here + Vec3::Y * 0.9);
                 inside(l) && !inside(was)
             })
@@ -754,12 +802,22 @@ fn camera(
 }
 
 /// 掘削機に乗っている間、前の岩にトンネルの形の線を映す。
-fn laser(players: Res<Players>, machines: Res<Machines>, local: Res<Local>, time: Res<Time<Fixed>>, mut look: ResMut<GroundLook>) {
+fn laser(sim: Res<Sim>, mission: Option<Res<crate::mission::Mission>>, players: Res<Players>, machines: Res<Machines>, local: Res<Local>, time: Res<Time<Fixed>>, mut look: ResMut<GroundLook>) {
     let on = players.0.iter().find(|p| p.id == local.id).and_then(|p| p.on).and_then(|i| machines.0.get(i)).filter(|m| m.kind == Kind::Digger && local.laser);
     let want = on.map_or([Vec4::ZERO; 2], |m| {
         let (pose, _) = m.seen(time.overstep_fraction());
         let f = Quat::from_rotation_y(pose.yaw) * Vec3::NEG_Z;
         let f = Vec3::new(f.x, m.grade, f.z).normalize();
+        // 崖では、道の床と、切る斜面の形を映す
+        let plan = mission.as_ref().filter(|m| m.kind.cliff()).map(|m| &m.cliff.plan).filter(|p| !p.is_empty());
+        if let Some((s, _)) = plan.and_then(|p| crate::finish::project(p, pose.pos))
+            && let Some(q) = plan.and_then(|p| crate::finish::at(p, s + 1.0)).filter(|_| plan.is_some_and(|p| p.iter().find(|q| q.s >= s + 3.0).is_some_and(|q| !q.covered)))
+            && q.p.distance(pose.pos) < 14.0
+        {
+            let up = plan.and_then(|p| crate::finish::at(p, s + 6.0)).map_or(q.d, |n| (n.p - q.p).normalize_or(q.d));
+            return [q.p.extend(2.0), up.extend(18.0)];
+        }
+        let _ = &sim;
         [(pose.pos).extend(1.0), f.extend(22.0)]
     });
     if look.laser != want {

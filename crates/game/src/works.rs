@@ -84,7 +84,7 @@ struct Made {
 
 /// 形を足していく入れ物。
 #[derive(Default)]
-struct Shape {
+pub struct Shape {
     pos: Vec<Vec3>,
     nor: Vec<Vec3>,
     uv: Vec<[f32; 2]>,
@@ -93,11 +93,11 @@ struct Shape {
 }
 /// 断面を置く場所：位置、右、上、始まりからの距離。
 #[derive(Clone, Copy)]
-struct Frame(Vec3, Vec3, Vec3, f32);
+pub struct Frame(pub Vec3, pub Vec3, pub Vec3, pub f32);
 
 impl Shape {
     /// 断面（右、上の座標）を道に沿って押し出す。面は、断面を進む向きの左側を向く（上を通るときは、左から右へ並べる）。
-    fn sweep(&mut self, path: &[Frame], cut: &[Vec2], col: [f32; 4]) {
+    pub fn sweep(&mut self, path: &[Frame], cut: &[Vec2], col: [f32; 4]) {
         let mut along = 0.0;
         for w in cut.windows(2) {
             let e = w[1] - w[0];
@@ -115,6 +115,32 @@ impl Shape {
             self.strip(base, path.len());
             along += l;
         }
+    }
+    /// [`Self::sweep`] と同じ。ただし、面は必ず断面の1点目から見て外（右、上）を向く。
+    pub fn sweep_out(&mut self, path: &[Frame], cut: &[Vec2], col: [f32; 4]) {
+        let from = self.nor.len();
+        self.sweep(path, cut, col);
+        let out: Vec<bool> = self.nor[from..].iter().zip(path.iter().flat_map(|f| [f, f]).cycle()).map(|(n, f)| n.dot(f.1 * 0.8 + f.2 * 0.6) < 0.0).collect();
+        for (n, flip) in self.nor[from..].iter_mut().zip(out) {
+            if flip {
+                *n = -*n;
+            }
+        }
+        for t in self.idx.chunks_mut(3).filter(|t| t[0] as usize >= from) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|v| self.pos[v as usize]);
+            if (b - a).cross(c - a).dot(self.nor[t[0] as usize]) < 0.0 {
+                t.swap(1, 2);
+            }
+        }
+    }
+    /// 絵を貼る四角。
+    pub fn sheet(&mut self, p: [Vec3; 4], uv: [[f32; 2]; 4], n: Vec3) {
+        let b = self.pos.len() as u32;
+        self.pos.extend(p);
+        self.nor.extend([n; 4]);
+        self.uv.extend(uv);
+        self.col.extend([[1.0; 4]; 4]);
+        self.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
     }
     /// 丸い断面を、つなぎ目なくなめらかに押し出す。`nor` は断面の各点の法線。
     fn smooth(&mut self, path: &[Frame], cut: &[(Vec2, Vec2, f32)], col: [f32; 4]) {
@@ -158,7 +184,7 @@ impl Shape {
             }
         }
     }
-    fn mesh(self) -> Mesh {
+    pub fn mesh(self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor)
@@ -189,20 +215,20 @@ pub struct LineMap {
     n: [usize; 2],
     data: Vec<[f32; 4]>,
 }
-/// すべての線を塗ってある
-const ALL: u8 = 7;
+/// すべての線を塗ってあり、締め固めてある
+const ALL: u8 = 15;
 impl LineMap {
     /// はじめからある道の線。`r` は書く範囲（マス。両端を含む）
     fn new(sim: &Sim, r: [usize; 4]) -> Self {
         let n = [r[2] + 1 - r[0], r[3] + 1 - r[1]];
         let mut m = Self { lo: [r[0], r[1]], n, data: vec![[0.0; 4]; n[0] * n[1]] };
         for (i, r) in sim.feat.roads.iter().enumerate() {
-            let paint = [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None][i.min(3)];
+            let paint = [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None, Paint::Edge, Paint::None][i.min(5)];
             let half = r.half as f32 / 1024.0;
             let mut s = 0.0;
             let pts: Vec<Vec3> = r.points.iter().map(|p| feature_point(*p)).collect();
             for w in pts.windows(2) {
-                m.stroke(w[0], w[1], s, half, half - 0.22, paint, 0.62, &|_| ALL);
+                m.stroke(w[0], w[1], s, half, half - 0.22, paint, 0.62, &|_, _| ALL);
                 s += (w[1] - w[0]).with_y(0.0).length();
             }
         }
@@ -210,7 +236,7 @@ impl LineMap {
     }
     /// 1区間を書く。すでにある道と重なるところは、中の線を引かず、口を開ける。
     #[allow(clippy::too_many_arguments)]
-    fn stroke(&mut self, a: Vec3, b: Vec3, s: f32, half: f32, edge: f32, paint: Paint, wear: f32, done: &dyn Fn(f32) -> u8) {
+    fn stroke(&mut self, a: Vec3, b: Vec3, s: f32, half: f32, edge: f32, paint: Paint, wear: f32, done: &dyn Fn(f32, f32) -> u8) {
         let (a, b) = (a.xz(), b.xz());
         let l = (b - a).length().max(1e-3);
         let d = (b - a) / l;
@@ -234,7 +260,7 @@ impl LineMap {
                 }
                 let c = &mut self.data[z * self.n[0] + x];
                 let old = (c[2] / 16.0).floor();
-                let new = [lat, s + t, edge + paint as u32 as f32 * 16.0, wear * 0.98 + done(s + t) as f32];
+                let new = [lat, s + t, edge + paint as u32 as f32 * 16.0, wear * 0.98 + done(s + t, lat) as f32];
                 // 同じ道の続き：より近い区間で上書きする
                 if old == 0.0 || (c[1] - new[1]).abs() < 4.0 {
                     if old == 0.0 || lat.abs() < c[0].abs() {
@@ -250,10 +276,29 @@ impl LineMap {
     fn bytes(&self) -> Vec<u8> {
         self.data.iter().flat_map(|c| c.iter().flat_map(|v| half(*v).to_le_bytes())).collect()
     }
-    /// 世界全体の、はじめの表。
+    /// 世界全体の、はじめの表。道のない所は 0 のまま。
     pub fn whole(sim: &Sim) -> Vec<u8> {
+        const AREA: usize = 256;
         let n = sim.world.terrain.size;
-        Self::new(sim, [0, 0, n - 1, n - 1]).bytes()
+        let mut out = vec![0u8; n * n * LINES as usize];
+        let near: std::collections::BTreeSet<(usize, usize)> = sim
+            .feat
+            .roads
+            .iter()
+            .flat_map(|r| r.points.iter())
+            .map(|p| feature_point(*p))
+            .flat_map(|p| [(-6.0, -6.0), (6.0, -6.0), (-6.0, 6.0), (6.0, 6.0)].map(|(x, z)| (((p.x + x) * 4.0) as usize / AREA, ((p.z + z) * 4.0) as usize / AREA)))
+            .filter(|(x, z)| x * AREA < n && z * AREA < n)
+            .collect();
+        for (x, z) in near {
+            let m = Self::new(sim, [x * AREA, z * AREA, x * AREA + AREA - 1, z * AREA + AREA - 1]).bytes();
+            let w = AREA * LINES as usize;
+            for (k, row) in m.chunks(w).enumerate() {
+                let at = ((z * AREA + k) * n + x * AREA) * LINES as usize;
+                out[at..at + w].copy_from_slice(row);
+            }
+        }
+        out
     }
 }
 
@@ -354,7 +399,7 @@ fn relax(p: &mut [Vec3]) {
 }
 
 /// 折れ線を、およそ 1m ごとの点に直す。
-fn even(line: &[Vec3]) -> Vec<Vec3> {
+pub fn even(line: &[Vec3]) -> Vec<Vec3> {
     let mut p = line.to_vec();
     for _ in 0..12 {
         relax(&mut p);
@@ -409,7 +454,7 @@ fn built(
     let mut open: Vec<Sta> = Vec::new();
     for (k, job) in mission.jobs.iter().enumerate() {
         let f = &job.fin;
-        if job.stage >= Stage::Bus {
+        if job.stage >= Stage::Bus && !job.kind.cliff() {
             open.extend(&f.road);
         }
         let blocks = f.blocks();
@@ -520,12 +565,15 @@ fn built(
             continue;
         };
         let mut map = LineMap::new(&sim, range);
-        let done = |s: f32| {
+        let (cliff, rolled) = (job.kind.cliff(), &job.cliff.rolled);
+        let done = |s: f32, lat: f32| {
             let i = (s / crate::finish::TICK).max(0.0) as usize;
-            f.lines.iter().enumerate().map(|(k, l)| u8::from(l.get(i)) << k).sum()
+            // 横の位置ごとに、締めたかどうか
+            let k = if lat < -0.87 { 0 } else if lat > 0.87 { 2 } else { 1 };
+            f.lines.iter().enumerate().map(|(k, l)| u8::from(l.get(i)) << k).sum::<u8>() + if !cliff || rolled[k].get(i) { 8 } else { 0 }
         };
         for w in f.road.windows(2) {
-            let paint = if w[0].covered { Paint::Solid } else { Paint::Dash };
+            let paint = if f.narrow { Paint::Edge } else if w[0].covered { Paint::Solid } else { Paint::Dash };
             map.stroke(w[0].p, w[1].p, w[0].s, w[0].half, f.lane(2, w[0].s), paint, 1.0, &done);
         }
         send(&map, &ground, &mut up);
@@ -650,6 +698,30 @@ pub fn pour_mesh(road: &[Sta], b: &Block, level: f32) -> Mesh {
 
 // ---- ガードレール ----
 
+/// 波形の板の断面（道の側への出っぱり、高さ）
+const RAIL: [(f32, f32); 10] =
+    [(0.012, 0.525), (0.03, 0.53), (0.075, 0.575), (0.075, 0.625), (0.02, 0.672), (0.02, 0.713), (0.075, 0.76), (0.075, 0.81), (0.03, 0.855), (0.012, 0.86)];
+
+/// 支柱2本の間に渡す板。`ra`、`rb` は道の側への向き。
+pub fn beam(a: Vec3, b: Vec3, ra: Vec3, rb: Vec3, s: f32) -> Mesh {
+    let path: Vec<Frame> = (0..=4).map(|k| { let t = k as f32 / 4.0; Frame(a.lerp(b, t), ra.lerp(rb, t).normalize_or(ra), Vec3::Y, s + t * a.distance(b)) }).collect();
+    let mut m = Shape::default();
+    for (off, wear) in [(0.0, 1.0), (-0.008, 0.75)] {
+        let cut: Vec<Vec2> = RAIL.iter().map(|q| Vec2::new(q.0 + off, q.1)).collect();
+        m.sweep_out(&path, &cut, [wear, 0.0, 0.0, 1.0]);
+    }
+    // 裏の面
+    let n = m.pos.len() / 2;
+    for v in &mut m.nor[n..] {
+        *v = -*v;
+    }
+    let k = m.idx.len() / 2;
+    for t in m.idx[k..].chunks_mut(3) {
+        t.swap(1, 2);
+    }
+    m.mesh()
+}
+
 /// ガードレールを立てる線。向きは道の側が左。
 fn rail_lines(sim: &Sim, road: &[Sta]) -> Vec<Vec<Vec3>> {
     let mut out: Vec<Vec<Vec3>> = Vec::new();
@@ -667,7 +739,7 @@ fn rail_lines(sim: &Sim, road: &[Sta]) -> Vec<Vec<Vec3>> {
     for i in 1..main.len() - 1 {
         let d = (main[i + 1] - main[i - 1]).with_y(0.0).normalize();
         let p = main[i] - d.cross(Vec3::Y) * -3.3;
-        let on = p.x > 3.0 && p.z > 3.0 && p.x < edge && p.z < edge && (p.z - 252.0).abs() > 9.0;
+        let on = p.x > 3.0 && p.z > 3.0 && p.x < edge && p.z < edge && (p.z - feature_point(sim.feat.places[0].start).z).abs() > 9.0;
         put(on && (sim.surface(p.x, p.z) - main[i].y).abs() < 0.6, p);
     }
     put(false, Vec3::ZERO);
@@ -711,9 +783,6 @@ fn rails(
         commands.entity(e).despawn();
     }
     let white = white.get_or_insert_with(|| models.tinted("guardpost", Color::srgb(0.84, 0.85, 0.83), &mut mats)).clone();
-    /// 波形の板の断面（道の側への出っぱり、高さ）
-    const W: [(f32, f32); 10] =
-        [(0.012, 0.525), (0.03, 0.53), (0.075, 0.575), (0.075, 0.625), (0.02, 0.672), (0.02, 0.713), (0.075, 0.76), (0.075, 0.81), (0.03, 0.855), (0.012, 0.86)];
     for l in &lines {
         let middle = l.iter().fold(Vec3::ZERO, |a, b| a + *b) / l.len() as f32;
         // 道の側（左右どちらか）は、近い道の中心の方向で決める
@@ -760,8 +829,8 @@ fn rails(
                 continue;
             }
             let mut m = Shape::default();
-            let cut: Vec<Vec2> = W.iter().map(|q| Vec2::new(q.0, q.1)).collect();
-            let back: Vec<Vec2> = W.iter().rev().map(|q| Vec2::new(q.0 - 0.008, q.1)).collect();
+            let cut: Vec<Vec2> = RAIL.iter().map(|q| Vec2::new(q.0, q.1)).collect();
+            let back: Vec<Vec2> = RAIL.iter().rev().map(|q| Vec2::new(q.0 - 0.008, q.1)).collect();
             m.sweep(&part, &back, [0.75, 0.0, 0.0, 1.0]);
             m.sweep(&part, &cut, [1.0, 0.0, 0.0, 1.0]);
             works.rails.push(commands.spawn((Mesh3d(meshes.add(m.mesh())), MeshMaterial3d(white.clone()), Transform::default())).id());
@@ -804,7 +873,7 @@ pub fn facing(sim: &Sim) -> Vec<bool> {
     const STEP: f32 = 0.2;
     let n = sim.world.terrain.size;
     let mut out = vec![false; n * n];
-    let yard = feature_point(sim.feat.yard);
+    let yard = feature_point(sim.feat.places[0].yard);
     let trunk = |p: Vec3| sim.trees.near(p, 1.6).next().is_some();
     let mut u = 0.0;
     while u < YARD_RIM {
@@ -862,9 +931,9 @@ struct Beam {
 
 impl Grid {
     fn new(sim: &Sim) -> Self {
-        let yard = feature_point(sim.feat.yard);
-        let start = feature_point(sim.feat.start);
-        let goal = feature_point(sim.feat.goal);
+        let yard = feature_point(sim.feat.places[0].yard);
+        let start = feature_point(sim.feat.places[0].start);
+        let goal = feature_point(sim.feat.places[0].goal);
         let h = |x: f32, z: f32| sim.base_height(x, z);
         let ray = |u: f32| yard_ray(yard, u);
         let total = YARD_RIM;

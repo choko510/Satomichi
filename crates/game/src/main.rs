@@ -4,6 +4,7 @@ mod audio;
 mod bench;
 mod bot;
 mod cavelight;
+mod cliff;
 mod demo;
 mod finish;
 mod foliage;
@@ -140,7 +141,7 @@ fn main() {
         ui::UiPlugin,
         screen::ScreenPlugin,
     ))
-    .add_plugins((warm::WarmPlugin, works::WorksPlugin, yard::YardPlugin, tracks::TracksPlugin));
+    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, yard::YardPlugin, tracks::TracksPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -168,7 +169,7 @@ struct Making(Task<(sim::Sim, [Vec<u8>; 2], [Vec<u8>; 2])>);
 fn begin(mut commands: Commands, args: Res<Args>) {
     commands.spawn((
         sky::camera_bundle(),
-        Transform::from_xyz(150.0, 80.0, 220.0).looking_at(Vec3::new(240.0, 60.0, 255.0), Vec3::Y),
+        Transform::from_xyz(150.0, 80.0, 732.0).looking_at(Vec3::new(240.0, 60.0, 767.0), Vec3::Y),
     ));
     let a = args.clone();
     commands.insert_resource(Making(AsyncComputeTaskPool::get().spawn(async move {
@@ -216,11 +217,12 @@ fn ready(
     commands.remove_resource::<Making>();
     commands.insert_resource(foliage::LeafTextures(leaf));
     ground::setup(&mut commands, &s, tex, &mut images, &mut meshes, &mut mats);
-    let (at, yaw) = save::spawn_point(&s);
+    let (at, yaw) = save::spawn_point(&s, 0);
     let mut players = vec![player::Player::new(0, at, yaw)];
-    let mut fleet = machines::park(&s);
+    let mut fleet = machines::park(&s, 0);
+    commands.insert_resource(mission::Mission::new(&s));
     commands.insert_resource(yard::Yard::new(&s));
-    let mut placed = Some(player::Placed::new(&s));
+    let mut placed = Some(player::Placed::new(&s, 0));
     if args.staged() && args.world.is_some() {
         // 保存した世界をそのまま眺める
         *local = player::Local { auto: true, id: 99, ..default() };

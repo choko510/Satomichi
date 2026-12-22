@@ -48,7 +48,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { seed: 20261222, size: 2048, collapse: CollapseMode::Standard }
+        Self { seed: 20261222, size: 4096, collapse: CollapseMode::Standard }
     }
 }
 
@@ -67,6 +67,8 @@ pub struct Ledger {
     pub rubble: i64,
     /// 崩れた土のうち、まだ置けていない端数
     pub pending: i64,
+    /// 川へ落ちて、下流へ流れていった土
+    pub washed: i64,
 }
 
 /// コンベア。掘った土を坑外へ運ぶ。
@@ -168,7 +170,28 @@ impl World {
             }
         }
         self.step_ceiling();
+        self.wash();
         self.tick += 1;
+    }
+
+    /// 川に落ちた土を、少しずつ下流へ流す。16刻みで川全体をひと回りする。
+    fn wash(&mut self) {
+        const TURN: usize = 16;
+        /// 1回に流れる厚さの上限
+        const GULP: i32 = METER * 22 / 100;
+        let bed = self.terrain.bed.clone();
+        let n = self.terrain.size;
+        for &(i, top) in bed.iter().skip(self.tick as usize % TURN).step_by(TURN) {
+            let i = i as usize;
+            let over = self.terrain.height(i) - top;
+            if over <= 0 || self.terrain.soil[i] == 0 {
+                continue;
+            }
+            let v = over.min(GULP).min(self.terrain.soil[i] as i32);
+            self.terrain.soil[i] -= v as u32;
+            self.ledger.washed += v as i64;
+            self.terrain.mark((i % n) as i32, (i / n) as i32);
+        }
     }
 
     /// 掘った土もふくめた、ほぐれた土の総量。
@@ -178,6 +201,7 @@ impl World {
             + self.conveyor.queue as i64
             + self.ledger.rubble
             + self.ledger.pending
+            + self.ledger.washed
     }
 
     /// 地形全体の照合用の値。
@@ -185,7 +209,7 @@ impl World {
         let l = &self.ledger;
         let mut h = self.terrain.checksum() ^ self.voxels.checksum().rotate_left(17);
         for v in
-            [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending, self.conveyor.queue as i64, self.tick as i64]
+            [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending, l.washed, self.conveyor.queue as i64, self.tick as i64]
         {
             h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(9);
         }
@@ -520,13 +544,15 @@ impl World {
             return;
         }
         // ベルトの長さのぶん、少し遅れて出てくる
-        let n = (c.queue / 40 + 200).min(c.queue).min(M3 as u64 / 3);
+        let n = (c.queue / 40 + 200).min(c.queue).min(M3 as u64);
         c.queue -= n;
         c.flowing = n;
         let m = self.terrain.size as i32 - 1;
         let (x, z) = (at[0].div_euclid(G).clamp(0, m), at[2].div_euclid(G).clamp(0, m));
         let top = [at[0], h_to_g(self.terrain.height_clamped(x, z)) + G, at[2]];
-        self.deposit(top, METER_G * 3 / 4, n, Kind::Muck);
+        // 多いときは、広い範囲へばらまく
+        let wide = (n * METER_G as u64 / M3 as u64) as i32;
+        self.deposit(top, METER_G * 3 / 4 + wide, n, Kind::Muck);
     }
 
     /// 長方形の中のマスを、前後 `v`、左右 `u`（g単位）とともに列挙する。

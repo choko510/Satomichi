@@ -67,13 +67,13 @@ fn watch(sim: Res<Sim>, time: Res<Time>, mut w: ResMut<Watch>, mut cams: Query<&
         EditKind::Blade { at, .. } | EditKind::Pave { at, .. } | EditKind::Dump { at, .. } => Some(at),
         _ => None,
     });
-    let at = at.map_or_else(|| crate::sim::feature_point(sim.feat.yard), from_g);
+    let at = at.map_or_else(|| crate::sim::feature_point(sim.feat.places[0].yard), from_g);
     let first = w.at == Vec3::ZERO;
     let k = if first { 1.0 } else { 1.0 - (-time.delta_secs() * 1.5).exp() };
     let d = at - w.at;
     w.at += d * k;
     // 来た側へ下がった位置から見る。壁の中に入るときは近づける
-    let back = (crate::sim::feature_point(sim.feat.start) - crate::sim::feature_point(sim.feat.goal)).normalize();
+    let back = (crate::sim::feature_point(sim.feat.places[0].start) - crate::sim::feature_point(sim.feat.places[0].goal)).normalize();
     let from = w.at + Vec3::Y * 0.6;
     let want = back * 13.0 + Vec3::Y * 2.4;
     let far = crate::machines::ray(&sim, from, want.normalize(), want.length()).map_or(want.length(), |p| (p.distance(from) - 0.6).max(1.0));
