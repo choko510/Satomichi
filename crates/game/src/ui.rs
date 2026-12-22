@@ -798,10 +798,10 @@ fn hud(
                 Tool::Outlet => format!("掘った土の落とし先　{}", crate::player::Placed::NAMES[placed.outlet]),
             };
             let k = match p.tool {
-                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　E 乗る　H 案内を消す",
-                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜4 道具",
-                Tool::Lamp => "左 置く　1〜4 道具",
-                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜4 道具",
+                Tool::Drill => "左 掘る　ホイール 大きさ　1〜4 道具　L 灯り　E 乗る　H 案内を消す",
+                Tool::Spray => "左 吹き付ける　ホイール 大きさ　1〜4 道具　L 灯り",
+                Tool::Lamp => "左 置く　1〜4 道具　L 灯り",
+                Tool::Outlet => "左 出口を決める　B 盛土と捨て場の切り替え　1〜4 道具　L 灯り",
             };
             (p.tool.name().to_string(), g, k)
         }

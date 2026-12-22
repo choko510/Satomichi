@@ -12,12 +12,54 @@ impl Plugin for SitePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Belt>()
             .add_systems(FixedUpdate, trail.run_if(resource_exists::<Sim>))
-            .add_systems(Update, (lamps, near_shadows, belt).run_if(resource_exists::<Models>).run_if(resource_exists::<Sim>));
+            .add_systems(Update, (lamps, head_lamps, near_shadows, belt).run_if(resource_exists::<Models>).run_if(resource_exists::<Sim>));
     }
 }
 
 #[derive(Component)]
 struct WorkLamp;
+/// 歩いている人のヘッドランプ（プレイヤー番号）
+#[derive(Component)]
+struct HeadLamp(u8);
+
+fn head_lamps(
+    mut commands: Commands,
+    players: Res<crate::player::Players>,
+    machines: Res<crate::machines::Machines>,
+    sim: Res<Sim>,
+    fixed: Res<Time<Fixed>>,
+    mut lamps: Query<(Entity, &HeadLamp, &mut Transform)>,
+) {
+    let lit = |id: u8| players.0.iter().find(|p| p.id == id && p.lamp_on && p.on.is_none());
+    for (e, l, mut t) in &mut lamps {
+        match lit(l.0) {
+            Some(p) => *t = at_brow(p.view(&sim, &machines, fixed.overstep_fraction())),
+            None => commands.entity(e).despawn(),
+        }
+    }
+    for p in players.0.iter().filter(|p| lit(p.id).is_some() && !lamps.iter().any(|(_, l, _)| l.0 == p.id)) {
+        commands.spawn((
+            HeadLamp(p.id),
+            SpotLight {
+                intensity: 6_000.0,
+                color: Color::srgb(1.0, 0.95, 0.87),
+                range: 45.0,
+                radius: 0.03,
+                inner_angle: 0.2,
+                outer_angle: 0.7,
+                // 目のすぐ上にあるので、影はほとんど見えない
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            at_brow(p.view(&sim, &machines, fixed.overstep_fraction())),
+        ));
+    }
+}
+
+fn at_brow(eye: Transform) -> Transform {
+    Transform { translation: eye.translation + eye.up() * 0.12, ..eye }
+}
+
 
 /// 影を付けられる灯り。影は1つごとに場面全体を描き直すので重く（CPUだけで約1ms）、
 /// 暗い場所にあって、カメラに近いものだけに付ける。数が小さいほど優先する。

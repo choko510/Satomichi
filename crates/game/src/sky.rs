@@ -22,6 +22,9 @@ use bevy::{
 pub struct MainCamera;
 #[derive(Component)]
 pub struct Sun;
+/// 満月。いつも太陽の反対側にある
+#[derive(Component)]
+struct Moon;
 /// カメラのまわりの霧
 #[derive(Component)]
 struct ValleyFog;
@@ -149,6 +152,29 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
         SunDisk::EARTH,
         Transform::default(),
     ));
+    commands.spawn((
+        Moon,
+        DirectionalLight {
+            illuminance: 0.0,
+            color: Color::srgb(0.86, 0.91, 1.0),
+            shadow_maps_enabled: true,
+            shadow_depth_bias: 0.04,
+            shadow_normal_bias: 1.4,
+            ..default()
+        },
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            minimum_distance: 0.1,
+            maximum_distance: 260.0,
+            first_cascade_far_bound: 16.0,
+            overlap_proportion: 0.15,
+        }
+        .build(),
+        VolumetricLight,
+        SunDisk::EARTH,
+        Transform::default(),
+        Visibility::Hidden,
+    ));
     commands.spawn((ValleyFog, FogVolume { density_factor: 0.0, ..default() }, Transform::default()));
 }
 
@@ -157,6 +183,11 @@ impl Sky {
     pub fn is_day(&self) -> bool {
         sun_direction(self.hour).y > 0.12
     }
+}
+
+/// 月明かりの強さ（lux、大気に入る前）。満月で、日が沈みきるにつれて現れる。
+pub fn moonlight(sun_up: f32) -> f32 {
+    0.4 * crate::cavelight::smooth(-0.04, -0.14, sun_up)
 }
 
 /// 時刻から太陽の向きを求める。北緯35度、7月ごろ。z は南。
@@ -173,16 +204,25 @@ pub fn sun_direction(hour: f32) -> Vec3 {
 fn advance(
     time: Res<Time>,
     mut sky: ResMut<Sky>,
-    mut suns: Query<(&mut Transform, &mut DirectionalLight), With<Sun>>,
+    mut suns: Query<(&mut Transform, &mut DirectionalLight, &mut Visibility), (With<Sun>, Without<Moon>)>,
+    mut moons: Query<(&mut Transform, &mut DirectionalLight, &mut Visibility), With<Moon>>,
 ) {
     if sky.speed != 0.0 {
         sky.hour = (sky.hour + sky.speed * time.delta_secs()).rem_euclid(24.0);
     }
     let d = sun_direction(sky.hour);
-    for (mut t, mut l) in &mut suns {
+    for (mut t, mut l, mut v) in &mut suns {
         *t = Transform::default().looking_to(-d, Vec3::Y);
         l.illuminance = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
         l.shadow_maps_enabled = d.y > -0.05;
+        // 空の残照も消えたら、計算から外す
+        v.set_if_neq(if d.y > -0.3 { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    let up = moonlight(d.y);
+    for (mut t, mut l, mut v) in &mut moons {
+        *t = Transform::default().looking_to(-sun_direction(sky.hour + 12.0), Vec3::Y);
+        l.illuminance = up * (1.0 - sky.rain * 0.9);
+        v.set_if_neq(if up > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
     }
 }
 

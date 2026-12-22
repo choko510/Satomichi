@@ -106,7 +106,7 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         let wall = start + line * 52.0 + line.cross(Vec3::Y) * 6.0 + Vec3::Y * 1.2;
         let floor = start + line * 41.0 + line.cross(Vec3::Y) * 5.0;
         s = vec![Wait(3.0), Walk(wall), Use(Tool::Drill), Hold(6.0), Shot("a"), Use(Tool::Spray), Hold(3.0), Shot("b"), Use(Tool::Lamp), Click(floor)];
-        s.extend([Wait(0.5), Use(Tool::Outlet), Click(start + line * 8.0), Wait(1.0), Look(-1.45, -0.05), Hour(20.5), Wait(4.0), Shot("c")]);
+        s.extend([Wait(0.5), Use(Tool::Outlet), Click(start + line * 8.0), Wait(1.0), Look(-1.45, -0.05), Hour(20.5), Wait(4.0), Shot("c"), Walk(start + line * 4.0 + Vec3::Y * 1.5), Shot("d"), Hour(24.0), Wait(4.0), Shot("e")]);
     } else if what == "pages" {
         use crate::ui::Page as P;
         s = vec![Wait(1.0), Page(P::Title), Wait(5.0), Shot("a"), Wait(0.5)];
@@ -171,7 +171,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         bot.steps.pop_front();
         return;
     }
-    let crate::save::Everything { sim, machines, players, mission: m, placed, .. } = &mut all;
+    let crate::save::Everything { sim, machines, players, mission: m, placed, sky, .. } = &mut all;
     let dt = 1.0 / 60.0;
     let Some(p) = players.0.first_mut() else { return };
     let Some(step) = bot.steps.front().cloned() else {
@@ -369,7 +369,8 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         }
         Step::Save | Step::Load => {}
         Step::Hour(h) => {
-            all.sky.hour = h;
+            sky.hour = h;
+            p.lamp_on = h > 19.0;
             next = true;
         }
         Step::Ride => next = m.stage == Stage::Done && bot.t > 6.0 || bot.t > 120.0,

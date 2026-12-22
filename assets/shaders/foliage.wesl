@@ -237,9 +237,9 @@ fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, throu
     let front = color * (1.0 - through);
     let back = color * through;
     let v = normalize(view.world_position.xyz - p.xyz);
-    // 葉の表面に映る空（0.016 は葉の反射率、0.8 は隠れの補正。汎用の計算と同じ値になる）
+    // 葉の表面に映る空（0.016 は葉の反射率、0.3 は葉どうしの隠し合い。近くの葉と同じ値にそろえる）
     let shine = lighting::F_AB(0.62, saturate(dot(n, v)) + 0.0001);
-    var sum = sky_light(n) * (front + (0.016 * shine.x + shine.y) * 0.8) * occ + sky_light(-n) * back;
+    var sum = sky_light(n) * (front + (0.016 * shine.x + shine.y) * 0.3) * occ + sky_light(-n) * back;
     for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
         let light = &view_bindings::lights.directional_lights[i];
         let l = (*light).direction_to_light.xyz;
@@ -300,7 +300,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pbr.material.reflectance = vec3(0.32);
         pbr.material.diffuse_transmission = 0.32;
         pbr.diffuse_occlusion = min(max(pbr.diffuse_occlusion, vec3(0.3)), vec3(ao));
-        pbr.specular_occlusion *= ao;
+        // 葉の集まりは互いに隠し合うので、縁に映る空は1枚の板よりずっと弱い。
+        // 弱めないと、夕暮れに森全体が白く粉をふいたように見える
+        pbr.specular_occlusion *= ao * 0.38;
         // 裏から光が当たった葉は黄色く透ける
         color *= vec3(1.0, 1.0, 0.92);
     }

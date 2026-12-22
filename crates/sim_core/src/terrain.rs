@@ -69,6 +69,11 @@ impl Terrain {
         let own = t(z) * n + t(x);
         self.touched[own] = true;
         self.dirty[own] = true;
+        let mid = |v: i32| (1..TILE as i32 - 1).contains(&v.rem_euclid(TILE as i32));
+        if mid(x) && mid(z) {
+            self.active[own] = true; // タイルの内側なら、隣には関わらない
+            return;
+        }
         let (x0, x1, z0, z1) = (t(x - 1), t(x + 1), t(z - 1), t(z + 1));
         for tz in z0..=z1 {
             for tx in x0..=x1 {

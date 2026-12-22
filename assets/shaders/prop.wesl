@@ -63,12 +63,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // 家ごとに、灯る窓と暗い窓がある
         let id = fract(sin(dot(floor(q.xz * 0.6) + floor(m[3].xz), vec2(12.9898, 78.233))) * 43758.5);
         let on = step(id, i1.x * 0.8);
-        glow = vec3(1.0, 0.62, 0.3) * 260.0 * on * mix(0.6, 1.2, vnoise3(q * 1.7));
+        glow = vec3(1.0, 0.55, 0.22) * min(260.0, 2.6 / max(view.exposure, 1e-9)) * on * mix(0.6, 1.2, vnoise3(q * 1.7));
         pbr.material.reflectance = vec3(0.6);
     } else if (kind == 2u) {
         glow = min(base.rgb * vec3(1.0, 0.92, 0.78) * 26000.0, vec3(24.0 / max(view.exposure, 1e-9)));
     } else if (kind == 4u) {
-        glow = vec3(1.0, 0.03, 0.01) * 900.0;
+        glow = vec3(1.0, 0.03, 0.01) * min(900.0, 4.0 / max(view.exposure, 1e-9));
     }
     let wet = i1.y * (1.0 - cave);
     pbr.material.perceptual_roughness = clamp(mix(pbr.material.perceptual_roughness, 0.18, wet * 0.7), 0.06, 1.0);

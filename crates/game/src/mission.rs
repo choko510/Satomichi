@@ -517,10 +517,10 @@ fn village_life(m: Res<Mission>, mut life: ResMut<VillageLight>, mut sky: ResMut
     life.life += (want - life.life) * (time.delta_secs() * 0.4).min(1.0);
     if m.stage == Stage::Bus && !*evening {
         *evening = true;
-        sky.hour = 17.7;
+        sky.hour = 18.2;
         sky.speed = 0.75 / 60.0;
     }
-    if *evening && sky.hour >= 18.75 {
+    if *evening && sky.hour >= 19.2 {
         sky.speed = 0.0;
     }
     if m.stage < Stage::Bus {

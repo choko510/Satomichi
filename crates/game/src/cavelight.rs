@@ -309,19 +309,26 @@ fn run(
     cave.task = Some(AsyncComputeTaskPool::get().spawn(async move { compute(input) }));
 }
 
+/// 目がいちばん暗さに慣れたときの露出。満月の夜道が、暗いなりに見分けられる明るさ。
+const NIGHT: f32 = -2.0;
+
 /// 目の慣れ。見ている先の明るさに、ゆっくり露出を合わせる。
 fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLook>, sim: Option<Res<Sim>>, time: Res<Time<Real>>, spots: Query<(&GlobalTransform, &SpotLight, &InheritedVisibility)>, mut cams: Query<(&GlobalTransform, &mut Exposure, &mut AtmosphereSettings), With<MainCamera>>) {
     let Some(sim) = sim else { return };
     let sun_up = crate::sky::sun_direction(sky.hour).y;
     // 空の明るさ（lux）。日が沈むと急に暗くなる
-    let day = 11_000.0 * smooth(-0.12, 0.35, sun_up).powf(1.6) + 1.2;
+    let day = 11_000.0 * smooth(-0.12, 0.35, sun_up).powf(1.6) + 0.02 + crate::sky::moonlight(sun_up) * 0.25;
     if (look.sky_lux - day).abs() > day * 0.01 {
         look.sky_lux = day;
     }
+    // 日が落ちたら、昼と同じ明るさには合わせず、暮れた暗さを残す
+    let dusk = smooth(0.12, -0.06, sun_up);
     let mut want = 0.0;
+    let mut open = 0.0f32;
     let mut n = 0.0;
     for (t, ..) in &cams {
         let eye = t.translation();
+        open = open.max(cave.sample(eye).w);
         for (x, y) in [(0.0, 0.0), (-0.42, 0.0), (0.42, 0.0), (0.0, 0.24), (0.0, -0.24)] {
             let d = (*t.forward() + *t.right() * x + *t.up() * y).normalize();
             let hit = crate::machines::ray(&sim, eye, d, 26.0);
@@ -338,7 +345,7 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             for (p, w, add) in [(eye.lerp(end, 0.4), 0.6, 0.0), (end, 1.0, direct)] {
                 let l = cave.sample(p);
                 let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w > 0.98 { 2.2 } else { 1.0 };
-                want += (lux.max(0.8) / 2.5).log2() * w;
+                want += (lux.max(0.1) / 2.5).log2() * w;
                 n += w;
             }
         }
@@ -346,7 +353,7 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
     if n == 0.0 {
         return;
     }
-    let target = (want / n - 0.35).clamp(1.0, 13.4) + sky.ev;
+    let target = (want / n - 0.35 + dusk * open * 0.9).clamp(NIGHT, 13.4) + sky.ev;
     let k = 1.0 - (-time.delta_secs() * 2.2).exp();
     let ev = match cave.ev {
         Some(e) if !sky.instant => e + (target - e) * k,
