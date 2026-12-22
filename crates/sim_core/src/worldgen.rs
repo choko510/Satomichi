@@ -42,6 +42,8 @@ pub mod tree {
     pub const CEDAR_TALL: u8 = 1;
     pub const BROADLEAF: u8 = 2;
     pub const BUSH: u8 = 3;
+    /// 標準の高さ（m）。モデル（tools/blender/trees.py）と同じ
+    pub const HEIGHT: [u8; 4] = [18, 24, 10, 2];
 }
 
 #[derive(Clone, Debug, Default)]
@@ -855,7 +857,7 @@ pub fn macro_at(macro_h: &[i32], x: f32, z: f32) -> f32 {
 impl World {
     fn pave_initial(&mut self, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16) {
         let before = self.ledger;
-        self.pave_rect((255, 255), at, dir, half, grade);
+        self.pave_rect((255, 255), at, dir, half, grade, crate::world::OLD_ROAD);
         self.ledger = before; // 最初からある道は帳簿に入れない
         self.feedback.clear();
     }

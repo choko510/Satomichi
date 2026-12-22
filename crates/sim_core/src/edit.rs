@@ -43,6 +43,31 @@ pub struct TerrainEdit {
 }
 
 impl TerrainEdit {
+    /// 位置と大きさが、あふれずに計算できる範囲か。通信で届いた、でたらめな命令を防ぐ。
+    pub fn valid(&self) -> bool {
+        /// 位置は ±2km、工具は 16m まで
+        const FAR: u32 = 1 << 21;
+        const BIG: u32 = 1 << 14;
+        let at = |p: &[i32]| p.iter().all(|v| v.unsigned_abs() <= FAR);
+        let size = |s: &[u16]| s.iter().map(|v| *v as u32).sum::<u32>() <= BIG;
+        // 長さ 1024 の向き。わずかな丸めは見逃す
+        let dir = |d: &[i16]| d.iter().all(|v| v.unsigned_abs() <= 1100);
+        match &self.kind {
+            EditKind::Dig { shape: s, .. } => {
+                at(&s.center) && size(&[s.half[0], s.half[1], s.half[2], s.round]) && dir(&s.ax) && dir(&s.az)
+            }
+            EditKind::Dump { at: p, radius, .. } | EditKind::Shotcrete { at: p, radius } => at(p) && size(&[*radius]),
+            EditKind::Outlet { at: p } => at(p),
+            EditKind::Blade { at: p, dir: d, half_width, grade, .. } => {
+                at(p) && dir(d) && size(&[*half_width]) && grade.unsigned_abs() <= 4096
+            }
+            EditKind::Compact { at: p, dir: d, half, .. } => at(p) && dir(d) && size(half),
+            EditKind::Pave { at: p, dir: d, half, grade } => {
+                at(p) && dir(d) && size(half) && grade.unsigned_abs() <= 4096
+            }
+        }
+    }
+
     /// 実行の順番。同じ刻みの中では、プレイヤー、重機、連番の順。
     pub fn order(&self) -> (u32, u8, u8, u16) {
         (self.tick, self.player, self.machine, self.seq)

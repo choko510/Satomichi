@@ -289,3 +289,181 @@ fn 舗装は面をならし_高さを記録する() {
     assert_eq!(w.terrain.kind(i), Kind::Asphalt);
     assert!(w.paved.len() > 500);
 }
+
+/// 崩れたあとの空間の真ん中に、岩のかたまりが浮いて残らない。
+#[test]
+fn 崩れた空間の中に岩が残らない() {
+    let mut w = cliff();
+    w.geology.layers.fill(geology::Rock::Fault as u8);
+    let mut fell = Vec::new();
+    for t in 0..2400u32 {
+        let k = (t / 4) as i32;
+        let c = [m(23.0) + (k * 30).min(m(12.0)), m(11.6), m(30.0) + ((t as f32 * 0.3).sin() * 2600.0) as i32];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1300), power: 2500, sink: Sink::Conveyor })]);
+        for ev in &w.events {
+            if let SimEvent::Collapse { at, .. } = ev {
+                // 落ちた範囲の中心は、必ず空いている
+                let q = [at[0], at[1] + G, at[2]].map(|v| v.div_euclid(G));
+                assert!(w.voxels.get(q[0], q[1], q[2]) < 0, "{q:?}");
+                fell.push(*at);
+            }
+        }
+    }
+    assert!(!fell.is_empty());
+}
+
+/// 崩れた土の上を舗装しても、土の量が合う（崩れた土は、もうほぐれている）。
+#[test]
+fn 崩れた土を舗装しても総量が合う() {
+    let mut w = cliff();
+    for t in 0..600u32 {
+        let c = [m(23.0) + t as i32 * 14, m(12.0), m(30.0)];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1400), power: 1500, sink: Sink::Conveyor })]);
+    }
+    // 床に、崩れた土が 30cm 積もった状態を作る
+    let start = w.loose_total();
+    for x in 4 * 26..4 * 30 {
+        for z in 4 * 29..4 * 31 {
+            let f = w.ground(x, z, 12 * METER);
+            let top = f + 30_000;
+            for y in f.div_euclid(CELL) - 1..=top.div_euclid(CELL) + 2 {
+                let c = w.voxels.get(x, y, z) as i32;
+                let v = ((top - y * CELL) / (CELL / voxel::C_CELL)).clamp(-127, 127);
+                if v > c {
+                    w.ledger.rubble += (voxel::air(c) - voxel::air(v)) as i64;
+                    w.voxels.set(x, y, z, v as i8, voxel::surf::RUBBLE);
+                }
+            }
+        }
+    }
+    let (rubble, rock) = (w.ledger.rubble, w.ledger.rock);
+    assert!(rubble > 0);
+    let floor = w.ground(4 * 28, 4 * 30, 12 * METER);
+    let at = [m(28.0), h_to_g(floor - 15_000), m(30.0)];
+    w.step(&[edit(600, 0, EditKind::Pave { at, dir: [1024, 0], half: [500, 900], grade: 0 })]);
+    assert!(w.ledger.rubble < rubble, "けずった分が、崩れた土から引かれる");
+    assert_eq!(w.ledger.rock, rock, "岩を掘ったことにはならない");
+    assert_eq!(w.loose_total(), start + rubble, "総量");
+}
+
+/// 薄い天井が抜けて積もった土の中に、見えない空洞が残らない。
+#[test]
+fn 天井が抜けたあとの土に空洞が残らない() {
+    let mut t = Terrain::new(128);
+    t.bedrock.fill(5 * METER);
+    t.soil.fill(2 * METER as u32);
+    t.meta.fill(pack(Kind::Dirt as u8, 0, 0, 0));
+    let mut w = World::from_terrain(Config { seed: 7, size: 128, collapse: CollapseMode::Sandbox }, t);
+    for z in 40..80 {
+        for x in 0..40 {
+            let i = w.terrain.idx(x, z);
+            w.terrain.bedrock[i] = 0;
+            w.terrain.soil[i] = 0;
+        }
+    }
+    for t in 0..900u32 {
+        // 岩の中を横に掘り、だんだん上へ寄せて天井を薄くする
+        let c = [m(10.0) + (t as i32 * 12), m(3.2) + t as i32 * 3, m(15.0)];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1100), power: 3000, sink: Sink::Conveyor })]);
+    }
+    let mut opened = 0;
+    for z in 0..128 {
+        for x in 0..128 {
+            let h = w.terrain.height_clamped(x, z);
+            let low = w.terrain.bedrock[w.terrain.idx(x, z)];
+            // 天井が抜けた列だけを見る。抜けていない列の下には、坑道があってよい
+            if low == 5 * METER || low == 0 {
+                continue;
+            }
+            for y in low.div_euclid(CELL) + 1..=h.div_euclid(CELL) {
+                assert!(w.voxels.get(x, y, z) >= 0, "土の中の空洞 {x},{y},{z}");
+                opened += 1;
+            }
+        }
+    }
+    assert!(opened > 0, "天井が抜けて土が積もっている");
+}
+
+/// でたらめな大きさの命令が届いても、止まったりあふれたりしない。
+#[test]
+fn 大きすぎる命令は無視する() {
+    let mut w = cliff();
+    w.buckets.insert((0, 0), 1000);
+    let before = w.terrain.checksum();
+    let big = Shape { center: [i32::MAX; 3], half: [u16::MAX; 3], round: u16::MAX, ax: [1024, 0, 0], az: [0, 0, 1024] };
+    let at = [m(20.0), m(10.0), m(20.0)];
+    w.step(&[
+        edit(0, 0, EditKind::Dig { shape: big, power: u16::MAX, sink: Sink::Ground }),
+        edit(0, 1, EditKind::Dig { shape: Shape::sphere(at, u16::MAX), power: 900, sink: Sink::Ground }),
+        edit(0, 2, EditKind::Dump { at, radius: u16::MAX, amount: 1000 }),
+        edit(0, 3, EditKind::Shotcrete { at, radius: u16::MAX }),
+        edit(0, 4, EditKind::Compact { at: [i32::MIN; 2], dir: [1024, 0], half: [u16::MAX; 2], amount: 255 }),
+        edit(0, 5, EditKind::Pave { at, dir: [i16::MAX; 2], half: [u16::MAX; 2], grade: i16::MAX }),
+        edit(0, 6, EditKind::Blade { at, dir: [i16::MIN; 2], half_width: u16::MAX, grade: i16::MIN, cut: 1 }),
+    ]);
+    assert_eq!(before, w.terrain.checksum());
+    assert_eq!(w.buckets[&(0, 0)], 1000);
+}
+
+/// 重機が、締まっていない土を通ると轍ができる。締まった土と舗装では沈まない。
+#[test]
+fn ゆるい土に轍ができ_締まると沈まない() {
+    let pass = |w: &mut World, z: f32| {
+        for k in 0..60 {
+            let at = [m(8.0) + k * 307, m(z)];
+            w.step(&[edit(w.tick, 0, EditKind::Compact { at, dir: [1024, 0], half: [328, 1500], amount: 12 })]);
+        }
+    };
+    for kind in [Kind::Dirt, Kind::Muck, Kind::Gravel, Kind::Clay] {
+        let mut w = flat(128, 5, 10);
+        w.terrain.meta.fill(pack(kind as u8, 90, 0, 0));
+        let start = w.loose_total();
+        let h = |w: &World, z: f32| w.terrain.height_clamped(4 * 16, (z * 4.0) as i32) - 6 * METER;
+        pass(&mut w, 16.0);
+        check_total(&w, start);
+        let first = h(&w, 16.0);
+        assert!((-15_000..-1_500).contains(&first), "{kind:?} の轍 {first}");
+        assert!(h(&w, 16.5) > 0, "{kind:?} のわきが盛り上がる");
+        for _ in 0..4 {
+            pass(&mut w, 16.0);
+        }
+        let deep = h(&w, 16.0);
+        pass(&mut w, 16.0);
+        assert_eq!(deep, h(&w, 16.0), "{kind:?} は締まりきったら、もう沈まない");
+        assert!(deep > -16_000, "{kind:?} 深すぎる {deep}");
+        check_total(&w, start);
+    }
+    let mut w = flat(128, 5, 10);
+    w.terrain.meta.fill(pack(Kind::Gravel as u8, 50, 255, 0));
+    let before = w.terrain.checksum();
+    pass(&mut w, 16.0);
+    assert_eq!(before, w.terrain.checksum());
+}
+
+/// 舗装は、下の土よりずっと掘りにくい。抜けるまでは舗装のまま。
+#[test]
+fn 舗装は土よりずっと硬い() {
+    let mut w = flat(128, 5, 10);
+    for k in 0..12 {
+        let at = [m(10.0) + k * 512, m(6.02), m(16.0)];
+        w.step(&[edit(w.tick, 0, EditKind::Pave { at, dir: [1024, 0], half: [2560, 512], grade: 0 })]);
+    }
+    let i = w.terrain.idx(4 * 13, 4 * 16);
+    let top = w.terrain.height(i);
+    // 手持ちの削岩機
+    let dig = |w: &mut World, z: f32, n: u32| {
+        for _ in 0..n {
+            let shape = Shape::sphere([m(13.0), m(5.9), m(z)], 360);
+            w.step(&[edit(w.tick, 0, EditKind::Dig { shape, power: 20, sink: Sink::Bucket })]);
+        }
+    };
+    dig(&mut w, 16.0, 60);
+    assert_eq!(w.terrain.kind(i), Kind::Asphalt, "1秒では抜けない");
+    assert!(top - w.terrain.height(i) < 4_000);
+    dig(&mut w, 24.0, 60);
+    let soil = 6 * METER - w.terrain.height_clamped(4 * 13, 4 * 24);
+    assert!((15_000..60_000).contains(&soil), "土は1秒で掘れる {soil}");
+    dig(&mut w, 16.0, 400);
+    assert_ne!(w.terrain.kind(i), Kind::Asphalt, "続ければ抜ける");
+    assert!(!w.paved.contains_key(&(i as u32)));
+}

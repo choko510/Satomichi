@@ -20,6 +20,13 @@ pub const BUCKET_CAP: u64 = (M3 * 16 / 5) as u64;
 pub const SWELL: (i64, i64) = (13, 10);
 /// 標準の岩を掘る速さ（距離の単位、毎刻み）。
 const BASE_RATE: u32 = 4;
+/// 踏まれたときの沈みやすさ（種類ごと）。締まりきるまでに、土で約9cm、泥で約14cm沈む。
+const SINK: [i32; KINDS] = [18, 24, 78, 48, 40, 122, 56, 0];
+/// 舗装の厚さ。
+pub const PAVE_THICK: i32 = 8_000;
+/// 敷いたばかりの舗装と、昔からある舗装の見分け。
+pub const FRESH_ROAD: u8 = 255;
+pub const OLD_ROAD: u8 = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum CollapseMode {
@@ -150,7 +157,8 @@ impl World {
         let mut list: Vec<&TerrainEdit> = edits.iter().collect();
         list.sort_by_key(|e| e.order());
         self.feedback.clear();
-        for e in list {
+        self.events.clear();
+        for e in list.into_iter().filter(|e| e.valid()) {
             self.apply(e);
         }
         self.run_conveyor();
@@ -181,8 +189,29 @@ impl World {
         {
             h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(9);
         }
+        let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(9);
+        let two = |a: i32, b: i32| (a as u32 as u64) << 32 | b as u32 as u64;
         for (k, v) in &self.paved {
-            h = (h ^ ((*k as u64) << 32 | *v as u32 as u64)).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(9);
+            add((*k as u64) << 32 | *v as u32 as u64);
+        }
+        for ((p, m), v) in &self.buckets {
+            add((*p as u64) << 56 | (*m as u64) << 48 | *v);
+        }
+        if let Some(o) = self.conveyor.outlet {
+            add(two(o[0], o[1]));
+            add(o[2] as u64);
+        }
+        for r in &self.roads {
+            add(two(r.at[0], r.at[1]));
+            add(two(r.at[2], (r.dir[0] as i32) << 16 | r.dir[1] as u16 as i32));
+            add((r.half as u64) << 40 | (r.machine as u64) << 32 | r.tick as u64);
+        }
+        for k in &self.ceiling.check {
+            add(k.iter().fold(0, |s, v| s << 16 | *v as u16 as u64));
+        }
+        for (k, t) in &self.ceiling.weak {
+            add(two(k[0], k[1]));
+            add(two(k[2], *t as i32));
         }
         h
     }
@@ -203,7 +232,7 @@ impl World {
             EditKind::Compact { at, dir, half, amount } => self.compact(at, dir, half, amount),
             EditKind::Shotcrete { at, radius } => self.shotcrete(at, radius as i32),
             EditKind::Outlet { at } => self.conveyor.outlet = Some(at),
-            EditKind::Pave { at, dir, half, grade } => self.pave_rect(who, at, dir, half, grade),
+            EditKind::Pave { at, dir, half, grade } => self.pave_rect(who, at, dir, half, grade, FRESH_ROAD),
         }
     }
 
@@ -246,6 +275,8 @@ impl World {
         let hi = shape.center.map(|c| (c + reach).div_euclid(G) + 1 + MARGIN);
         let rates = Rock::ALL.map(|r| self.rate(power, r.dig_rate()));
         let soft = self.rate(power, 768);
+        // 舗装は、下の土よりずっと硬い
+        let tough = self.rate(power, 24);
         let ny = (hi[1] - lo[1] + 1) as usize;
         let mut s = vec![0i32; ny];
         let (mut fb, mut rock, mut loose) = (Feedback::default(), 0i64, 0i64);
@@ -297,7 +328,8 @@ impl World {
                     }
                     let want = h - y0;
                     let soil = self.terrain.soil[i] as i32;
-                    let from_soil = want.min(soil).min(soft * (CELL / 16));
+                    let hard = self.terrain.kind(i) == Kind::Asphalt;
+                    let from_soil = want.min(soil).min(if hard { tough } else { soft } * (CELL / 16));
                     let mut from_rock = 0;
                     if from_soil == soil && want > soil {
                         let y = self.terrain.bedrock[i].div_euclid(CELL);
@@ -311,7 +343,16 @@ impl World {
                     self.terrain.soil[i] -= from_soil as u32;
                     self.terrain.bedrock[i] -= from_rock;
                     let m = self.terrain.meta[i];
-                    let k = if self.terrain.soil[i] > 0 { LOOSENED[kind_of(m) as usize & 7] } else { kind_of(m) };
+                    let mut k = if self.terrain.soil[i] > 0 { LOOSENED[kind_of(m) as usize & 7] } else { kind_of(m) };
+                    if hard {
+                        // 舗装の厚さを抜くまでは、舗装のまま
+                        let top = self.paved.get(&(i as u32)).copied().unwrap_or(h);
+                        if top - self.terrain.height(i) < PAVE_THICK {
+                            k = Kind::Asphalt as u8;
+                        } else {
+                            self.paved.remove(&(i as u32));
+                        }
+                    }
                     self.terrain.meta[i] = pack(k, moisture_of(m), compaction_of(m), 255);
                     self.terrain.mark(x, z);
                     loose += from_soil as i64;
@@ -421,7 +462,10 @@ impl World {
         self.terrain.meta[i] =
             pack(if self.terrain.soil[i] > 0 { Kind::Muck as u8 } else { kind_of(m) }, moisture_of(m), 0, 255);
         self.terrain.mark(x, z);
-        self.clear_above(x, z, h);
+        // 床から上は、積もった土と空になる。床と新しい地表の間にも、空洞を残さない
+        for y in floor.div_euclid(CELL) + 1..=h.div_euclid(CELL) + 2 {
+            self.voxels.set(x, y, z, FAR, 0);
+        }
         self.events.push(SimEvent::Opened { at: [x * G, h_to_g(floor), z * G] });
     }
 
@@ -549,8 +593,12 @@ impl World {
         self.feedback.entry(who).or_default().pushed += pushed;
     }
 
+    /// 踏み固める。まだ締まっていない土は沈み、沈んだ分は両わきへ盛り上がる（轍）。
     fn compact(&mut self, at: [i32; 2], dir: [i16; 2], half: [u16; 2], amount: u8) {
-        for (x, z, ..) in self.rect(at, dir, half[0] as i32, -(half[1] as i32), half[1] as i32) {
+        let hu = half[0] as i32;
+        let cells = self.rect(at, dir, hu, -(half[1] as i32), half[1] as i32);
+        let mut moves = Vec::new();
+        for (x, z, u, _) in cells {
             let i = self.terrain.idx(x, z);
             let m = self.terrain.meta[i];
             let k = match kind_of(m) {
@@ -561,6 +609,20 @@ impl World {
             if self.terrain.soil[i] == 0 || compaction_of(m) == 255 {
                 continue;
             }
+            // 締まるほど沈まなくなる。湿った土は、乾いた土の倍ほど沈む
+            let loose = (255 - compaction_of(m)) as i32 * amount as i32;
+            let sink = (loose * SINK[kind_of(m) as usize & 7] / 256 * (128 + moisture_of(m) as i32)) >> 8;
+            let sink = sink.min(self.terrain.soil[i] as i32 / 4);
+            // 端から1マスおきに2マス分、外側へ分ける
+            let side = if u >= 0 { 1 } else { -1 };
+            if sink > 0 {
+                moves.push((i, sink, [1, 2].map(|n| {
+                    let d = side * (hu + n * G - G / 4) - u;
+                    let px = x + ((-d * dir[1] as i32 >> 10) + G / 2).div_euclid(G);
+                    let pz = z + ((d * dir[0] as i32 >> 10) + G / 2).div_euclid(G);
+                    (px, pz)
+                }), (x, z), k));
+            }
             self.terrain.meta[i] = pack(
                 k,
                 moisture_of(m),
@@ -569,9 +631,33 @@ impl World {
             );
             let n = self.terrain.tiles();
             let t = z as usize / TILE * n + x as usize / TILE;
-            // 締めても崩れやすくはならないので、流れの計算は起こさない
+            // 締めるだけなら崩れやすくはならないので、流れの計算は起こさない
             self.terrain.touched[t] = true;
             self.terrain.dirty[t] = true;
+        }
+        for (i, sink, to, (x, z), k) in moves {
+            let h = self.terrain.height(i);
+            // 崖や舗装の上へは寄せない
+            let ok = |w: &World, (px, pz): (i32, i32)| {
+                w.terrain.inside(px, pz) && {
+                    let j = w.terrain.idx(px, pz);
+                    (w.terrain.height(j) - h).abs() < CELL && w.terrain.kind(j) != Kind::Asphalt
+                }
+            };
+            if !to.iter().all(|p| ok(self, *p)) {
+                continue;
+            }
+            self.terrain.soil[i] -= sink as u32;
+            self.terrain.mark(x, z);
+            for ((px, pz), v) in to.into_iter().zip([sink - sink / 3, sink / 3]) {
+                let j = self.terrain.idx(px, pz);
+                let m = self.terrain.meta[j];
+                self.terrain.soil[j] += v as u32;
+                // 盛り上がった土は、踏んだ土と同じ種類でゆるい
+                let k = if v > 60 && LOOSENED[k as usize & 7] == k { k } else { kind_of(m) };
+                self.terrain.meta[j] = pack(k, moisture_of(m), compaction_of(m).saturating_sub(4), fresh_of(m));
+                self.terrain.mark(px, pz);
+            }
         }
     }
 
@@ -595,9 +681,9 @@ impl World {
         }
     }
 
-    pub(crate) fn pave_rect(&mut self, who: Who, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16) {
+    /// `age` は舗装の新しさ（締まりの欄に入れる）。見た目だけに使う。
+    pub(crate) fn pave_rect(&mut self, who: Who, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16, age: u8) {
         const FIT: i32 = 60_000; // 60cmまでの凹凸はならす
-        const THICK: i32 = 8_000;
         let mut done = 0;
         let hu = half[0] as i32;
         for (x, z, u, v) in self.rect([at[0], at[2]], dir, hu, -(half[1] as i32), half[1] as i32) {
@@ -625,13 +711,13 @@ impl World {
                         self.conveyor.queue += out as u64;
                     }
                 }
-                let lack = THICK - self.terrain.soil[i] as i32;
+                let lack = PAVE_THICK - self.terrain.soil[i] as i32;
                 if lack > 0 {
                     self.terrain.bedrock[i] -= lack;
                     self.terrain.soil[i] += lack as u32;
                     self.ledger.imported += lack as i64;
                 }
-                self.terrain.meta[i] = pack(Kind::Asphalt as u8, 0, 255, 0);
+                self.terrain.meta[i] = pack(Kind::Asphalt as u8, 0, age, 0);
                 self.terrain.mark(x, z);
             } else {
                 // 坑内の床
@@ -642,17 +728,25 @@ impl World {
                 if (floor - plane).abs() > FIT {
                     continue;
                 }
-                let mut rock = 0i64;
+                let (mut rock, mut again) = (0i64, 0i64);
                 let py = plane.div_euclid(CELL);
                 for yy in py - 3..=py + 3 {
                     let c = self.voxels.get(x, yy, z) as i32;
                     let val = ((plane - yy * CELL) / (CELL / C_CELL)).clamp(-127, 127);
                     let new = if yy * CELL <= plane { c.max(val) } else { c.min(val) };
-                    rock += (air(new) - air(c)).max(0) as i64;
+                    let cut = (air(new) - air(c)).max(0) as i64;
+                    if self.voxels.get_surf(x, yy, z) == surf::RUBBLE {
+                        // 崩れた土は、もうほぐれている
+                        let cut = cut.min(self.ledger.rubble);
+                        self.ledger.rubble -= cut;
+                        again += cut;
+                    } else {
+                        rock += cut;
+                    }
                     let sf = if (yy - py).abs() <= 1 { surf::ASPHALT } else { self.voxels.get_surf(x, yy, z) };
                     self.voxels.set(x, yy, z, new as i8, sf);
                 }
-                let out = self.swell(rock);
+                let out = self.swell(rock) + again;
                 self.conveyor.queue += out as u64;
             }
             done += 1;

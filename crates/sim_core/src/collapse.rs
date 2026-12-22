@@ -166,7 +166,8 @@ impl World {
                         } else {
                             rock += n;
                         }
-                        self.voxels.set(x, y, z, v as i8, surf::RAW);
+                        // 球の中心は i8 に収まらない。丸めずに直すと、あふれて岩に化ける
+                        self.voxels.set(x, y, z, v.max(-127) as i8, surf::RAW);
                         self.ceiling.touch(x, y, z);
                     }
                 }
