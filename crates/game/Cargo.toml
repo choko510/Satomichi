@@ -11,6 +11,13 @@ workspace = true
 [dependencies]
 sim_core.workspace = true
 # 公式の土台。DESIGN.md 4章により 0.20 系に固定
-bevy = { version = "=0.20.1", features = ["experimental_pbr_pcss", "bluenoise_texture", "bevy_dev_tools", "ktx2", "wav"] }
-# シェーダーへ渡す構造体の変換。Bevy 本体も使っている版
-bytemuck = { version = "1", features = ["derive"] }
+bevy = { version = "=0.20.1", features = ["experimental_pbr_pcss", "bluenoise_texture", "area_light_luts", "dfg_lut", "ktx2", "jpeg", "wav"] }
+# 坑内の光のテクスチャに使う16bit小数。Bevy 本体も使っている版
+half = "2"
+# 素材の JPG を読む。Bevy 本体も使っている版。Bevy には依存しない
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# テクスチャを GPU 用の BC7 に圧縮する（VRAM を 1/4 にする）。Bevy には依存しない
+intel_tex_2 = "0.5"
+# 命令の記録（replays/*.ron）と設定の読み書き。Bevy 本体も使っている版
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }

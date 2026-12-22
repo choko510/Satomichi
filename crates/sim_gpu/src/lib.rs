@@ -60,7 +60,12 @@ impl Gpu {
         })
     }
 
-    fn pipeline(&self, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, entry: &str) -> wgpu::ComputePipeline {
+    fn pipeline(
+        &self,
+        module: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        entry: &str,
+    ) -> wgpu::ComputePipeline {
         self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(layout),

@@ -68,7 +68,11 @@ impl Geology {
                 6..=11 => Rock::Sandstone,
                 _ => Rock::Mudstone,
             } as u8;
-            let run = match rock { 0 => 4 + (h >> 8) % 7, 1 => 2 + (h >> 8) % 4, _ => 1 + (h >> 8) % 3 };
+            let run = match rock {
+                0 => 4 + (h >> 8) % 7,
+                1 => 2 + (h >> 8) % 4,
+                _ => 1 + (h >> 8) % 3,
+            };
             for _ in 0..run {
                 if i < LAYERS {
                     layers[i] = rock;
@@ -115,10 +119,7 @@ impl Geology {
     pub fn rock(&self, x: i32, y: i32, z: i32) -> Rock {
         let w = self.warp_at(x, z);
         let (gx, gy, gz) = (x * G, y * G, z * G);
-        let fx = self.fault_x
-            + ((gz >> 5) * self.fault_slope_z >> 5)
-            + ((gy >> 5) * self.fault_slope_y >> 5)
-            + w / 2;
+        let fx = self.fault_x + ((gz >> 5) * self.fault_slope_z >> 5) + ((gy >> 5) * self.fault_slope_y >> 5) + w / 2;
         if (gx - fx).abs() < self.fault_half {
             return Rock::Fault;
         }

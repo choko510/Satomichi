@@ -14,7 +14,8 @@ fn rough(size: usize, seed: u32) -> Terrain {
             let i = t.idx(x, z);
             let big = noise::fbm(x as i64, z as i64, 40, 4, seed);
             let h = hash3(x, z, 0, seed);
-            t.bedrock[i] = 50 * METER + (big * 20 * METER as i64 >> 16) as i32 + if x % 50 > 40 { 90 * METER } else { 0 };
+            t.bedrock[i] =
+                50 * METER + (big * 20 * METER as i64 >> 16) as i32 + if x % 50 > 40 { 90 * METER } else { 0 };
             t.soil[i] = if h % 5 == 0 { 0 } else { (h >> 8) % (4 * METER as u32) };
             t.meta[i] = pack((h % 8) as u8, (h >> 4) as u8, (h >> 12) as u8, (h >> 20) as u8);
         }
@@ -98,7 +99,11 @@ fn 工具の距離がすべてのgpuで一致する() {
                 for z in 0..n {
                     for x in 0..n {
                         let i = ((y * n + z) * n + x) as usize;
-                        let p = [(origin[0] + x) * G - shape.center[0], (origin[1] + y) * G - shape.center[1], (origin[2] + z) * G - shape.center[2]];
+                        let p = [
+                            (origin[0] + x) * G - shape.center[0],
+                            (origin[1] + y) * G - shape.center[1],
+                            (origin[2] + z) * G - shape.center[2],
+                        ];
                         assert_eq!(got[i], start[i].min(shape.sdf(p, ay) / 8), "{} 形{k} {x},{y},{z}", gpu.name);
                     }
                 }

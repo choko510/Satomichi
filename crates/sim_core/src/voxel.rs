@@ -58,7 +58,13 @@ pub fn split(x: i32, y: i32, z: i32) -> (Key, usize) {
 #[inline]
 pub const fn air(c: i32) -> i32 {
     let k = 16 - c;
-    let k = if k < 0 { 0 } else if k > 32 { 32 } else { k };
+    let k = if k < 0 {
+        0
+    } else if k > 32 {
+        32
+    } else {
+        k
+    };
     CELL * k / 32
 }
 

@@ -44,6 +44,9 @@ pub fn outflow(h: i32, soil: u32, meta: u32, nh: [i32; 8]) -> [u32; 8] {
     f
 }
 
+/// 新しい土がこれだけ積もったら（約5cm）、もとの地面は埋もれたとみなす。`fresh` の値で数える。
+pub const BURIED: u32 = 160;
+
 /// 流れ込んだ土で属性がどう変わるか。
 #[inline]
 pub fn blend_meta(meta: u32, remain: u32, inflow: [u32; 8], nmeta: [u32; 8]) -> u32 {
@@ -58,18 +61,15 @@ pub fn blend_meta(meta: u32, remain: u32, inflow: [u32; 8], nmeta: [u32; 8]) -> 
         return meta;
     }
     let (mut kind, mut moist) = (kind_of(meta), moisture_of(meta));
-    if inflow[best] > remain {
+    let fresh = (fresh_of(meta) as u32 + (total >> 5)).min(255);
+    // 流れ込んだ土に埋もれたら、表面はその土に変わる。
+    // 変えないと、森の地面に積もったずりが、根の張った土のように急な崖で立ってしまう
+    if inflow[best] > remain || fresh > BURIED {
         kind = LOOSENED[(kind_of(nmeta[best]) as usize).min(KINDS - 1)];
         moist = moisture_of(nmeta[best]);
     }
     let comp = compaction_of(meta) as u32;
-    let fresh = fresh_of(meta) as u32;
-    pack(
-        kind,
-        moist,
-        (comp - comp.min(total >> 4)) as u8,
-        (fresh + (total >> 5)).min(255) as u8,
-    )
+    pack(kind, moist, (comp - comp.min(total >> 4)) as u8, fresh as u8)
 }
 
 /// 計算に使う作業領域。毎回確保しないように使い回す。

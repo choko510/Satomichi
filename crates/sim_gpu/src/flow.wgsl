@@ -83,13 +83,13 @@ fn apply_flow(@builtin(global_invocation_id) id: vec3<u32>) {
     if (total > 0u) {
         var kind = m & 255u;
         var moist = (m >> 8u) & 255u;
-        if (best > remain) {
+        let fresh = min((m >> 24u) + (total >> 5u), 255u);
+        if (best > remain || fresh > 160u) {
             kind = LOOSENED[min(best_meta & 255u, 7u)];
             moist = (best_meta >> 8u) & 255u;
         }
         let comp = (m >> 16u) & 255u;
-        let fresh = m >> 24u;
-        n = kind | (moist << 8u) | ((comp - min(comp, total >> 4u)) << 16u) | (min(fresh + (total >> 5u), 255u) << 24u);
+        n = kind | (moist << 8u) | ((comp - min(comp, total >> 4u)) << 16u) | (fresh << 24u);
     }
     next_meta[i] = n;
     soil[i] = remain + total;

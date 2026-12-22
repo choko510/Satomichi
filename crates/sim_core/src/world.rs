@@ -176,7 +176,9 @@ impl World {
     pub fn checksum(&self) -> u64 {
         let l = &self.ledger;
         let mut h = self.terrain.checksum() ^ self.voxels.checksum().rotate_left(17);
-        for v in [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending, self.conveyor.queue as i64, self.tick as i64] {
+        for v in
+            [l.rock, l.loosened, l.rem, l.imported, l.rubble, l.pending, self.conveyor.queue as i64, self.tick as i64]
+        {
             h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(9);
         }
         for (k, v) in &self.paved {
@@ -252,7 +254,12 @@ impl World {
 
         for z in lo[2]..=hi[2] {
             for x in lo[0]..=hi[0] {
-                if !self.terrain.inside(x, z) || x < 2 || z < 2 || x > self.terrain.size as i32 - 3 || z > self.terrain.size as i32 - 3 {
+                if !self.terrain.inside(x, z)
+                    || x < 2
+                    || z < 2
+                    || x > self.terrain.size as i32 - 3
+                    || z > self.terrain.size as i32 - 3
+                {
                     continue;
                 }
                 let i = self.terrain.idx(x, z);
@@ -272,7 +279,9 @@ impl World {
                 }
                 // 形がこの列で占める高さの範囲
                 let span = first.map(|f| {
-                    let y0 = if f == 0 { lo[1] * CELL } else {
+                    let y0 = if f == 0 {
+                        lo[1] * CELL
+                    } else {
                         (lo[1] + f as i32) * CELL - CELL * -s[f] / (s[f - 1] - s[f]).max(1)
                     };
                     (y0, (lo[1] + last as i32 + 1) * CELL)
@@ -363,11 +372,7 @@ impl World {
         fb.dug = rock + loose;
         let out = self.swell(rock) + loose;
         let back = shape.az;
-        let at = [
-            shape.center[0] - back[0] as i32 * 2,
-            shape.center[1],
-            shape.center[2] - back[2] as i32 * 2,
-        ];
+        let at = [shape.center[0] - back[0] as i32 * 2, shape.center[1], shape.center[2] - back[2] as i32 * 2];
         self.send(who, out, sink, at);
         for (x, z) in columns {
             self.settle_column(x, z);
@@ -401,7 +406,9 @@ impl World {
         let i = self.terrain.idx(x, z);
         let h = self.terrain.height(i);
         let top = h.div_euclid(CELL);
-        let Some(y) = (top - 2..=top).rev().find(|y| self.voxels.get(x, *y, z) < 0) else { return };
+        let Some(y) = (top - 2..=top).rev().find(|y| self.voxels.get(x, *y, z) < 0) else {
+            return;
+        };
         let floor = self.voxels.floor_below(x, y, z, 160).unwrap_or(h.min(y * CELL));
         let roof = self.voxels.ceiling_above(x, y, z, 4).unwrap_or(h).min(h);
         // 残っていた薄い岩は、ほぐれて土になる
@@ -411,7 +418,8 @@ impl World {
         self.terrain.bedrock[i] = floor.min(self.terrain.bedrock[i]);
         self.terrain.soil[i] += add as u32;
         let m = self.terrain.meta[i];
-        self.terrain.meta[i] = pack(if self.terrain.soil[i] > 0 { Kind::Muck as u8 } else { kind_of(m) }, moisture_of(m), 0, 255);
+        self.terrain.meta[i] =
+            pack(if self.terrain.soil[i] > 0 { Kind::Muck as u8 } else { kind_of(m) }, moisture_of(m), 0, 255);
         self.terrain.mark(x, z);
         self.clear_above(x, z, h);
         self.events.push(SimEvent::Opened { at: [x * G, h_to_g(floor), z * G] });
@@ -553,7 +561,12 @@ impl World {
             if self.terrain.soil[i] == 0 || compaction_of(m) == 255 {
                 continue;
             }
-            self.terrain.meta[i] = pack(k, moisture_of(m), compaction_of(m).saturating_add(amount), fresh_of(m).saturating_sub(amount / 2));
+            self.terrain.meta[i] = pack(
+                k,
+                moisture_of(m),
+                compaction_of(m).saturating_add(amount),
+                fresh_of(m).saturating_sub(amount / 2),
+            );
             let n = self.terrain.tiles();
             let t = z as usize / TILE * n + x as usize / TILE;
             // 締めても崩れやすくはならないので、流れの計算は起こさない
@@ -623,7 +636,9 @@ impl World {
             } else {
                 // 坑内の床
                 let y = (plane + METER).div_euclid(CELL);
-                let Some(floor) = self.voxels.floor_below(x, y, z, 12) else { continue };
+                let Some(floor) = self.voxels.floor_below(x, y, z, 12) else {
+                    continue;
+                };
                 if (floor - plane).abs() > FIT {
                     continue;
                 }

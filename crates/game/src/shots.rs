@@ -1,0 +1,130 @@
+//! 決まった視点を撮影する（`--shots`）。前回の画像と見比べるため、視点は変えない。
+
+use crate::demo;
+use crate::sim::Sim;
+use crate::sky::{MainCamera, Sky};
+use crate::voxels::VoxelView;
+use bevy::{
+    prelude::*,
+    render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+};
+
+pub struct View {
+    pub name: &'static str,
+    pub eye: Vec3,
+    pub look: Vec3,
+    pub hour: f32,
+    pub ev: f32,
+    pub mist: f32,
+}
+
+#[derive(Resource)]
+pub struct Shots {
+    pub only: Option<String>,
+    views: Vec<View>,
+    i: usize,
+    frames: u32,
+    since: f32,
+    taken: bool,
+}
+
+pub struct ShotsPlugin(pub Option<String>);
+impl Plugin for ShotsPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Shots { only: self.0.clone(), views: vec![], i: 0, frames: 0, since: 0.0, taken: false })
+            .add_systems(Update, run);
+    }
+}
+
+fn views(sim: &Sim) -> Vec<View> {
+    let l = demo::Line::new(sim);
+    let g = |x: f32, z: f32, up: f32| Vec3::new(x, sim.surface(x, z) + up, z);
+    // 坑口の位置
+    let mut s = 40.0;
+    while s < l.len()
+        && sim.world.terrain.height_clamped((l.at(s).x * 4.0) as i32, (l.at(s).z * 4.0) as i32)
+            < ((l.at(s).y + 6.0) * 1e5) as i32
+    {
+        s += 0.5;
+    }
+    let mouth = l.at(s);
+    let d = l.dir();
+    let r = d.cross(Vec3::Y);
+    let v = |name, eye, look, hour, ev, mist| View { name, eye, look, hour, ev, mist };
+    vec![
+        v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 7.5, 0.2),
+        v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 9.0, 0.2),
+        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 9.0, 13.0, 0.3),
+        v("valley", g(60.0, 40.0, 60.0), Vec3::new(330.0, 40.0, 330.0), 7.2, 13.0, 0.5),
+        v("rock", l.at(s + 14.0) + Vec3::Y * 1.6 + r * 1.0, l.at(s + 16.0) - r * 3.5 + Vec3::Y * 1.8, 9.0, 7.0, 0.0),
+        v("forest", g(240.0, 330.0, 1.7), g(262.0, 345.0, 4.5), 9.5, 11.5, 0.4),
+        v("village", g(318.0, 330.0, 9.0), g(372.0, 300.0, 1.0), 16.6, 13.0, 0.3),
+        v("spoil", l.at(2.0) + r * 9.0 + Vec3::Y * 4.0, l.at(12.0) + Vec3::Y * 0.0, 9.0, 13.0, 0.2),
+    ]
+}
+
+/// 何コマ待ってから撮るか。残像をならす処理が落ち着くまで待つ。
+const SETTLE: u32 = 90;
+
+fn run(
+    mut commands: Commands,
+    mut shots: ResMut<Shots>,
+    sim: Option<Res<Sim>>,
+    voxels: Res<VoxelView>,
+    mut sky: ResMut<Sky>,
+    mut cams: Query<&mut Transform, With<MainCamera>>,
+    pending: Query<(), With<Screenshot>>,
+    time: Res<Time<Real>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(sim) = sim else { return };
+    if shots.views.is_empty() {
+        let only = shots.only.clone();
+        shots.views = views(&sim)
+            .into_iter()
+            .filter(|v| only.as_ref().is_none_or(|o| o.split(',').any(|p| p == v.name)))
+            .collect();
+    }
+    if shots.i >= shots.views.len() {
+        if pending.is_empty() {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    let shots = &mut *shots;
+    let v = &shots.views[shots.i];
+    for mut t in &mut cams {
+        *t = Transform::from_translation(v.eye).looking_at(v.look, Vec3::Y);
+    }
+    sky.hour = v.hour;
+    sky.ev = v.ev;
+    sky.mist = v.mist;
+    if !voxels.is_idle() {
+        shots.frames = 0;
+        shots.since = time.elapsed_secs();
+        return;
+    }
+    shots.frames += 1;
+    // 最初の1枚は、シェーダーの準備を待つ分だけ長くする
+    let secs = if shots.i == 0 { 6.0 } else { 0.8 };
+    if shots.frames < SETTLE || time.elapsed_secs() - shots.since < secs {
+        return;
+    }
+    if !shots.taken {
+        shots.taken = true;
+        shots.frames = SETTLE;
+        let path = format!("shots/work/{}.png", v.name);
+        let _ = std::fs::create_dir_all("shots/work");
+        info!("撮影 {path}");
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path))
+            .observe(|_: On<ScreenshotCaptured>| {});
+    }
+    if shots.frames > SETTLE + 6 {
+        shots.frames = 0;
+        shots.taken = false;
+        shots.since = time.elapsed_secs();
+        shots.i += 1;
+    }
+}

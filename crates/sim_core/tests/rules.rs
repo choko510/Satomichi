@@ -54,13 +54,26 @@ fn script() -> Vec<TerrainEdit> {
         }
         if t > 400 {
             let x = m(4.0) + (t as i32 - 400) * 20;
-            v.push(edit(t, 4, EditKind::Blade { at: [x, m(10.0), m(30.0)], dir: [1024, 0], half_width: 1900, grade: 0, cut: 1500 }));
+            v.push(edit(
+                t,
+                4,
+                EditKind::Blade { at: [x, m(10.0), m(30.0)], dir: [1024, 0], half_width: 1900, grade: 0, cut: 1500 },
+            ));
         }
         if t % 40 == 0 {
             v.push(edit(t, 5, EditKind::Shotcrete { at: c, radius: 2000 }));
         }
         if t > 600 && t % 6 == 0 {
-            v.push(edit(t, 6, EditKind::Pave { at: [m(5.0) + (t as i32 - 600) * 40, m(10.1), m(20.0)], dir: [1024, 0], half: [2000, 300], grade: 0 }));
+            v.push(edit(
+                t,
+                6,
+                EditKind::Pave {
+                    at: [m(5.0) + (t as i32 - 600) * 40, m(10.1), m(20.0)],
+                    dir: [1024, 0],
+                    half: [2000, 300],
+                    grade: 0,
+                },
+            ));
         }
     }
     v
@@ -126,10 +139,44 @@ fn 安息角より急な斜面が残らない() {
     }
 }
 
+/// 根の張った森の上でも、積んだずりは、ずりの角度で止まる。
+#[test]
+fn 森に積んだずりも安息角で止まる() {
+    let mut w = flat(256, 5, 1);
+    for m in &mut w.terrain.meta {
+        *m = pack(Kind::Forest as u8, 0, 0, 0);
+    }
+    w.conveyor.queue = 300 * M3 as u64;
+    w.ledger.loosened += 300 * M3;
+    w.step(&[edit(0, 0, EditKind::Outlet { at: [m(32.0), m(10.0), m(32.0)] })]);
+    let mut n = 0;
+    while w.terrain.active_count() > 0 || w.conveyor.queue > 0 {
+        w.step(&[]);
+        n += 1;
+        assert!(n < 20_000);
+    }
+    // 山のふもとの1マスをのぞき、すべての斜面がずりの角度以下
+    let t = &w.terrain;
+    for z in 1..255 {
+        for x in 1..255 {
+            let i = t.idx(x, z);
+            if t.soil[i] > METER as u32 + METER as u32 / 5 {
+                assert_eq!(t.kind(i), Kind::Muck);
+                let d = t.height(i) - t.height(t.idx(x + 1, z));
+                assert!(d <= REPOSE[Kind::Muck as usize] + 16, "{x},{z}: {d}");
+            }
+        }
+    }
+}
+
 #[test]
 fn 静止したタイルは計算から外れる() {
     let mut w = flat(256, 5, 10);
-    w.step(&[edit(0, 0, EditKind::Dig { shape: Shape::sphere([m(20.0), m(6.0), m(20.0)], 1500), power: 4000, sink: Sink::Bucket })]);
+    w.step(&[edit(
+        0,
+        0,
+        EditKind::Dig { shape: Shape::sphere([m(20.0), m(6.0), m(20.0)], 1500), power: 4000, sink: Sink::Bucket },
+    )]);
     assert!(w.terrain.active_count() > 0);
     for _ in 0..3000 {
         w.step(&[]);
@@ -196,7 +243,8 @@ fn もろい場所は支えがないと崩れ_吹き付ければ崩れない() {
         for t in 0..2400u32 {
             let k = (t / 4) as i32;
             let c = [m(23.0) + (k * 30).min(m(12.0)), m(11.6), m(30.0) + ((t as f32 * 0.3).sin() * 2600.0) as i32];
-            let mut e = vec![edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1300), power: 2500, sink: Sink::Conveyor })];
+            let mut e =
+                vec![edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1300), power: 2500, sink: Sink::Conveyor })];
             if spray {
                 e.push(edit(t, 1, EditKind::Shotcrete { at: c, radius: 2300 }));
             }
@@ -224,7 +272,16 @@ fn 舗装は面をならし_高さを記録する() {
     let mut w = flat(128, 5, 3);
     let start = w.loose_total();
     for t in 0..60u32 {
-        w.step(&[edit(t, 0, EditKind::Pave { at: [m(6.0) + t as i32 * 100, m(5.4), m(16.0)], dir: [1024, 0], half: [2560, 300], grade: 0 })]);
+        w.step(&[edit(
+            t,
+            0,
+            EditKind::Pave {
+                at: [m(6.0) + t as i32 * 100, m(5.4), m(16.0)],
+                dir: [1024, 0],
+                half: [2560, 300],
+                grade: 0,
+            },
+        )]);
     }
     check_total(&w, start);
     let i = w.terrain.idx(4 * 9, 4 * 16);

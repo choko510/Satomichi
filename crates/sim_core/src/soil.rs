@@ -25,10 +25,8 @@ pub enum Kind {
 pub const KINDS: usize = 8;
 
 impl Kind {
-    pub const ALL: [Kind; KINDS] = [
-        Kind::Forest, Kind::Grass, Kind::Dirt, Kind::Muck,
-        Kind::Gravel, Kind::Clay, Kind::River, Kind::Asphalt,
-    ];
+    pub const ALL: [Kind; KINDS] =
+        [Kind::Forest, Kind::Grass, Kind::Dirt, Kind::Muck, Kind::Gravel, Kind::Clay, Kind::River, Kind::Asphalt];
     #[inline]
     pub fn from_u8(v: u8) -> Kind {
         Self::ALL[(v as usize).min(KINDS - 1)]
@@ -38,13 +36,13 @@ impl Kind {
 /// 隣のマス（25cm先）との高さの差の限界。0.01mm単位。
 /// 25000 × tan(安息角)。森と草地は根が土を押さえる。
 pub const REPOSE: [i32; KINDS] = [
-    43_300, // 森 60°
-    35_700, // 草地 55°
-    16_860, // 土 34°
-    19_530, // ずり 38°
-    18_160, // 砂利 36°
-    11_650, // 泥 25°
-    16_230, // 川砂 33°
+    43_300,  // 森 60°
+    35_700,  // 草地 55°
+    16_860,  // 土 34°
+    19_530,  // ずり 38°
+    18_160,  // 砂利 36°
+    11_650,  // 泥 25°
+    16_230,  // 川砂 33°
     250_000, // 舗装は流れない
 ];
 

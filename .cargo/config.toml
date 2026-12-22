@@ -1,0 +1,3 @@
+# 組み立ての最後の工程を速くする
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

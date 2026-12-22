@@ -182,7 +182,8 @@ impl World {
         for v in &mut led {
             *v = r.u64()? as i64;
         }
-        w.ledger = Ledger { rock: led[0], loosened: led[1], rem: led[2], imported: led[3], rubble: led[4], pending: led[5] };
+        w.ledger =
+            Ledger { rock: led[0], loosened: led[1], rem: led[2], imported: led[3], rubble: led[4], pending: led[5] };
         w.conveyor.queue = r.u64()?;
         let has = r.u32()? != 0;
         let at = [r.i32()?, r.i32()?, r.i32()?];

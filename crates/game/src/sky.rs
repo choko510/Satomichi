@@ -1,0 +1,178 @@
+//! 空、太陽、霧、カメラの設定。光の強さはすべて物理単位（lux、lumen）。
+
+use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
+    camera::Exposure,
+    core_pipeline::tonemapping::Tonemapping,
+    light::{
+        Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume,
+        ShadowFilteringMethod, SunDisk, VolumetricFog, VolumetricLight,
+        atmosphere::{Falloff, PhaseFunction, ScatteringMedium, ScatteringTerm},
+        light_consts::lux,
+    },
+    pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
+    post_process::bloom::Bloom,
+    prelude::*,
+    render::view::Msaa,
+};
+
+/// 画面に映すカメラ。画面分割や観戦で増えることがある。
+#[derive(Component)]
+pub struct MainCamera;
+#[derive(Component)]
+pub struct Sun;
+/// カメラのまわりの霧
+#[derive(Component)]
+struct ValleyFog;
+
+/// 時刻と天気。見た目だけに使う。
+#[derive(Resource, Clone)]
+pub struct Sky {
+    /// 時刻（0〜24）
+    pub hour: f32,
+    /// 1秒あたりに進む時間
+    pub speed: f32,
+    /// 霧の濃さ（0〜1）
+    pub mist: f32,
+    pub rain: f32,
+    pub ev: f32,
+}
+impl Default for Sky {
+    fn default() -> Self {
+        Self { hour: 8.4, speed: 0.0, mist: 0.35, rain: 0.0, ev: 13.0 }
+    }
+}
+
+pub struct SkyPlugin;
+impl Plugin for SkyPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Sky>()
+            .insert_resource(GlobalAmbientLight::NONE)
+            .insert_resource(DirectionalLightShadowMap { size: 2048 })
+            .insert_resource(ClearColor(Color::BLACK))
+            .add_systems(Startup, setup)
+            .add_systems(Update, (advance, fog_follow));
+    }
+}
+
+/// 日本の梅雨明けごろの、湿った山の空気。
+fn humid_air() -> ScatteringMedium {
+    let earth = ScatteringMedium::earth(256, 256);
+    let mut terms: Vec<ScatteringTerm> = earth.terms.into_iter().collect();
+    // もや。低いところほど濃い
+    terms.push(ScatteringTerm {
+        absorption: Vec3::splat(4.0e-6),
+        scattering: Vec3::new(5.4e-5, 5.8e-5, 6.4e-5),
+        falloff: Falloff::Exponential { scale: 1.0 / 60.0 },
+        phase: PhaseFunction::Mie { asymmetry: 0.6 },
+    });
+    ScatteringMedium::new(256, 256, terms).with_label("humid_air")
+}
+
+pub fn camera_bundle() -> impl Bundle {
+    (
+        MainCamera,
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 62f32.to_radians(),
+            near: 0.08,
+            far: 6000.0,
+            ..default()
+        }),
+        AtmosphereSettings { aerial_view_lut_max_distance: 4000.0, ..default() },
+        AtmosphereEnvironmentMapLight::default(),
+        Exposure { ev100: 13.0 },
+        Tonemapping::TonyMcMapface,
+        Bloom::NATURAL,
+        Msaa::Off,
+        (
+            TemporalAntiAliasing::default(),
+            ScreenSpaceAmbientOcclusion {
+                quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Medium,
+                constant_object_thickness: 0.5,
+                ..default()
+            },
+            ContactShadows { length: 0.35, ..default() },
+            ShadowFilteringMethod::Temporal,
+            VolumetricFog { ambient_intensity: 0.0, step_count: 48, jitter: 0.6, ..default() },
+        ),
+    )
+}
+
+fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
+    let mut air = Atmosphere::earth(media.add(humid_air()));
+    // 森におおわれた地面は、地球の平均より暗い
+    air.ground_albedo = Vec3::new(0.09, 0.12, 0.06);
+    commands.spawn(air);
+    commands.spawn((
+        Sun,
+        DirectionalLight {
+            illuminance: lux::RAW_SUNLIGHT,
+            shadow_maps_enabled: true,
+            contact_shadows_enabled: true,
+            shadow_depth_bias: 0.04,
+            shadow_normal_bias: 1.4,
+            ..default()
+        },
+        CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            minimum_distance: 0.1,
+            maximum_distance: 420.0,
+            first_cascade_far_bound: 14.0,
+            overlap_proportion: 0.15,
+        }
+        .build(),
+        VolumetricLight,
+        SunDisk::EARTH,
+        Transform::default(),
+    ));
+    commands.spawn((ValleyFog, FogVolume { density_factor: 0.0, ..default() }, Transform::default()));
+}
+
+/// 時刻から太陽の向きを求める。北緯35度、7月ごろ。z は南。
+pub fn sun_direction(hour: f32) -> Vec3 {
+    let lat = 35f32.to_radians();
+    let dec = 20f32.to_radians();
+    let ha = (hour - 12.0) * 15f32.to_radians();
+    let up = lat.sin() * dec.sin() + lat.cos() * dec.cos() * ha.cos();
+    let east = -dec.cos() * ha.sin();
+    let north = dec.sin() * lat.cos() - dec.cos() * lat.sin() * ha.cos();
+    Vec3::new(east, up, -north).normalize()
+}
+
+fn advance(
+    time: Res<Time>,
+    mut sky: ResMut<Sky>,
+    mut suns: Query<(&mut Transform, &mut DirectionalLight), With<Sun>>,
+    mut cams: Query<&mut Exposure, With<MainCamera>>,
+) {
+    if sky.speed != 0.0 {
+        sky.hour = (sky.hour + sky.speed * time.delta_secs()).rem_euclid(24.0);
+    }
+    let d = sun_direction(sky.hour);
+    for (mut t, mut l) in &mut suns {
+        *t = Transform::default().looking_to(-d, Vec3::Y);
+        l.illuminance = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
+        l.shadow_maps_enabled = d.y > -0.05;
+    }
+    for mut e in &mut cams {
+        e.ev100 = sky.ev;
+    }
+}
+
+/// 谷にたまる霧。カメラのまわりの箱の中だけを計算する。
+fn fog_follow(
+    sky: Res<Sky>,
+    cams: Query<&Transform, With<MainCamera>>,
+    mut fogs: Query<(&mut Transform, &mut FogVolume), (With<ValleyFog>, Without<MainCamera>)>,
+) {
+    let Some(eye) = cams.iter().next() else { return };
+    for (mut t, mut f) in &mut fogs {
+        t.translation = Vec3::new(eye.translation.x, 60.0, eye.translation.z);
+        t.scale = Vec3::new(260.0, 130.0, 260.0);
+        f.density_factor = 0.0003 + sky.mist * 0.0035;
+        f.scattering = 0.6;
+        f.absorption = 0.02;
+        f.scattering_asymmetry = 0.55;
+    }
+}

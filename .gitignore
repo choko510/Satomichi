@@ -6,3 +6,4 @@
 *.blend1
 /assets_src
 __pycache__/
+/assets/baked/

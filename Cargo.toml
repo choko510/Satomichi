@@ -30,6 +30,13 @@ debug = false
 opt-level = 3
 
 [profile.release]
-opt-level = 3
+# 手元で繰り返し測るので、組み立ての速さを優先する
+incremental = true
+debug = false
+
+# 配布用。クレートをまたいで最適化する
+[profile.dist]
+inherits = "release"
+incremental = false
 lto = "thin"
-codegen-units = 8
+codegen-units = 1

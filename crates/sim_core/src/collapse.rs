@@ -32,7 +32,10 @@ impl Ceiling {
 
 impl World {
     pub(crate) fn step_ceiling(&mut self) {
-        if self.cfg.collapse == CollapseMode::Sandbox || !self.tick.is_multiple_of(EVERY) || self.ceiling.check.is_empty() {
+        if self.cfg.collapse == CollapseMode::Sandbox
+            || !self.tick.is_multiple_of(EVERY)
+            || self.ceiling.check.is_empty()
+        {
             return;
         }
         let weak = self.find_weak();
@@ -75,7 +78,9 @@ impl World {
         // 天井の点（すぐ下が空間で、自分は岩）
         let mut pts: Vec<[i32; 3]> = Vec::new();
         for k in &region {
-            let Some(b) = self.voxels.blocks.get(k) else { continue };
+            let Some(b) = self.voxels.blocks.get(k) else {
+                continue;
+            };
             let base = k.map(|v| v as i32 * BLOCK);
             for y in 0..BLOCK {
                 for z in 0..BLOCK {
@@ -84,7 +89,9 @@ impl World {
                             continue;
                         }
                         let p = [base[0] + x, base[1] + y + 1, base[2] + z];
-                        if self.voxels.get(p[0], p[1], p[2]) >= 0 && p[1] * CELL < self.terrain.height_clamped(p[0], p[2]) {
+                        if self.voxels.get(p[0], p[1], p[2]) >= 0
+                            && p[1] * CELL < self.terrain.height_clamped(p[0], p[2])
+                        {
                             pts.push([p[2], p[0], p[1]]); // z, x, y の順に並べて探しやすくする
                         }
                     }
@@ -100,7 +107,8 @@ impl World {
         let mut queue = VecDeque::new();
         let side = [(1, 0), (-1, 0), (0, 1), (0, -1)];
         for (i, &[z, x, y]) in pts.iter().enumerate() {
-            let supported = self.voxels.get_surf(x, y, z) == surf::SHOTCRETE || self.voxels.get_surf(x, y - 1, z) == surf::SHOTCRETE;
+            let supported = self.voxels.get_surf(x, y, z) == surf::SHOTCRETE
+                || self.voxels.get_surf(x, y - 1, z) == surf::SHOTCRETE;
             let wall = side.iter().any(|(dx, dz)| {
                 find(z + dz, x + dx, y).is_none()
                     && self.voxels.get(x + dx, y - 1, z + dz) >= 0
@@ -193,7 +201,12 @@ impl World {
         if cells.is_empty() {
             let n = self.ledger.pending.max(0);
             self.ledger.pending -= n;
-            self.deposit([at[0], h_to_g(self.terrain.height_clamped(cx, cz)) + G, at[2]], METER_G * 3 / 2, n as u64, Kind::Muck);
+            self.deposit(
+                [at[0], h_to_g(self.terrain.height_clamped(cx, cz)) + G, at[2]],
+                METER_G * 3 / 2,
+                n as u64,
+                Kind::Muck,
+            );
             return;
         }
         let total = self.ledger.pending;

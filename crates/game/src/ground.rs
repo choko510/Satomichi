@@ -1,0 +1,571 @@
+//! 地表の描画。
+//!
+//! 高さと土の種類を2枚のテクスチャに置き、変わったタイルだけを書き直す。
+//! 形は頂点シェーダーで作るので、土が動いてもメッシュは作り直さない。
+
+use crate::sim::Sim;
+use crate::textures;
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::{primitives::Aabb, visibility::NoAutoAabb},
+    light::NotShadowCaster,
+    mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
+    prelude::*,
+    render::{
+        ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems, render_asset::RenderAssets, render_resource::*,
+        renderer::RenderQueue, texture::GpuImage,
+    },
+    shader::ShaderRef,
+};
+use sim_core::worldgen::{MACRO_N, MACRO_ORIGIN, MACRO_STEP};
+use sim_core::{METER, METER_G, TILE, geology, soil};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type GroundMat = ExtendedMaterial<StandardMaterial, GroundExt>;
+
+/// 詳しさの違う区画の1辺（マス数）。
+const PATCH: usize = 64;
+/// いちばん細かい区画の大きさ（m）。
+const LOD0: f32 = 16.0;
+/// 坑内の光の格子。
+pub const VOL: u32 = 64;
+pub const VOL_STEP: f32 = 0.75;
+
+pub struct GroundPlugin;
+impl Plugin for GroundPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(MaterialPlugin::<GroundMat>::default())
+            .init_resource::<HoleMask>()
+            .init_resource::<Uploads>()
+            .init_resource::<GroundLook>()
+            .add_systems(Update, update_params)
+            .add_systems(PostUpdate, (upload_dirty, select_patches).chain().before(crate::voxels::update_voxels));
+        let r = app.sub_app_mut(RenderApp);
+        r.init_resource::<Uploads>()
+            .add_systems(ExtractSchedule, extract_uploads)
+            .add_systems(Render, write_uploads.in_set(RenderSystems::PrepareResources));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Mode {
+    /// ハイトマップの地表
+    #[default]
+    Height,
+    /// 坑口の穴を抜く地表
+    Holed,
+    /// ボクセルの面
+    Voxel,
+    /// 遠くの山
+    Macro,
+}
+
+#[derive(ShaderType, Clone, Debug, Default)]
+pub struct GroundParams {
+    pub vol_origin: Vec4,
+    pub vol_size: Vec4,
+    pub fault: Vec4,
+    pub strata: Vec4,
+    pub cursor: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+#[bind_group_data(Mode)]
+pub struct GroundExt {
+    #[uniform(100)]
+    pub params: GroundParams,
+    #[texture(101, sample_type = "float", filterable = false, visibility(vertex, fragment))]
+    pub heights: Handle<Image>,
+    #[texture(102, sample_type = "u_int")]
+    pub cells: Handle<Image>,
+    #[texture(103, dimension = "2d_array")]
+    #[sampler(104)]
+    pub tex_a: Handle<Image>,
+    #[texture(105, dimension = "2d_array")]
+    pub tex_b: Handle<Image>,
+    #[texture(106, sample_type = "float", filterable = false)]
+    pub warp: Handle<Image>,
+    #[texture(107, sample_type = "u_int")]
+    pub layers: Handle<Image>,
+    #[texture(108, dimension = "3d")]
+    #[sampler(109)]
+    pub light: Handle<Image>,
+    #[texture(110, sample_type = "u_int")]
+    pub holes: Handle<Image>,
+    pub mode: Mode,
+}
+
+impl From<&GroundExt> for Mode {
+    fn from(e: &GroundExt) -> Self {
+        e.mode
+    }
+}
+
+const SHADER: &str = "shaders/ground.wesl";
+
+impl MaterialExtension for GroundExt {
+    fn vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn prepass_fragment_shader() -> ShaderRef {
+        SHADER.into()
+    }
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        d: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let defs: &[&str] = match key.bind_group_data {
+            Mode::Height => &["HEIGHTMAP"],
+            Mode::Holed => &["HEIGHTMAP", "HOLED"],
+            Mode::Voxel => &[],
+            Mode::Macro => &["MACRO"],
+        };
+        for s in defs {
+            d.vertex.shader_defs.push((*s).into());
+            if let Some(f) = &mut d.fragment {
+                f.shader_defs.push((*s).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Resource)]
+pub struct GroundMaterials {
+    pub height: Handle<GroundMat>,
+    pub holed: Handle<GroundMat>,
+    pub voxel: Handle<GroundMat>,
+    pub distant: Handle<GroundMat>,
+    heights: Handle<Image>,
+    cells: Handle<Image>,
+    holes: Handle<Image>,
+    pub light: Handle<Image>,
+    pub tex_a: Handle<Image>,
+    pub tex_b: Handle<Image>,
+    patch: Handle<Mesh>,
+}
+
+/// 新しくできた、地表に穴のある列（8m四方）。
+#[derive(Resource, Default)]
+pub struct HoleMask(pub Vec<[i16; 2]>);
+
+/// 見た目だけの設定。計算には戻さない。
+#[derive(Resource, Default)]
+pub struct GroundLook {
+    pub rain: f32,
+    /// 工具の照準（位置と半径）。半径 0 で消える
+    pub cursor: Vec4,
+    /// 坑内の光の格子の始まり
+    pub vol_origin: Vec3,
+}
+
+struct Upload {
+    image: AssetId<Image>,
+    origin: [u32; 3],
+    size: [u32; 3],
+    bytes_per_row: u32,
+    data: Vec<u8>,
+}
+
+/// GPUのテクスチャへの部分的な書き込み。
+#[derive(Resource, Default)]
+pub struct Uploads(Vec<Upload>);
+
+impl Uploads {
+    pub fn push(&mut self, image: &Handle<Image>, origin: [u32; 3], size: [u32; 3], bytes_per_row: u32, data: Vec<u8>) {
+        self.0.push(Upload { image: image.id(), origin, size, bytes_per_row, data });
+    }
+}
+
+fn extract_uploads(mut main: ResMut<MainWorld>, mut out: ResMut<Uploads>) {
+    out.0.append(&mut main.resource_mut::<Uploads>().0);
+}
+
+fn write_uploads(mut up: ResMut<Uploads>, images: Res<RenderAssets<GpuImage>>, queue: Res<RenderQueue>) {
+    // まだGPU側に無いテクスチャの分は、次のフレームまで残す
+    up.0.retain(|u| {
+        let Some(img) = images.get(u.image) else { return true };
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &img.texture,
+                mip_level: 0,
+                origin: Origin3d { x: u.origin[0], y: u.origin[1], z: u.origin[2] },
+                aspect: TextureAspect::All,
+            },
+            &u.data,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.bytes_per_row), rows_per_image: Some(u.size[1]) },
+            Extent3d { width: u.size[0], height: u.size[1], depth_or_array_layers: u.size[2] },
+        );
+        false
+    });
+}
+
+fn data_image(w: usize, h: usize, format: TextureFormat, data: Vec<u8>) -> Image {
+    Image::new(
+        Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// 土の種類の代わりに使う番号。岩が見えているところ
+const ROCK: u8 = 8;
+
+fn cell_bytes(t: &sim_core::Terrain, i: usize) -> [u8; 4] {
+    let m = t.meta[i];
+    // 土が 1cm に満たないところは岩に見せる
+    let kind = if t.soil[i] < METER as u32 / 100 { ROCK } else { soil::kind_of(m) };
+    [kind, soil::moisture_of(m), soil::compaction_of(m), soil::fresh_of(m)]
+}
+
+fn height_m(t: &sim_core::Terrain, i: usize) -> f32 {
+    t.height(i) as f32 / METER as f32
+}
+
+/// 地面の素材とテクスチャを用意する。
+pub fn setup(
+    commands: &mut Commands,
+    sim: &Sim,
+    baked: [Vec<u8>; 2],
+    images: &mut Assets<Image>,
+    meshes: &mut Assets<Mesh>,
+    mats: &mut Assets<GroundMat>,
+) {
+    let t = &sim.world.terrain;
+    let n = t.size;
+    let heights: Vec<u8> = (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect();
+    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i)).collect();
+    let g = &sim.world.geology;
+    let gm = |v: i32| v as f32 / METER_G as f32;
+    let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
+    let [a, b] = baked;
+    let vol = VOL as usize;
+    let one = half(1.0).to_le_bytes();
+    let mut light = Image::new(
+        Extent3d { width: VOL, height: VOL, depth_or_array_layers: VOL },
+        TextureDimension::D3,
+        (0..vol * vol * vol).flat_map(|_| [0, 0, 0, 0, 0, 0, one[0], one[1]]).collect(),
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    light.sampler = bevy::image::ImageSampler::linear();
+    let blocks = n / 32;
+    let ext = GroundExt {
+        params: GroundParams {
+            vol_origin: Vec4::new(0.0, 0.0, 0.0, 0.4),
+            vol_size: Vec4::splat(VOL as f32 * VOL_STEP),
+            fault: Vec4::new(
+                gm(g.fault_x),
+                g.fault_slope_z as f32 / 1024.0,
+                g.fault_slope_y as f32 / 1024.0,
+                gm(g.fault_half),
+            ),
+            strata: Vec4::new(g.dip_x as f32 / 1024.0, g.dip_z as f32 / 1024.0, gm(g.thickness), 0.0),
+            cursor: Vec4::ZERO,
+        },
+        heights: images.add(data_image(n, n, TextureFormat::R32Float, heights)),
+        cells: images.add(data_image(n, n, TextureFormat::Rgba8Uint, cells)),
+        tex_a: images.add(textures::to_image(a, true)),
+        tex_b: images.add(textures::to_image(b, false)),
+        warp: images.add(data_image(geology::WARP_N, geology::WARP_N, TextureFormat::R32Float, warp)),
+        layers: images.add(data_image(geology::LAYERS, 1, TextureFormat::R8Uint, g.layers.to_vec())),
+        light: images.add(light),
+        holes: images.add(data_image(blocks, blocks, TextureFormat::R8Uint, vec![0; blocks * blocks])),
+        mode: Mode::Height,
+    };
+    let mut mat = |mode: Mode| {
+        mats.add(GroundMat {
+            base: StandardMaterial {
+                perceptual_roughness: 1.0,
+                // 穴を抜くものだけ、影を描くときにも画素ごとの判定をする
+                alpha_mode: if mode == Mode::Holed { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque },
+                ..default()
+            },
+            extension: GroundExt { mode, ..ext.clone() },
+        })
+    };
+    let m = GroundMaterials {
+        height: mat(Mode::Height),
+        holed: mat(Mode::Holed),
+        voxel: mat(Mode::Voxel),
+        distant: mat(Mode::Macro),
+        heights: ext.heights.clone(),
+        cells: ext.cells.clone(),
+        holes: ext.holes.clone(),
+        light: ext.light.clone(),
+        tex_a: ext.tex_a.clone(),
+        tex_b: ext.tex_b.clone(),
+        patch: meshes.add(patch_mesh()),
+    };
+    commands.spawn((
+        Name::new("遠くの山"),
+        Mesh3d(meshes.add(macro_mesh(sim))),
+        MeshMaterial3d(m.distant.clone()),
+        Transform::default(),
+        NotShadowCaster,
+    ));
+    commands.insert_resource(m);
+    let tiles = t.tiles();
+    let mut view = Patches { tiles, range: vec![[0.0, 0.0]; tiles * tiles], ..default() };
+    for z in 0..tiles {
+        for x in 0..tiles {
+            view.range[z * tiles + x] = tile_range(t, x, z);
+        }
+    }
+    commands.insert_resource(view);
+}
+
+pub fn half(v: f32) -> u16 {
+    half::f16::from_f32(v).to_bits()
+}
+
+/// 区画のメッシュ。大きさ1の正方形で、yが1の頂点は端の下へ折る分。
+fn patch_mesh() -> Mesh {
+    let n = PATCH + 1;
+    let mut pos = Vec::new();
+    for z in 0..n {
+        for x in 0..n {
+            pos.push([x as f32 / PATCH as f32, 0.0, z as f32 / PATCH as f32]);
+        }
+    }
+    let mut idx: Vec<u32> = Vec::new();
+    for z in 0..PATCH {
+        for x in 0..PATCH {
+            let i = (z * n + x) as u32;
+            let n = n as u32;
+            // sim_core の補間と同じ向きの対角線にする必要はないが、交互に変えて筋を目立たなくする
+            if (x + z) % 2 == 0 {
+                idx.extend([i, i + n, i + n + 1, i, i + n + 1, i + 1]);
+            } else {
+                idx.extend([i, i + n, i + 1, i + 1, i + n, i + n + 1]);
+            }
+        }
+    }
+    let mut rim: Vec<usize> = (0..n).collect();
+    rim.extend((1..n).map(|z| z * n + n - 1));
+    rim.extend((0..n - 1).rev().map(|x| (n - 1) * n + x));
+    rim.extend((0..n - 1).rev().map(|z| z * n));
+    let base = pos.len() as u32;
+    for r in &rim {
+        let p = pos[*r];
+        pos.push([p[0], 1.0, p[2]]);
+    }
+    for k in 0..rim.len() - 1 {
+        let (a, b, c, d) = (rim[k] as u32, rim[k + 1] as u32, base + k as u32, base + k as u32 + 1);
+        idx.extend([a, b, c, b, d, c, a, c, b, b, c, d]);
+    }
+    let count = pos.len();
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; count])
+        .with_inserted_indices(Indices::U32(idx))
+}
+
+/// 遊ぶ範囲の外の山。森の梢の高さまで持ち上げておく。
+fn macro_mesh(sim: &Sim) -> Mesh {
+    let n = MACRO_N;
+    let h = &sim.feat.macro_h;
+    let at = |x: i64, z: i64| {
+        h[z.clamp(0, n as i64 - 1) as usize * n + x.clamp(0, n as i64 - 1) as usize] as f32 / METER as f32
+    };
+    let play = sim.world.terrain.size as f32 / 4.0;
+    let mut pos = Vec::with_capacity(n * n);
+    let mut nor = Vec::with_capacity(n * n);
+    let mut col = Vec::with_capacity(n * n);
+    for z in 0..n as i64 {
+        for x in 0..n as i64 {
+            let (wx, wz) = ((MACRO_ORIGIN + x * MACRO_STEP) as f32, (MACRO_ORIGIN + z * MACRO_STEP) as f32);
+            let c = at(x, z);
+            let g = Vec3::new(at(x - 1, z) - at(x + 1, z), 2.0 * MACRO_STEP as f32, at(x, z - 1) - at(x, z + 1))
+                .normalize();
+            // 平らで低いところは田畑、それ以外は森
+            let flat = ((g.y - 0.955) / 0.03).clamp(0.0, 1.0) * ((60.0 - c) / 10.0).clamp(0.0, 1.0);
+            let forest = 1.0 - flat;
+            // 遊ぶ範囲からの距離（中なら負）
+            let d = (wx.max(play - wx) - play).max(wz.max(play - wz) - play);
+            let up = forest * ((d - 40.0) / 60.0).clamp(0.0, 1.0) * 13.0;
+            let sink = if d <= 0.0 { 6.0 } else { 0.0 };
+            pos.push([wx, c + up - sink, wz]);
+            nor.push(g.to_array());
+            col.push([forest, ((d - 20.0) / 60.0).clamp(0.0, 1.0), 0.0, 1.0]);
+        }
+    }
+    let mut idx = Vec::new();
+    for z in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = z * n + x;
+            let inside = |i: usize| {
+                let p: [f32; 3] = pos[i];
+                p[0] > 0.5 && p[0] < play - 0.5 && p[2] > 0.5 && p[2] < play - 0.5
+            };
+            let q = [i, i + 1, i + n, i + n + 1];
+            if q.iter().all(|i| inside(*i)) {
+                continue;
+            }
+            idx.extend([i, i + n, i + n + 1, i, i + n + 1, i + 1].map(|v| v as u32));
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(Indices::U32(idx))
+}
+
+#[derive(Resource, Default)]
+struct Patches {
+    tiles: usize,
+    /// タイルごとの高さの範囲（m）
+    range: Vec<[f32; 2]>,
+    shown: BTreeMap<(u8, u16, u16), (Entity, bool)>,
+    holes: BTreeSet<[i16; 2]>,
+}
+
+fn tile_range(t: &sim_core::Terrain, x: usize, z: usize) -> [f32; 2] {
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for j in 0..=TILE {
+        for i in 0..=TILE {
+            let h = t.height_clamped((x * TILE + i) as i32, (z * TILE + j) as i32);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+    }
+    [lo as f32 / METER as f32, hi as f32 / METER as f32]
+}
+
+/// 変わったタイルをGPUへ送る。
+fn upload_dirty(
+    mut sim: ResMut<Sim>,
+    mats: Option<Res<GroundMaterials>>,
+    patches: Option<ResMut<Patches>>,
+    mut mask: ResMut<HoleMask>,
+    mut up: ResMut<Uploads>,
+) {
+    let (Some(mats), Some(mut patches)) = (mats, patches) else { return };
+    let tiles = patches.tiles;
+    let sim = &mut *sim;
+    if sim.world.terrain.dirty.iter().any(|d| *d) {
+        for tz in 0..tiles {
+            for tx in 0..tiles {
+                let t = &mut sim.world.terrain;
+                if !std::mem::take(&mut t.dirty[tz * tiles + tx]) {
+                    continue;
+                }
+                sim.dirty_tiles_for_voxels.push([tx as i16, tz as i16]);
+                let mut h = Vec::with_capacity(TILE * TILE * 4);
+                let mut c = Vec::with_capacity(TILE * TILE * 4);
+                for z in 0..TILE {
+                    for x in 0..TILE {
+                        let i = (tz * TILE + z) * t.size + tx * TILE + x;
+                        h.extend(height_m(t, i).to_le_bytes());
+                        c.extend(cell_bytes(t, i));
+                    }
+                }
+                let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
+                up.push(&mats.heights, o, s, TILE as u32 * 4, h);
+                up.push(&mats.cells, o, s, TILE as u32 * 4, c);
+                patches.range[tz * tiles + tx] = tile_range(t, tx, tz);
+            }
+        }
+    }
+    for c in mask.0.drain(..) {
+        if patches.holes.insert(c) && c[0] >= 0 && c[1] >= 0 {
+            up.push(&mats.holes, [c[0] as u32, c[1] as u32, 0], [1, 1, 1], 1, vec![1]);
+        }
+    }
+}
+
+/// カメラに近いほど細かい区画を並べる。
+fn select_patches(
+    mut commands: Commands,
+    mats: Option<Res<GroundMaterials>>,
+    patches: Option<ResMut<Patches>>,
+    cameras: Query<&Transform, With<crate::sky::MainCamera>>,
+) {
+    let (Some(mats), Some(mut p)) = (mats, patches) else { return };
+    let Some(eye) = cameras.iter().next().map(|t| t.translation) else { return };
+    let p = &mut *p;
+    let top = (p.tiles as f32 * 8.0 / LOD0).log2() as u8;
+    let mut want: BTreeMap<(u8, u16, u16), (bool, [f32; 2])> = BTreeMap::new();
+    let mut stack = vec![(top, 0u16, 0u16)];
+    while let Some((lod, x, z)) = stack.pop() {
+        let size = LOD0 * (1 << lod) as f32;
+        let n = (size / 8.0) as usize;
+        let (tx, tz) = (x as usize * n, z as usize * n);
+        let mut r = [f32::MAX, f32::MIN];
+        for j in tz..(tz + n).min(p.tiles) {
+            for i in tx..(tx + n).min(p.tiles) {
+                let q = p.range[j * p.tiles + i];
+                r = [r[0].min(q[0]), r[1].max(q[1])];
+            }
+        }
+        let lo = Vec3::new(x as f32 * size, r[0], z as f32 * size);
+        let hi = lo + Vec3::new(size, r[1] - r[0], size);
+        let d = (lo - eye).max(eye - hi).max(Vec3::ZERO).length();
+        let holed = p.holes.iter().any(|h| {
+            (h[0] as usize) >= tx && (h[0] as usize) < tx + n && (h[1] as usize) >= tz && (h[1] as usize) < tz + n
+        });
+        if lod > 0 && (d < size * 1.7 || holed) {
+            for k in 0..4 {
+                stack.push((lod - 1, x * 2 + (k & 1), z * 2 + (k >> 1)));
+            }
+        } else {
+            want.insert((lod, x, z), (holed, r));
+        }
+    }
+    p.shown.retain(|k, (e, h)| {
+        let keep = want.get(k).is_some_and(|w| w.0 == *h);
+        if !keep {
+            commands.entity(*e).despawn();
+        }
+        keep
+    });
+    for (k, (holed, r)) in want {
+        let size = LOD0 * (1 << k.0) as f32;
+        let aabb = Aabb::from_min_max(Vec3::new(0.0, r[0] - size * 0.05, 0.0), Vec3::new(1.0, r[1], 1.0));
+        match p.shown.get(&k) {
+            Some((e, _)) => {
+                commands.entity(*e).insert(aabb);
+            }
+            None => {
+                let e = commands
+                    .spawn((
+                        Mesh3d(mats.patch.clone()),
+                        MeshMaterial3d(if holed { mats.holed.clone() } else { mats.height.clone() }),
+                        Transform::from_xyz(k.1 as f32 * size, 0.0, k.2 as f32 * size)
+                            .with_scale(Vec3::new(size, 1.0, size)),
+                        aabb,
+                        NoAutoAabb,
+                    ))
+                    .id();
+                p.shown.insert(k, (e, holed));
+            }
+        }
+    }
+}
+
+fn update_params(look: Res<GroundLook>, mats: Option<Res<GroundMaterials>>, mut assets: ResMut<Assets<GroundMat>>) {
+    if !look.is_changed() {
+        return;
+    }
+    let Some(m) = mats else { return };
+    for h in [&m.height, &m.holed, &m.voxel, &m.distant] {
+        if let Some(mut a) = assets.get_mut(h) {
+            let p = &mut a.extension.params;
+            p.strata.w = look.rain;
+            p.cursor = look.cursor;
+            p.vol_origin = look.vol_origin.extend(0.4);
+        }
+    }
+}
