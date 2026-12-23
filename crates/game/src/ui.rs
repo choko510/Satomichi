@@ -808,6 +808,11 @@ fn marker(
     }
 }
 
+/// 札の真ん中を置いてよい高さの範囲。左側では、上の仕事の表と、下の「上から見る」の枠を避ける。
+fn room(x: f32, height: f32) -> std::ops::Range<f32> {
+    if x < 600.0 { 400.0..height - 150.0 } else { 60.0..height - 110.0 }
+}
+
 /// ほかの札と重ならない高さ。下、上の順に、近いところから探す。
 fn apart(p: Vec2, others: impl Iterator<Item = Vec2>, room: std::ops::Range<f32>) -> Vec2 {
     let near: Vec<Vec2> = others.filter(|o| (o.x - p.x).abs() < 268.0).collect();
@@ -846,7 +851,9 @@ fn flags(
         let v = cam.world_to_viewport(t, q.with_y(up)).ok()? * k / scale.0;
         let v = v.clamp(Vec2::new(150.0, 60.0), size / scale.0 - Vec2::new(150.0, 120.0));
         // 左上の仕事の表には重ねない
-        Some(if v.y < 470.0 { v.with_x(v.x.max(610.0)) } else { v })
+        let v = if v.y < 470.0 { v.with_x(v.x.max(610.0)) } else { v };
+        let free = room(v.x, size.y / scale.0);
+        Some(v.with_y(v.y.clamp(free.start, free.end)))
     };
     let pick = (0..m.jobs.len()).filter(|_| on).filter_map(|i| Some((at(i)?.distance(mid), i))).filter(|(d, _)| *d < 190.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|p| p.1);
     if local.pick != pick {
@@ -856,7 +863,7 @@ fn flags(
     let mut spots: Vec<Option<Vec2>> = Vec::new();
     for i in 0..m.jobs.len() {
         let p = if on { at(i) } else { None };
-        spots.push(p.map(|p| apart(p, spots.iter().flatten().copied(), 60.0..size.y / scale.0 - 110.0)));
+        spots.push(p.map(|p| apart(p, spots.iter().flatten().copied(), room(p.x, size.y / scale.0))));
     }
     for (f, mut n, mut v, mut c, kids) in &mut marks {
         let p = spots.get(f.0).copied().flatten();
@@ -1118,6 +1125,19 @@ mod tests {
             for _ in 0..3 {
                 let p = apart(Vec2::new(150.0, start), done.iter().copied(), 60.0..611.0);
                 assert!((60.0..=611.0).contains(&p.y) && done.iter().all(|o| (o.y - p.y).abs() >= 62.0), "{p} {done:?}");
+                done.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn labels_avoid_the_panels() {
+        // 左の表は高さ 356 まで、左下の枠は下から 108 の高さから始まる。札の高さは 52
+        for start in [420.0, 700.0, 930.0] {
+            let mut done: Vec<Vec2> = vec![];
+            for _ in 0..3 {
+                let p = apart(Vec2::new(150.0, start), done.iter().copied(), room(150.0, 1080.0));
+                assert!(p.y - 26.0 > 356.0 && p.y + 26.0 < 1080.0 - 108.0, "{p}");
                 done.push(p);
             }
         }

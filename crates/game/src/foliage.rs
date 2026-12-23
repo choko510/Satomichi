@@ -360,8 +360,11 @@ pub fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
     }
 }
 
-/// 草の段ごとの、タイルの大きさ（4m の何倍か）と、敷く範囲（m）。株が伸び縮みする距離は `foliage.wesl` の `reach` と合わせる。
+/// 草の段ごとの、タイルの大きさ（4m の何倍か）と、敷く範囲（m）。株が現れて消える距離は `foliage.wesl` の `reach` と合わせる。
 const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 8.8, 34.0), (2, 21.0, 78.0), (4, 48.0, 215.0)];
+
+/// 上から見るとき（地面から 45m より上）に、いちばん遠い段を敷く範囲（m）。地上では、遠くの草は寝て見えるので要らない
+const HIGH: f32 = 332.0;
 
 /// 葉を `every` 本に1本だけ残し、`wide` 倍に太らせた軽い株。遠くの草に使う。
 fn thin(m: &Mesh, every: usize, wide: f32) -> Mesh {
@@ -394,25 +397,73 @@ fn thin(m: &Mesh, every: usize, wide: f32) -> Mesh {
     out.mesh()
 }
 
-/// 草の敷物。`kinds` は（株、種類、間隔、大きさ）。`ring` は [`RINGS`] の番号。
+/// 敷物に生える草の種類。4つ並ぶ値は、近い段から順の値。
+struct Plant {
+    /// `foliage.wesl` の `place` が見分ける番号
+    class: u32,
+    /// 4m 四方あたりの株の数。遠い段の株は、近い段の株の一部で、同じ所に同じ高さで立つ
+    n: [usize; 4],
+    /// 葉を何本に1本残すか、残した葉を何倍に太らせるか、株を横へ何倍に広げるか
+    every: [usize; 4],
+    wide: [f32; 4],
+    spread: [f32; 4],
+    /// いちばん遠い段で葉の代わりに立てる、目を向いた1枚の絵：`textures::FOLIAGE` の番号、枠の高さと幅（m）。`tools/blender/trees.py` の CARDS と同じ
+    card: Option<(u32, f32, f32)>,
+}
+/// 並びは `prepare` で読む形と同じ：短い草、長い草、シダ、笹、すすき、野の花、若木
+const PLANTS: [Plant; 7] = [
+    Plant { class: 1, n: [100, 48, 24, 16], every: [1, 2, 4, 8], wide: [1.0, 1.35, 2.2, 3.8], spread: [1.0, 1.2, 1.5, 1.0], card: Some((23, 0.8, 2.4)) },
+    Plant { class: 1, n: [9, 9, 5, 0], every: [1, 2, 4, 6], wide: [1.0, 1.35, 2.2, 3.4], spread: [1.0, 1.0, 1.2, 1.6], card: None },
+    Plant { class: 2, n: [22, 14, 7, 0], every: [1, 1, 3, 6], wide: [1.0, 1.0, 1.7, 2.4], spread: [1.0, 1.05, 1.3, 1.0], card: None },
+    Plant { class: 3, n: [34, 18, 10, 4], every: [1, 1, 3, 6], wide: [1.0, 1.0, 1.8, 2.8], spread: [1.0, 1.15, 1.35, 1.8], card: None },
+    // 穂が白く目立つので、太らせすぎない
+    Plant { class: 5, n: [15, 15, 15, 15], every: [1, 1, 2, 3], wide: [1.0, 1.0, 1.35, 1.8], spread: [1.0; 4], card: Some((24, 2.0, 2.6)) },
+    Plant { class: 6, n: [48, 26, 8, 0], every: [1, 1, 2, 4], wide: [1.0, 1.0, 1.5, 2.0], spread: [1.0, 1.2, 1.4, 1.0], card: None },
+    Plant { class: 7, n: [9, 9, 6, 0], every: [1, 1, 2, 4], wide: [1.0, 1.0, 1.4, 2.0], spread: [1.0; 4], card: None },
+];
+
+/// 4m 四方の中の、`i` 番目の株の根元（m）。先頭から何本取っても、かたよらずに散らばる並び（R2列）。
+/// 1/16m 刻みにそろえ、どの段でも根元の位置が完全に同じ値になるようにする。
+fn sprout(kind: usize, i: usize) -> Vec2 {
+    let s = |c: i32| rnd(kind as i32, 9, c) as f64;
+    let at = |k: f64, c: i32| ((s(c) + k * (i + 1) as f64).fract() * 64.0).floor() as f32 / 16.0;
+    Vec2::new(at(0.754_877_666_246_692_8, 1), at(0.569_840_290_998_053_3, 2))
+}
+
+/// 草の敷物。`models` は [`PLANTS`] と同じ並びの株。`ring` は [`RINGS`] の番号。
 /// 株の根元は 4m 四方の中の位置で持ち、大きいタイルは置くときに横へ引き伸ばす。そのぶん、株の横幅は縮めておく。
-fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32) -> Mesh {
+fn carpet_mesh(models: &[&Mesh; PLANTS.len()], ring: usize) -> Mesh {
     let mut out = Merge::default();
-    let big = RINGS[ring].0 as f32;
-    for (k, (m, class, gap, scale)) in kinds.iter().enumerate() {
-        let gap = gap / big;
-        let n = (4.0 / gap).round() as i32;
-        for z in 0..n {
-            for x in 0..n {
-                let j = |c: i32| rnd(x * 7 + seed, z * 13 + c, k as i32);
-                let r = Vec2::new((x as f32 + j(1)) * gap, (z as f32 + j(2)) * gap).min(Vec2::splat(3.98));
-                let q = (r * 64.0).floor();
-                let root = q / 64.0;
-                let t = Transform::from_xyz(root.x, 0.0, root.y)
-                    .with_rotation(Quat::from_rotation_y(rnd(x, z, seed + 5) * std::f32::consts::TAU))
-                    .with_scale(Vec3::splat(scale * (0.85 + 0.3 * rnd(x, z, seed + 6))));
+    let tiles = RINGS[ring].0;
+    let big = tiles as f32;
+    for (k, (m, plant)) in models.iter().zip(&PLANTS).enumerate() {
+        let m = thin(m, plant.every[ring], plant.wide[ring]);
+        for i in 0..plant.n[ring] {
+            // 次の段にない株は、手前から少しずつ消えていく
+            let last = i >= plant.n.get(ring + 1).copied().unwrap_or(0);
+            let u = |c: i32| rnd(k as i32, i as i32, c);
+            let (yaw, tall) = (u(5) * std::f32::consts::TAU, 0.85 + 0.3 * u(6));
+            let wide = tall * plant.spread[ring];
+            for (tx, tz) in (0..tiles).flat_map(|z| (0..tiles).map(move |x| (x, z))) {
+                let root = (Vec2::new(tx as f32, tz as f32) * 4.0 + sprout(k, i)) / big;
+                let q = root * 64.0;
+                let t = Transform::from_xyz(root.x, 0.0, root.y).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::new(wide, tall, wide));
                 let from = out.pos.len();
-                out.add(m, t, |u, _| *u = [u[0] + 32.0 * *class as f32 + 256.0 * ring as f32, q.x * 256.0 + q.y]);
+                let code = 32 * plant.class + 256 * ring as u32 + 1024 * last as u32;
+                if let (3, Some((layer, h, w))) = (ring, plant.card) {
+                    // 4点とも根元に置き、foliage.wesl が目を向いた板に広げる
+                    let b = from as u32;
+                    for uv in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                        out.pos.push([root.x, 0.0, root.y]);
+                        out.nor.push([0.0, 1.0, 0.0]);
+                        out.uv.push(uv);
+                        out.uv1.push([(layer + code) as f32, q.x * 256.0 + q.y]);
+                        out.col.push([w * wide, h * tall, yaw, 0.0]);
+                    }
+                    out.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+                    continue;
+                }
+                out.add(&m, t, |u, _| *u = [u[0] + code as f32, q.x * 256.0 + q.y]);
                 for (p, n) in out.pos[from..].iter_mut().zip(&mut out.nor[from..]) {
                     *p = [root.x + (p[0] - root.x) / big, p[1], root.y + (p[2] - root.y) / big];
                     *n = [n[0] / big, n[1], n[2] / big];
@@ -482,19 +533,7 @@ fn prepare(
     else {
         return;
     };
-    let far = |m: &Mesh, k| thin(m, [1, 1, 4, 9][k], [1.0, 1.0, 2.4, 4.2][k]);
-    let carpets = [0, 1, 2, 3].map(|k| {
-        let [gr, gr2, fern, sasa, herb, young] = [&gr, &gr2, &fern, &sasa, &herb, &young].map(|m| far(m, k));
-        // 穂が白く目立つので、太らせすぎない
-        let tall = thin(&tall, [1, 1, 2, 4][k], [1.0, 1.0, 1.35, 1.9][k]);
-        let kinds: &[_] = match k {
-            0 => &[(&gr, 1, 0.42, 1.0), (&gr2, 1, 1.3, 1.0), (&fern, 2, 0.8, 1.0), (&sasa, 3, 0.62, 1.0), (&tall, 5, 1.0, 1.0), (&herb, 6, 0.5, 1.0), (&young, 7, 1.3, 1.0)],
-            1 => &[(&gr, 1, 0.8, 1.7), (&fern, 2, 1.0, 1.15), (&sasa, 3, 1.0, 1.4), (&tall, 5, 1.0, 1.0), (&herb, 6, 1.0, 1.6), (&young, 7, 1.3, 1.0)],
-            2 => &[(&gr, 1, 0.9, 1.7), (&fern, 2, 1.6, 1.6), (&sasa, 3, 1.4, 1.7), (&tall, 5, 1.0, 1.0), (&young, 7, 1.6, 1.0)],
-            _ => &[(&gr, 1, 1.45, 2.0), (&sasa, 3, 2.3, 2.0), (&tall, 5, 1.45, 1.15)],
-        };
-        carpet_mesh(kinds, k, 3 + k as i32)
-    });
+    let carpets = [0, 1, 2, 3].map(|k| carpet_mesh(&[&gr, &gr2, &fern, &sasa, &tall, &herb, &young], k));
     let rice_m = [0, 1, 2, 3].map(|k| rice_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k]), k));
     let mat = mats.add(LeafMat {
         base: StandardMaterial {
@@ -506,7 +545,7 @@ fn prepare(
             ..default()
         },
         extension: LeafExt {
-            wind: Vec4::new(0.8, 0.6, 0.35, 0.0),
+            wind: Vec4::new(0.8, 0.6, 0.35, RINGS[3].2),
             leaf_a: images.reserve_handle(),
             leaf_b: images.reserve_handle(),
             bark_a: ground.tex_a.clone(),
@@ -799,8 +838,8 @@ fn stream_trees(
     }
 }
 
-/// カメラのまわりに下草の敷物を敷く。近いほど細かい。どの段も、株が距離で少しずつ伸び縮みするので、境目は見えない。
-fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>) {
+/// カメラのまわりに下草の敷物を敷く。近いほど細かい。どの段でも同じ株が同じ所に立ち、数だけが違う。
+fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>, mut mats: ResMut<Assets<LeafMat>>) {
     let (Some(mut f), Some(eye), Some(sim)) = (forest, cams.iter().next(), sim) else { return };
     let eye = eye.translation;
     // 1m 動くごとに敷き直す。その分は、範囲を広げておく
@@ -811,8 +850,14 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
     f.laid = eye;
     let t = &sim.world.terrain;
     let max = t.size as i32 / 16;
+    // 高さに合わせて少しずつ広げる。株が消える距離も、同じ値をシェーダーへ渡してそろえる
+    let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));
+    if mats.get(&f.mat).is_some_and(|m| (m.extension.wind.w - far).abs() > 0.5) && let Some(mut m) = mats.get_mut(&f.mat) {
+        m.extension.wind.w = far;
+    }
     let mut want: BTreeSet<(usize, i32, i32, bool)> = BTreeSet::new();
     for (k, (big, lo, hi)) in RINGS.iter().enumerate() {
+        let hi = if k == 3 { &far } else { hi };
         let side = *big as f32 * 4.0;
         let (cx, cz, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 1);
         for (z, x) in (cz - r..=cz + r).flat_map(|z| (cx - r..=cx + r).map(move |x| (z, x))) {

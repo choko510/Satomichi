@@ -333,12 +333,22 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
         let toward = crate::sky::sun_direction(sky.hour);
         let sunny = |d: Vec3| {
             let hidden = |from: Vec3, d: Vec3, far: f32| {
-                let mut s = 1.5;
-                while s < far {
+                let under = |s: f32| {
                     let p = from + d * s;
-                    if sim.surface(p.x, p.z) > p.y {
-                        return Some(p);
+                    sim.surface(p.x, p.z) > p.y
+                };
+                let (mut last, mut s) = (0.0, 1.5);
+                while s < far {
+                    if under(s) {
+                        // 歩幅の分だけ地面に潜っている。潜ったままだと、見下ろしたとき日なたを日陰と取り違え、画面が白くなる。
+                        // 真上へ戻すと、崖では上の日なたへ飛ぶので、視線に沿って地表を探す
+                        for _ in 0..7 {
+                            let m = (last + s) / 2.0;
+                            if under(m) { s = m } else { last = m }
+                        }
+                        return Some(from + d * last);
                     }
+                    last = s;
                     s *= 1.13;
                 }
                 None
@@ -361,7 +371,7 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             };
             for (p, w, add) in [(eye.lerp(end, 0.4), 0.6, 0.0), (end, 1.0, direct)] {
                 let l = cave.sample(p);
-                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w <= 0.98 { 1.0 } else if lit { 2.2 } else { 1.15 };
+                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w <= 0.98 { 1.0 } else if lit { 1.9 } else { 1.0 };
                 want += (lux.max(0.1) / 2.5).log2() * w;
                 n += w;
             }

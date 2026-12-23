@@ -39,13 +39,14 @@ pub const SCANS: [&str; 10] = [
     "namaqualand_boulder_03", "namaqualand_boulder_04", "namaqualand_boulder_06", "rock_moss_set_01", "rock_moss_set_02",
 ];
 /// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
-pub const FOLIAGE: [&str; 23] = [
+pub const FOLIAGE: [&str; 25] = [
     "cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades", "maple", "pine",
     "bamboo", "herb", "susuki", "imp_cedar_old", "imp_hinoki", "imp_konara", "imp_maple", "imp_pine", "imp_bamboo", "imp_shii", "imp_bush",
+    "imp_meadow", "imp_susuki",
 ];
 const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
-const VERSION: u32 = 9;
+const VERSION: u32 = 12;
 
 /// 素材のフォルダ。配布したものは実行ファイルの隣、開発中はその親をたどった先（リポジトリ）にある。
 pub fn find_assets() -> Option<PathBuf> {
@@ -66,7 +67,7 @@ pub fn load_or_bake() -> [Vec<u8>; 2] {
     cached("ground", SIZE, &LAYERS, bake_layer)
 }
 
-/// 変換済みの枝葉。0 = 色と透明、1 = 法線。
+/// 変換済みの枝葉。0 = 色と透明、1 = 法線（遠くの木は、光の当たり方）。
 pub fn load_foliage() -> [Vec<u8>; 2] {
     cached("foliage", FOLIAGE_SIZE, &FOLIAGE, bake_foliage)
 }
@@ -181,7 +182,30 @@ fn bake_scan(name: &str) -> [Vec<u8>; 2] {
     [compress(a, SIZE, true, false), compress(b, SIZE, false, false)]
 }
 
+/// 遠くの木の絵。色には空からの光の届き方を掛けておき、もう1枚に、右、左、上、手前から日が当たったときの明るさを入れる。
+/// 日の明るさは空の明るさで割って持つ。色と掛けると、もとの明るさに戻る。`foliage.wesl` の `far_tree_light` と合わせる。
+fn bake_far_tree(name: &str) -> [Vec<u8>; 2] {
+    const SCALE: f32 = 0.25;
+    let dir = asset_dir().join("foliage");
+    let load = |f: String| image::open(dir.join(&f)).unwrap_or_else(|e| panic!("素材を読めません {f}: {e}")).to_rgba8();
+    let (c, l) = (load(format!("{name}_color.png")), load(format!("{name}_light.jpg")));
+    let lin = |p: u8| (p as f32 / 255.0).powf(2.2);
+    // 撮った絵には、葉から葉へはね返る光が入っていない。暗い所ほど多く足して、枝の奥が真っ黒にならないようにする
+    let sky_at = |x: u32, y: u32| (lin(l.get_pixel(x, y + FOLIAGE_SIZE as u32)[2]) + 0.06).powf(0.75);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (x, y, p) in c.enumerate_pixels() {
+        let (side, front) = (l.get_pixel(x, y), l.get_pixel(x, y + FOLIAGE_SIZE as u32));
+        let sky = sky_at(x, y);
+        a.push([lin(p[0]) * sky, lin(p[1]) * sky, lin(p[2]) * sky, p[3] as f32 / 255.0]);
+        b.push([side[0], side[1], side[2], front[0]].map(|v| ((lin(v) + 0.02).powf(0.85) / sky * SCALE).min(1.0)));
+    }
+    [compress(a, FOLIAGE_SIZE, true, true), compress(b, FOLIAGE_SIZE, true, false)]
+}
+
 fn bake_foliage(name: &str) -> [Vec<u8>; 2] {
+    if name.starts_with("imp_") {
+        return bake_far_tree(name);
+    }
     let dir = asset_dir().join("foliage");
     let load = |f: String| image::open(dir.join(&f)).unwrap_or_else(|e| panic!("素材を読めません {f}: {e}")).to_rgba8();
     let (c, n) = (load(format!("{name}_color.png")), load(format!("{name}_normal.jpg")));

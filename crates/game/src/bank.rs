@@ -456,7 +456,8 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
             }
             for (kind, at) in &weeds {
                 let (mesh, mat) = &b.weeds[*kind % 4];
-                for (k, r) in two(FINE - 8.0).into_iter().enumerate() {
+                // 現れる距離を株ごとにずらす。同じ距離でそろって出ると、近づいたときに目に付く
+                for (k, r) in two(FINE - 8.0 - 22.0 * crate::foliage::rnd((at.translation.x * 16.0) as i32, (at.translation.z * 16.0) as i32, 7)).into_iter().enumerate() {
                     p.fine.push(commands.spawn((Mesh3d(mesh[k].clone()), MeshMaterial3d(mat.clone()), *at, r, NotShadowCaster)).id());
                 }
             }

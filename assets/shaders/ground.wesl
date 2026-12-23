@@ -408,6 +408,28 @@ fn relief(p: vec3<f32>, n: vec3<f32>, h: f32) -> vec3<f32> {
     return -(r1 * dpdx(h) + r2 * dpdy(h)) * sign(det) / max(abs(det), 1e-9);
 }
 
+// 遠くの草むらの細かさ。縮めた絵では葉がならされて、塗ったように見えるので、画面の2〜5画素の大きさの明暗を地面に固定して足す。
+// 大きさは距離に合わせて2倍ずつ変え、間はなめらかにつなぐ。px は1画素の幅（m）
+fn tufts(p: vec2<f32>, px: f32) -> f32 {
+    let l = log2(0.3 / max(px, 1e-4));
+    let k = exp2(floor(l));
+    return mix(vnoise2(p * k), vnoise2(p * k * 2.0), fract(l)) * 0.65 + mix(vnoise2(p * k * 0.37 + 7.0), vnoise2(p * k * 0.74 + 7.0), fract(l)) * 0.35;
+}
+
+// すすきなど丈の高い草の割合。foliage.wesl の place がすすきを生やす所と同じ式で決めるので、降りて近づくと、同じ所に同じ草がある
+fn tall_grass(p: vec2<f32>) -> f32 { return smoothstep(0.56, 0.7, fbm2(p * 0.075 + 40.0)); }
+
+// 草地のゆるやかな起伏（m）。角のある形にすると、岩や苔のこぶに見える
+fn swell(p: vec2<f32>) -> f32 { return vnoise2(p * 0.42 + 21.0) * 0.3 + vnoise2(vec2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 0.95) * 0.12; }
+
+// 葉の流れ。風になびいた向きへ細長く伸びた、細かい明暗。大きさは画面の画素に合わせる
+fn blades(p: vec2<f32>, px: f32) -> f32 {
+    let turn = (vnoise2(p * 0.045 + 9.0) + vnoise2(p * 0.16 + 31.0) * 0.5) * 4.2;
+    let d = vec2(cos(turn), sin(turn));
+    let q = vec2(dot(p, d) * 0.3, dot(p, vec2(-d.y, d.x)));
+    return tufts(q, px * 0.75);
+}
+
 // 素材の混ぜ方。2枚までの画像を、`k` の割合で混ぜる。
 struct Lay { id: u32, scale: f32, sat: f32, tint: vec3<f32> }
 struct Recipe { a: Lay, b: Lay, k: f32, sharp: f32 }
@@ -977,7 +999,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if (part[j] < select(0.02, 0.3, j > 0 && t.dist > 150.0)) { continue; }
         let r = recipe(kinds[j], p, st, loose);
         // 遠くでは2枚を混ぜても見分けがつかないので、多いほうだけを貼る
-        let single = t.dist > 90.0;
+        // 草地と林の地面だけは混ぜる。片方だけにすると、上から見たとき、縁のくっきりしたしみになる
+        let single = t.dist > 90.0 && kinds[j] > 1u;
         var one: Surface;
         for (var i = 0; i < 2; i++) {
             if (i == 1 && (r.k < 0.02 || single)) { break; }
@@ -1016,6 +1039,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 }
     }
 
+    // 葉の1本ずつが見えない距離：葉の流れと、草の種類のまとまり、ゆるやかな起伏を描く
+    var relief = vec3(0.0);
+    var shade = 1.0;
+    let away = smoothstep(35.0, 100.0, t.dist) * f32(is_top > 0.5 && kinds[0] <= 1u) * (1.0 - smoothstep(0.25, 0.5, max(firm, fresh)));
+    if (away > 0.0) {
+        let k = blades(p.xz, max(length(t.dx), length(t.dy)));
+        let mottle = fbm2(p.xz * 0.21 + 60.0);
+        var c = s.color * mix(0.72, 1.28, smoothstep(0.25, 0.75, k)) * mix(vec3(0.8, 0.9, 0.86), vec3(1.2, 1.1, 0.96), smoothstep(0.3, 0.7, mottle));
+        if (kinds[0] == 1u) {
+            let h = swell(p.xz);
+            relief = vec3(h - swell(p.xz + vec2(0.5, 0.0)), 0.0, h - swell(p.xz + vec2(0.0, 0.5))) * 2.0;
+            // 丈の高い草は葉先が枯れて明るい。太陽と反対の側には、やわらかい影が落ちる
+            let tall = tall_grass(p.xz);
+            c *= mix(vec3(1.0), vec3(1.22, 1.08, 0.88), tall * 0.7);
+            shade = 1.0 - 0.45 * saturate(tall_grass(p.xz + normalize(t.l.xz + vec2(1e-5)) * 1.6) - tall);
+        } else {
+            // 林の地面には、下草と低い木が茂る。土の色がそのまま見えると、山に茶色い穴があいて見える
+            c = mix(c, vec3(0.032, 0.05, 0.016) * mix(0.45, 1.6, k), 0.75 * smoothstep(0.35, 0.6, mottle));
+        }
+        s.color = mix(s.color, c, away);
+    }
+
     // 舗装の上の線
     let road = select(in_pave(kinds, part), 1.0, kinds[0] == 7u || kinds[0] == 10u);
     if (road > 0.5 && t.dist < 260.0) {
@@ -1036,7 +1081,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // 細かな凹凸を遠くで消し、ちらつきを防ぐ
     let detail = 1.0 - smoothstep(60.0, 220.0, t.dist) * 0.7;
-    let n0 = normalize(geo + (s.normal - geo * dot(s.normal, geo)) * 1.25 * detail);
+    let n0 = normalize(geo + (s.normal - geo * dot(s.normal, geo)) * 1.25 * detail + relief * away);
 
     // 水たまり：踏まれた土や砂利の、わずかに低い所
     var pool = 0.0;
@@ -1068,7 +1113,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size, outside);
     let ao = mix(min(s.ao, mix(0.45, 1.0, s.height)), 1.0, pool);
     // 日光は粒の影でさえぎられる。まわりの空の光は残るので、真っ暗にはしない
-    let sunny = 1.0 - 0.62 * (1.0 - s.sun) * light.a * t.deep;
+    let sunny = (1.0 - 0.62 * (1.0 - s.sun) * light.a * t.deep) * mix(1.0, shade, away);
     // 坑内では向きのある空の光をやめ、坑口から回り込む光（無彩色）に置き換える
     let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
     pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * (1.0 - cave);
@@ -1140,8 +1185,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let id = floor(f);
     let q = abs(fract(f) - 0.5);
     let ridge = smoothstep(0.455, 0.485, max(q.x, q.y));
-    var field = mix(vec3(0.1, 0.13, 0.03), vec3(0.2, 0.18, 0.06), hash21(id));
-    field = mix(field, vec3(0.07, 0.075, 0.035), ridge) * mix(0.8, 1.15, fbm2(p.xz * 0.2));
+    // 穂の実り具合は、田ごとにちがう。植えた条の向きに、細い筋が通る
+    let ripe = hash21(id);
+    var field = mix(vec3(0.05, 0.082, 0.018), vec3(0.135, 0.108, 0.032), smoothstep(0.25, 0.8, ripe));
+    let px = max(length(dpdx(p)), length(dpdy(p))) * exp2(view.mip_bias);
+    let row = tufts(p.xz * vec2(0.3, 1.0), px);
+    field *= mix(0.62, 1.32, smoothstep(0.2, 0.8, row)) * mix(0.8, 1.15, fbm2(p.xz * 0.09 + ripe * 50.0));
+    // 畔には青い草が茂る
+    field = mix(field, vec3(0.05, 0.068, 0.02) * mix(0.6, 1.4, tufts(p.xz, px)), ridge);
     let k = smoothstep(0.35, 0.65, in.color.r + (big - 0.5) * 0.5);
 
     var pbr = pbr_input_from_standard_material(in, is_front);

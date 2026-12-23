@@ -3,8 +3,8 @@
 src = open(__file__.replace("trees.py", "foliage.py"), encoding="utf8").read()
 _n = __name__; __name__ = "lib"; __file__ = __file__.replace("trees.py", "foliage.py"); exec(compile(src, __file__, "exec")); __name__ = _n
 LAYER = dict(cedar_a=0, cedar_b=1, broad_a=2, broad_b=3, bush=4, imp_cedar=5, imp_cedar_tall=6, imp_broad=7, fern=8, blades=9, maple=10, pine=11, bamboo=12, herb=13, susuki=14,
-             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, imp_shii=21, imp_bush=22)
-LEAF = ("cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "maple", "pine", "bamboo")
+             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, imp_shii=21, imp_bush=22, imp_meadow=23, imp_susuki=24)
+LEAF = ("cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "maple", "pine", "bamboo", "blades", "susuki")
 PINE, BAMBOO, GREY, CEDAR = 28, 29, 30, 31  # 幹の種類
 
 class Tree:
@@ -186,6 +186,14 @@ def grass(seed, n, h, w, spread, lean):
         T.spray((math.cos(a) * r, math.sin(a) * r, -0.03), (math.cos(b) * math.cos(el), math.sin(b) * math.cos(el), math.sin(el)), L, w * rnd.uniform(0.7, 1.2), LAYER["blades"], None, rnd.uniform(0.1, 0.45), 2, rnd.uniform(-0.5, 0.5), (0.35, 1.0), u0=0.58, u1=0.92, soft=soft, wind=wind)
     return T
 
+def meadow(seed):
+    """遠くから見る草むら。葉の1本ずつではなく、ひとかたまり（幅2mほど）で撮る。真ん中ほど丈が高い。"""
+    rnd.seed(seed); T = Tree(); soft = lambda p: Vector((p.x * 0.3, p.y * 0.3, 1)).normalized()
+    for i in range(420):
+        a = rnd.uniform(0, math.tau); r = 0.85 * math.sqrt(rnd.random()); b = rnd.uniform(0, math.tau); el = math.pi / 2 - rnd.uniform(0.1, 0.75); L = rnd.uniform(0.3, 0.7) * (1.1 - 0.55 * (r / 0.85) ** 2)
+        T.spray((math.cos(a) * r, math.sin(a) * r, -0.02), (math.cos(b) * math.cos(el), math.sin(b) * math.cos(el), math.sin(el)), L, rnd.uniform(0.03, 0.05), LAYER["blades"], None, rnd.uniform(0.15, 0.5), 3, rnd.uniform(-0.5, 0.5), (0.35, 1.0), u0=0.58, u1=0.92, soft=soft)
+    return T
+
 def sasa(seed):
     """笹。細い茎の先に、大きな葉が手のひら状に付く。"""
     rnd.seed(seed); T = Tree(); soft = lambda p: Vector((p.x * 0.3, p.y * 0.3, 1)).normalized(); wind = lambda q: q.z * 0.35
@@ -212,29 +220,65 @@ def tex_nodes(kind):
         if col is None: col, al = v.outputs[0], a.outputs[0]
         else:
             s = N.new("ShaderNodeVectorMath"); K.new(col, s.inputs[0]); K.new(v.outputs[0], s.inputs[1]); col = s.outputs[0]; q = N.new("ShaderNodeMath"); K.new(al, q.inputs[0]); K.new(a.outputs[0], q.inputs[1]); al = q.outputs[0]
+    # すすきの穂は、日に焼けた薄茶（foliage.wesl と同じ倍率）
+    xy = N.new("ShaderNodeSeparateXYZ"); K.new(uv.outputs[0], xy.inputs[0]); pl = N.new("ShaderNodeMath"); pl.operation = "GREATER_THAN"; pl.inputs[1].default_value = 0.49; K.new(xy.outputs[0], pl.inputs[0])
+    cs = N.new("ShaderNodeMath"); cs.operation = "COMPARE"; cs.inputs[1].default_value = LAYER["susuki"]; cs.inputs[2].default_value = 0.3; K.new(sp.outputs[0], cs.inputs[0]); ps = N.new("ShaderNodeMath"); ps.operation = "MULTIPLY"; K.new(pl.outputs[0], ps.inputs[0]); K.new(cs.outputs[0], ps.inputs[1])
+    mc = N.new("ShaderNodeMix"); mc.data_type = "VECTOR"; K.new(ps.outputs[0], mc.inputs[0]); mc.inputs[4].default_value = (1, 1, 1); mc.inputs[5].default_value = (0.62, 0.52, 0.38); mv = N.new("ShaderNodeVectorMath"); mv.operation = "MULTIPLY"; K.new(col, mv.inputs[0]); K.new(mc.outputs[1], mv.inputs[1]); col = mv.outputs[0]
     # 幹
     b = N.new("ShaderNodeVectorMath"); b.operation = "SCALE"; b.inputs[0].default_value = (0.05, 0.04, 0.032); K.new(sp.outputs[1], b.inputs[3]); s = N.new("ShaderNodeVectorMath"); K.new(col, s.inputs[0]); K.new(b.outputs[0], s.inputs[1]); col = s.outputs[0]
     q = N.new("ShaderNodeMath"); K.new(al, q.inputs[0]); K.new(sp.outputs[1], q.inputs[1]); g = N.new("ShaderNodeMath"); g.operation = "GREATER_THAN"; g.inputs[1].default_value = 0.4; K.new(q.outputs[0], g.inputs[0]); K.new(g.outputs[0], mx.inputs[0])
-    if kind == "color":
-        vc = N.new("ShaderNodeVertexColor"); vc.layer_name = "Color"; sc = N.new("ShaderNodeSeparateColor"); K.new(vc.outputs[0], sc.inputs[0]); w = N.new("ShaderNodeVectorMath"); w.operation = "SCALE"; K.new(col, w.inputs[0]); K.new(sc.outputs[0], w.inputs[3]); K.new(w.outputs[0], em.inputs[0])
+    if kind == "color": K.new(col, em.inputs[0])
+    elif kind == "light":
+        # 白い葉。当たった光の 0.32 は裏へ透ける（foliage.wesl の葉と同じ割合）。幹は透けない
+        d = N.new("ShaderNodeBsdfDiffuse"); d.inputs[0].default_value = (1, 1, 1, 1); q = N.new("ShaderNodeBsdfTranslucent"); q.inputs[0].default_value = (1, 1, 1, 1)
+        h = N.new("ShaderNodeMath"); h.operation = "MULTIPLY_ADD"; h.inputs[1].default_value = -0.32; h.inputs[2].default_value = 0.32; K.new(sp.outputs[1], h.inputs[0]); m2 = N.new("ShaderNodeMixShader"); K.new(h.outputs[0], m2.inputs[0]); K.new(d.outputs[0], m2.inputs[1]); K.new(q.outputs[0], m2.inputs[2])
+        for l in list(mx.inputs[2].links): K.remove(l)
+        K.new(m2.outputs[0], mx.inputs[2])
     else:
         ge = N.new("ShaderNodeNewGeometry"); t = N.new("ShaderNodeVectorTransform"); t.vector_type = "NORMAL"; t.convert_from = "WORLD"; t.convert_to = "CAMERA"; k = N.new("ShaderNodeVectorMath"); k.operation = "MULTIPLY_ADD"; k.inputs[1].default_value = (0.5, 0.5, -0.5); k.inputs[2].default_value = (0.5, 0.5, 0.5)
         bf = N.new("ShaderNodeMath"); bf.operation = "MULTIPLY_ADD"; bf.inputs[1].default_value = -2; bf.inputs[2].default_value = 1; K.new(ge.outputs["Backfacing"], bf.inputs[0]); fl = N.new("ShaderNodeVectorMath"); fl.operation = "SCALE"; K.new(ge.outputs["Normal"], fl.inputs[0]); K.new(bf.outputs[0], fl.inputs[3]); K.new(fl.outputs[0], t.inputs[0]); K.new(t.outputs[0], k.inputs[0]); K.new(k.outputs[0], em.inputs[0])
     return m
+
+VIEWS = [(e, a) for e in range(4) for a in range(4)]
+def aim(cam, r, H, W, e, a):
+    """カメラを、見下ろす角度 e 段目、横 a 番目の向きに置く。"""
+    el, az = math.radians(e * 26), a * math.pi / 2; size = (W, H * math.cos(el) + W * math.sin(el)); z = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el))); x = Vector((0, 0, 1)).cross(z).normalized(); y = z.cross(x)
+    cam.data.ortho_scale = max(size); cam.matrix_world = Matrix.Translation(Vector((0, 0, H / 2)) + z * 50) @ Matrix((x, y, z)).transposed().to_4x4()
+    r.resolution_x = max(4, round(512 * size[0] / max(size))); r.resolution_y = max(4, round(512 * size[1] / max(size))); return True
+
+def shoot_light(sc, o, name, H, W, cam):
+    """光の当たり方を、葉どうしの影ごと撮る。太陽はカメラに付いて回る5つ（右、左、上、手前、奥）と、空からの一様な光。
+    赤、緑、青は互いに混ざらないので、1回に3つずつ撮る。絵は明るさの平方根。"""
+    r = sc.render; r.engine = "CYCLES"; c = sc.cycles; c.samples = 40; c.use_denoising = False; c.max_bounces = 0; c.transparent_max_bounces = 48; r.use_persistent_data = True
+    p = bpy.context.preferences.addons["cycles"].preferences
+    for kind in ("OPTIX", "CUDA"):
+        try: p.compute_device_type = kind; p.get_devices(); c.device = "GPU"; break
+        except TypeError: pass
+    for d in p.devices: d.use = d.type != "CPU"
+    o.data.materials.clear(); o.data.materials.append(tex_nodes("light")); sc.view_settings.view_transform = "Standard"
+    w = bpy.data.worlds.new("sky"); sc.world = w; w.use_nodes = True; N, K = w.node_tree.nodes, w.node_tree.links; N.clear()
+    ow = N.new("ShaderNodeOutputWorld"); bg = N.new("ShaderNodeBackground"); g = N.new("ShaderNodeNewGeometry"); s = N.new("ShaderNodeSeparateXYZ"); K.new(g.outputs["Incoming"], s.inputs[0])
+    k = N.new("ShaderNodeMapRange"); k.inputs[1].default_value = 0.1; k.inputs[2].default_value = -0.1; k.inputs[3].default_value = 0.2; k.inputs[4].default_value = 1.0; K.new(s.outputs[2], k.inputs[0]); K.new(k.outputs[0], bg.inputs[1]); K.new(bg.outputs[0], ow.inputs[0])
+    def sun(d, col):
+        l = bpy.data.lights.new("s", "SUN"); l.energy = math.pi; l.color = col; l.angle = math.radians(14); q = bpy.data.objects.new("s", l); sc.collection.objects.link(q); q.parent = cam; q.rotation_euler = Vector(d).to_track_quat("Z", "Y").to_euler(); return q
+    R, G, B = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+    for part, suns, sky in (("light", (((1, 0, 0), R), ((-1, 0, 0), G), ((0, 1, 0), B)), (0, 0, 0, 1)), ("light2", (((0, 0, 1), R), ((0, 0, -1), G)), (0, 0, 1, 1))):
+        ls = [sun(d, col) for d, col in suns]; bg.inputs[0].default_value = sky
+        for e, a in VIEWS: aim(cam, r, H, W, e, a); r.filepath = os.path.join(DST, "views", f"{name}_{e}{a}_{part}.png"); bpy.ops.render.render(write_still=True)
+        for l in ls: bpy.data.objects.remove(l)
+    sc.world = None; sc.view_settings.view_transform = "Raw"
 
 def shoot_views(sc, o, name, H, W):
     """遠くの木の絵。横4方向 × 見下ろす角度4段（0、26、52、78度）を、平行投影で撮る。並べて1枚にするのは pack_foliage.py。
     枠は、横が W、縦が H cos + W sin。foliage.wesl の stand() と同じ式で、同じ大きさの板に貼る。"""
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam); sc.camera = cam; cam.data.type = "ORTHO"; cam.data.clip_end = 200
     r = sc.render; ids = [e.identifier for e in r.bl_rna.properties["engine"].enum_items]; r.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in ids else "BLENDER_EEVEE_NEXT"
-    r.film_transparent = True; r.image_settings.file_format = "PNG"; r.image_settings.color_mode = "RGBA"; r.image_settings.color_depth = "8"; sc.view_settings.view_transform = "Raw"; sc.eevee.taa_render_samples = 16
-    for kind in ("color", "normal"):
+    fast = r.engine; r.film_transparent = True; r.image_settings.file_format = "PNG"; r.image_settings.color_mode = "RGBA"; r.image_settings.color_depth = "8"; sc.view_settings.view_transform = "Raw"; sc.eevee.taa_render_samples = 16
+    for kind in KINDS:
+        r.engine = fast
+        if kind == "light": shoot_light(sc, o, name, H, W, cam); continue
         o.data.materials.clear(); o.data.materials.append(tex_nodes(kind))
-        for e in range(4):
-            for a in range(4):
-                el, az = math.radians(e * 26), a * math.pi / 2; size = (W, H * math.cos(el) + W * math.sin(el)); z = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el))); x = Vector((0, 0, 1)).cross(z).normalized(); y = z.cross(x)
-                cam.data.ortho_scale = max(size); cam.matrix_world = Matrix.Translation(Vector((0, 0, H / 2)) + z * 50) @ Matrix((x, y, z)).transposed().to_4x4()
-                r.resolution_x = max(4, round(512 * size[0] / max(size))); r.resolution_y = max(4, round(512 * size[1] / max(size))); r.filepath = os.path.join(DST, "views", f"{name}_{e}{a}_{kind}.png"); bpy.ops.render.render(write_still=True)
+        for e, a in VIEWS: r.filepath = aim(cam, r, H, W, e, a) and os.path.join(DST, "views", f"{name}_{e}{a}_{kind}.png"); bpy.ops.render.render(write_still=True)
     bpy.data.objects.remove(cam)
 
 # 名前: (作り方, 高さ, 絵の枠の幅)
@@ -244,9 +288,12 @@ TREES = {
     "broad": (lambda l: broad(5, 10.0, l), 10.8, 10.4), "konara": (lambda l: broad(12, 10.0, l, ("broad_b", "broad_b"), 0.29, 0.34, 0.35, 14, 0.12, 0.64), 11.0, 8.8),
     "maple": (lambda l: broad(23, 10.0, l, ("maple", "maple"), 0.42, 0.24, 0.26, 17, 0.13, 0.54), 9.4, 12.0), "shii": (lambda l: broad(41, 10.0, l, ("broad_a", "bush"), 0.4, 0.2, 0.42, 24, 0.13, 0.52), 10.8, 11.4),
     "pine": (lambda l: pine_tree(33, 10.0, l), 10.6, 9.0), "bamboo": (lambda l: bamboo_clump(27, 10.0, l), 10.4, 9.8), "bush": (lambda l: bush(4, 1.7, l), 2.2, 3.0)}
+KINDS = [a for a in ARGS if a in ("color", "light")] or ["color", "light"]; ARGS = [a for a in ARGS if a not in ("color", "light")]
+# 草むら：絵だけを使う
+CARDS = {"meadow": (lambda l: meadow(61), 0.8, 2.4), "susuki": (lambda l: susuki_clump(55), 2.0, 2.6)}
 only = [a for a in ARGS if a != "mesh"]; mesh = "mesh" in ARGS or not ARGS  # mesh だけを渡すと、絵は描かずに立体だけ作る
 # 1. 遠景用の絵
-for name, (f, H, W) in TREES.items():
+for name, (f, H, W) in {**TREES, **CARDS}.items():
     if ARGS and name not in only: continue
     os.makedirs(os.path.join(DST, "views"), exist_ok=True)
     sc = scene("imp"); Tree.rough = 0.6; T = f(-1 if name in ("broad", "konara", "maple", "shii") else 0); r = sorted(math.hypot(v[0], v[1]) for v in T.v); print(name, "半径", round(r[-1], 2), "高さ", round(max(v[2] for v in T.v), 2))

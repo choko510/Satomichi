@@ -164,6 +164,12 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         for n in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
             s.extend([Shot(n), Wait(6.0)]);
         }
+    } else if what == "above" {
+        // 上から見る画面。斜め、真下、画面の端へ寄った札（重なりと、明るさの変わり方を見る）
+        s = vec![Wait(2.0)];
+        for (n, at, to) in [("a", [120.0, 120.0, 800.0], [135.0, 0.0, 690.0]), ("b", [125.0, 150.0, 700.0], [125.5, 0.0, 699.0]), ("c", [140.0, 150.0, 640.0], [139.0, 0.0, 641.0]), ("d", [100.0, 90.0, 560.0], [0.0, 40.0, 500.0])] {
+            s.extend([Eye(Vec3::from(at), Vec3::from(to)), Wait(5.0), Shot(n), Wait(0.5)]);
+        }
     } else if what == "hands" {
         // 手持ちの道具を一通り使う。壁を掘り、吹き付け、灯りを置き、夜にする
         let wall = start + line * 52.0 + line.cross(Vec3::Y) * 6.0 + Vec3::Y * 1.2;
