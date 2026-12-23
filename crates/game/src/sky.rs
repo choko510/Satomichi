@@ -16,6 +16,7 @@ use bevy::{
     prelude::*,
     render::{
         extract_resource::{ExtractResource, ExtractResourcePlugin},
+        render_resource::PipelineCache,
         view::{Msaa, NoIndirectDrawing},
     },
 };
@@ -99,15 +100,16 @@ impl ProbeKey {
 }
 
 /// 空の映り込みの画像は、もとが変わったときだけ、多くても4コマに1回作り直す。作ると1コマで約0.7msかかる。
-fn rest_probe(mut commands: Commands, key: Res<ProbeKey>, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>, mut made: Local<(u32, ProbeKey, u8)>) {
+fn rest_probe(mut commands: Commands, key: Res<ProbeKey>, pipes: Res<PipelineCache>, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>, mut made: Local<(u32, ProbeKey, u8)>) {
     *n = n.wrapping_add(1);
     let since = n.wrapping_sub(made.0);
-    if !key.near(&made.1) {
-        // もとになる空の表は遅れて新しくなるので、変わったあとも何回か作り直す
+    if !key.near(&made.1) || pipes.waiting_pipelines().next().is_some() {
+        // もとになる空の表は遅れて新しくなるので、変わったあとも何回か作り直す。
+        // シェーダーの準備が終わる前に作ると真っ黒になるので、待ちがあるあいだも続ける
         (made.1, made.2) = (*key, 4);
     }
     // 始めのうちは、絵の準備を待って毎回作る。その後も、念のため時々作り直す
-    if *n <= 300 || since >= 240 || since >= 4 && made.2 > 0 {
+    if *n <= 300 || since >= 60 || since >= 4 && made.2 > 0 {
         made.0 = *n;
         made.2 = made.2.saturating_sub(1);
         return;
