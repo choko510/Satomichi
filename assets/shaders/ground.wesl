@@ -292,21 +292,34 @@ fn sample_layer(layer: u32, t: Tri, scale: f32) -> Surface {
     var rao = vec2(0.0);
     var n = vec3(0.0);
     var sun = 0.0;
+    var all = 0.0;
     let k = 1.0 / scale;
     let depth = DEPTH[layer] * k * t.deep;
+    // 目と太陽の向きを、斜面そのものに沿わせる。貼る向きを基準にすると、斜めの面を横から見たときに絵が流れる。
+    // 角度が浅いと、ずれが大きくなりすぎるので止める
+    let vn = dot(t.v, t.n);
+    let ln = dot(t.l, t.n);
+    let vt = (t.v - t.n * vn) / max(vn, 0.42);
+    let lt = (t.l - t.n * ln) / max(ln, 0.2);
     // 3方向から貼る。1つの処理を回すのは、描く準備（シェーダーの組み立て）を軽くするため
     for (var ax = 0; ax < 3; ax++) {
-        let w = t.w[ax];
-        if (w <= 0.01) { continue; }
+        // わずかしか見えない向きは読まず、残りで割り戻す。割合から引いておくので、境目に段は出ない
+        let w = max(t.w[ax] - 0.07, 0.0);
+        if (w <= 0.0) { continue; }
+        all += w;
         let q = tap(layer, side_uv(ax, t.p) * k, side_uv(ax, t.dx) * k, side_uv(ax, t.dy) * k,
-            // 見下ろす角度が浅いと、ずれが大きくなりすぎるので止める
-            side_uv(ax, t.v) / max(abs(t.v[ax]), 0.22), side_uv(ax, t.l) / max(abs(t.l[ax]), 0.2), select(0.0, depth, w > 0.35), t.jit);
+            side_uv(ax, vt), side_uv(ax, lt), select(0.0, depth, w > 0.35), t.jit);
         a += q.a * w;
         rao += q.b.ba * w;
         sun += q.sun * w;
         let d = q.b.rg * 2.0 - 1.0;
         n += select(select(vec3(d.x, d.y, 0.0), vec3(d.x, 0.0, -d.y), ax == 1), vec3(0.0, d.y, d.x), ax == 0) * w;
     }
+    all = 1.0 / all;
+    a *= all;
+    rao *= all;
+    sun *= all;
+    n *= all;
     s.color = a.rgb;
     s.height = a.a;
     s.rough = rao.x;
@@ -348,7 +361,7 @@ struct Strata { rock: u32, tone: f32, seam: f32 }
 fn strata(p: vec3<f32>) -> Strata {
     let w = warp_at(p.xz);
     // 境目は、割れ方に沿ってでこぼこにずれる
-    let rough = (vnoise3(p * vec3(0.45, 0.9, 0.45)) - 0.5) * 0.5 + (vnoise3(p * 1.9) - 0.5) * 0.24;
+    let rough = (vnoise3(p * vec3(0.45, 0.9, 0.45)) - 0.5) * 0.5 + (vnoise3(p * 1.9) - 0.5) * 0.24 + (vnoise3(p * 6.0) - 0.5) * 0.13 * f32(distance(p, view.world_position.xyz) < 40.0);
     let fx = P.fault.x + p.z * P.fault.y + p.y * P.fault.z + w * 0.5;
     let h = (p.y + p.x * P.strata.x + p.z * P.strata.y + w + rough) / P.strata.z;
     let l = floor(h);
@@ -514,27 +527,31 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     if (kind == 8u) {
         if (st.rock == 2u) { s.rough = max(s.rough, 0.55); }
         // 大小のかたまりに割れた、角のある面
-        let far = 1.0 - smoothstep(70.0, 190.0, t.dist);
+        let far = 1.0 - smoothstep(60.0, 130.0, t.dist);
         if (far > 0.0) {
             let soft = select(1.0, 0.55, st.rock == 3u) * far;
-            let big = joints(t.p, 1.7, 3.0, t.dist < 80.0);
-            let near = 1.0 - smoothstep(18.0, 45.0, t.dist);
+            let big = joints(t.p, 1.7, 3.0, t.dist < 45.0);
+            let near = 1.0 - smoothstep(14.0, 32.0, t.dist);
             var small = Block(vec3(0.0), 1.0, 0.5);
             if (near > 0.0) { small = joints(t.p, 0.46, 19.0, true); }
             // 風化した面では角が丸く、苔の下では割れ目が見えない
             let worn = mix(0.42, 1.0, fresh) * mix(0.45, 1.0, smoothstep(75.0, 20.0, t.dist));
-            s.normal += (big.tilt * 0.7 + small.tilt * 0.55 * near) * soft * worn;
+            // かたまりの縁は割れ目へ向かって丸い。丸めないと、面の境目が切り貼りに見える
+            s.normal += (big.tilt * 0.55 * smoothstep(0.0, 0.3, big.edge) + small.tilt * 0.4 * near * smoothstep(0.0, 0.09, small.edge)) * soft * worn;
             // 大きなえぐれと張り出し
-            let bulge = fbm3(t.p * vec3(0.55, 0.42, 0.55)) * 1.5 + abs(vnoise3(t.p * vec3(1.3, 0.8, 1.3) + 5.0) - 0.5) * 0.9;
-            let macro_ = mix(0.4, 1.0, smoothstep(12.0, 45.0, t.dist));
+            // 地層に沿って横に長い棚と、縦の割れ
+            // むらの格子が世界の軸とそろうと、点が縦横に並んで見える。軸を傾けておく
+            let o = vec3(dot(t.p, vec3(0.8, 0.36, 0.48)), dot(t.p, vec3(-0.6, 0.48, 0.64)), dot(t.p, vec3(0.0, -0.8, 0.6)));
+            let bulge = fbm3(o * vec3(0.33, 0.47, 0.4)) * 1.3 + vnoise3(o * 0.21 + 5.0) * 0.4;
+            let macro_ = mix(0.25, 0.42, smoothstep(12.0, 45.0, t.dist));
             s.normal += clamp(relief(t.p, t.n, bulge), vec3(-0.6), vec3(0.6)) * soft * macro_;
-            s.color *= mix(1.0, mix(0.62, 1.12, smoothstep(0.55, 1.15, bulge)), macro_);
+            s.color *= mix(1.0, mix(0.62, 1.12, smoothstep(0.5, 1.2, bulge)), macro_);
             s.color *= mix(1.0, (0.84 + big.tone * 0.28) * mix(1.0, 0.88 + small.tone * 0.24, near), worn);
             // 割れ目が開いて見えるのは一部で、遠くでは見えない
-            var open_ = smoothstep(80.0, 25.0, t.dist);
-            if (open_ > 0.0) { open_ *= smoothstep(0.44, 0.6, vnoise3(t.p * 0.6 + 13.0)); }
-            let gap = open_ * max(smoothstep(0.05, 0.008, big.edge), smoothstep(0.022, 0.004, small.edge) * 0.65 * near) * soft;
-            s.color *= 1.0 - gap * 0.72;
+            var open_ = smoothstep(45.0, 14.0, t.dist);
+            if (open_ > 0.0) { open_ *= smoothstep(0.42, 0.72, vnoise3(t.p * 1.1 + 13.0)); }
+            let gap = open_ * max(smoothstep(0.06, 0.0, big.edge), smoothstep(0.022, 0.004, small.edge) * 0.65 * near) * soft;
+            s.color *= 1.0 - gap * 0.55;
             s.ao *= 1.0 - gap * 0.7;
             s.sun *= 1.0 - gap * 0.6;
         }
@@ -543,12 +560,14 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
         // 掘りたての面は明るく、古い面は苔と汚れで暗い
         let old = 1.0 - fresh;
         if (old > 0.01) {
-            s.color *= mix(1.0, mix(0.5, 0.95, fbm3(t.p * vec3(0.9, 0.35, 0.9))), old);
+            // 長く雨風にさらされた面は、どの地層も灰色の汚れをかぶって、層の色のちがいが薄れる
+            s.color = mix(s.color, vec3(0.13, 0.122, 0.108) * (0.45 + 1.1 * s.height), old * 0.5);
+            s.color *= mix(1.0, mix(0.5, 0.95, fbm3(vec3(dot(t.p, vec3(0.8, 0.12, 0.48)), t.p.y * 0.3 + t.p.x * 0.17, dot(t.p, vec3(-0.5, 0.2, 0.7))) * 0.8)), old);
             let moss = old * smoothstep(0.5, 0.72, fbm3(t.p * 0.45 + 40.0) * 0.75 + vnoise3(t.p * 5.0) * 0.14 + t.n.y * 0.32);
             s.normal *= 1.0 - moss * 0.6;
-            // 日なたの岩につく苔は、乾いて赤茶になる
-            let dry = smoothstep(0.5, 0.62, vnoise3(t.p * 0.7 + 70.0)) * smoothstep(120.0, 60.0, t.dist);
-            s.color = mix(s.color, mix(vec3(0.05, 0.075, 0.022), vec3(0.17, 0.085, 0.022), dry) * (0.6 + s.height), moss * 0.75);
+            // 苔は岩のくぼみから広がり、縁は絵の凹凸に沿ってぎざぎざになる
+            let crisp = smoothstep(0.25, 0.6, moss + (0.5 - s.height) * 0.7) * moss;
+            s.color = mix(s.color, mix(vec3(0.03, 0.043, 0.014), vec3(0.075, 0.075, 0.022), vnoise3(t.p * 2.3)) * (0.5 + s.height), crisp * 0.8);
         }
     }
     return s;
@@ -1023,7 +1042,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var pool = 0.0;
     if (kinds[0] == 2u || kinds[0] == 3u || kinds[0] == 4u || (is_top <= 0.5 && part[1] > 0.5 && part[3] < 0.5)) {
         let low = fbm2(p.xz * 0.16 + 5.0) * 0.8 + fbm2(p.xz * 0.9) * 0.2 - s.height * 0.05;
-        pool = smoothstep(0.645, 0.68, low - 0.05 * f32(kinds[0] == 4u) + P.strata.w * 0.12) * smoothstep(0.985, 0.996, geo.y) * f32(t.dist < 200.0);
+        pool = smoothstep(0.67, 0.7, low - 0.05 * f32(kinds[0] == 4u) + P.strata.w * 0.12) * smoothstep(0.985, 0.996, geo.y) * f32(t.dist < 200.0);
         // ふちの泥
         moisture = max(moisture, smoothstep(0.49, 0.57, low - 0.09 * f32(kinds[0] == 4u)) * 0.95 * smoothstep(0.95, 0.99, geo.y));
     }

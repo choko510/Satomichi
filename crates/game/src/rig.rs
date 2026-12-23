@@ -179,8 +179,13 @@ fn rig(
         .mats
         .get_or_insert_with(|| {
             let mut m = |c: [f32; 3], metal, rough, skin| models.made(Color::linear_rgb(c[0], c[1], c[2]), metal, rough, skin, &mut mats);
+            let looks = [m([0.17, 0.13, 0.1], 0.6, 0.62, "steel"), m([0.42, 0.27, 0.06], 0.0, 0.55, "duct"), m([0.02, 0.02, 0.022], 0.0, 0.6, "rubber"), m([0.3, 0.31, 0.31], 0.7, 0.5, "galva")];
+            // 布の管は、よごれのむらを弱く
+            if let Some(mut duct) = mats.get_mut(&looks[1]) {
+                duct.extension.dirt(0.3);
+            }
             (
-                [m([0.17, 0.13, 0.1], 0.6, 0.62, "steel"), m([0.42, 0.27, 0.06], 0.0, 0.55, "duct"), m([0.02, 0.02, 0.022], 0.0, 0.6, "rubber"), m([0.3, 0.31, 0.31], 0.7, 0.5, "galva")],
+                looks,
                 plain.add(StandardMaterial { base_color: Color::WHITE, emissive: LinearRgba::rgb(1.0, 0.86, 0.62) * 9000.0, ..default() }),
             )
         })
@@ -191,10 +196,21 @@ fn rig(
         let run: Vec<Section> = run.iter().filter_map(|s| s.1).collect();
         // 支保工：壁に沿って曲げた H 形の鋼
         for s in &run {
-            let arch: Vec<Frame> = (0..=36)
+            let mut arch: Vec<Frame> = (0..=36)
                 .map(|k| angle(0) + (angle(RAYS - 1) - angle(0)) * k as f32 / 36.0)
                 .map(|a| Frame(s.wall(a, 0.06), s.dir, -s.out(a), a * 3.0))
                 .collect();
+            // 足は、まっすぐ床まで下ろして踏み板に載せる
+            for end in [0, arch.len() - 1] {
+                let f = arch[end];
+                let foot = f.0 - s.out(if end == 0 { angle(0) } else { angle(RAYS - 1) }).with_y(0.0) * 0.12;
+                let Some(p) = ray(&sim, foot + Vec3::Y * 0.3, Vec3::NEG_Y, 2.5) else { continue };
+                if p.y < f.0.y - 0.05 {
+                    let q = Frame(p.with_y(p.y - 0.1), f.1, f.2.with_y(0.0).normalize_or(f.2), f.3 + if end == 0 { -1.0 } else { 1.0 });
+                    arch.insert(if end == 0 { 0 } else { arch.len() }, q);
+                }
+                steel.block(p + Vec3::Y * 0.01, s.dir * 0.16, f.2.with_y(0.0).normalize_or(Vec3::X) * 0.14, Vec3::Y * 0.02, [0.9, 0.6, 0.0, 1.0]);
+            }
             for cut in [vec![(-0.09, 0.0), (-0.09, 0.024), (0.09, 0.024), (0.09, 0.0)], vec![(-0.01, -0.3), (-0.01, 0.0)], vec![(0.01, 0.0), (0.01, -0.3)]] {
                 let cut: Vec<Vec2> = cut.into_iter().map(Vec2::from).collect();
                 steel.sweep(&arch, &cut, [1.0, 0.35, 0.0, 1.0]);

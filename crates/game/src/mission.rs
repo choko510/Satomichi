@@ -684,7 +684,14 @@ fn flags(mut commands: Commands, sim: Res<Sim>, m: Res<Mission>, models: Res<Mod
         let d = (b - a).with_y(0.0).normalize_or(Vec3::X);
         for (p, s) in [(a, -1.0), (b, 1.0)] {
             for side in [-4.6, 4.6] {
-                let q = p + d * s * 1.5 + d.cross(Vec3::Y) * side;
+                // 切り立った面に張り付かないよう、足元の平らな所まで手前へ出す
+                let at = |k: i32| p + d * s * (1.5 + k as f32 * 0.5) + d.cross(Vec3::Y) * side;
+                let Some(q) = (0..16).map(at).find(|q| {
+                    let y = |x: f32| sim.surface(q.x + d.x * x, q.z + d.z * x);
+                    (y(0.6) - y(-0.6)).abs() < 0.5 && (y(0.0) - p.y).abs() < 2.5
+                }) else {
+                    continue;
+                };
                 models.spawn(&mut commands, "stake", Transform::from_xyz(q.x, sim.surface(q.x, q.z), q.z));
             }
         }

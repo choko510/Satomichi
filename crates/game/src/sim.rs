@@ -70,6 +70,11 @@ pub struct Trunk {
     wide: f32,
     pub up: bool,
 }
+impl Trunk {
+    fn cell(&self) -> [i32; 2] {
+        (self.at * 4.0).round().as_ivec2().to_array()
+    }
+}
 impl Trees {
     fn new(sites: &[sim_core::worldgen::Site], base: &sim_core::Terrain, seed: u32) -> Self {
         use sim_core::worldgen::tree;
@@ -135,14 +140,23 @@ impl Trees {
             .map(|i| (*i, &self.list[*i as usize]))
             .filter(move |(_, t)| t.up && t.r > 0.0 && (-2.5..8.0).contains(&(y - t.base as f32 / METER as f32)) && t.at.distance_squared(p) < (r + t.r).powi(2))
     }
-    /// 倒れた木の番号。土が後から元の高さへ戻っても倒れたままなので、地形とは別に保存する。
-    pub fn fallen(&self) -> Vec<u32> {
-        (0..self.list.len() as u32).filter(|i| !self.list[*i as usize].up).collect()
+    /// 倒れた木の位置（25cm 単位）。土が後から元の高さへ戻っても倒れたままなので、地形とは別に保存する。
+    /// 番号で残すと、地形の作り方を直したときに別の木を指してしまう
+    pub fn fallen(&self) -> Vec<[i32; 2]> {
+        self.list.iter().filter(|t| !t.up).map(Trunk::cell).collect()
     }
     /// 保存されていた木を、静かに倒しておく。
-    pub fn lay(&mut self, ids: &[u32]) {
-        for i in ids {
-            if let Some(t) = self.list.get_mut(*i as usize) {
+    pub fn lay(&mut self, cells: &[[i32; 2]]) {
+        let cells: std::collections::BTreeSet<_> = cells.iter().collect();
+        for t in self.list.iter_mut().filter(|t| cells.contains(&t.cell())) {
+            t.up = false;
+        }
+    }
+    /// 番号で残していた、前の版の保存を読む。崖の置き場を直したときに木が1本増え、そこから先は番号が1つずれている。
+    pub fn lay_old(&mut self, ids: &[u32]) {
+        const NEW: u32 = 27455;
+        for id in ids {
+            if let Some(t) = self.list.get_mut((id + u32::from(*id >= NEW)) as usize) {
                 t.up = false;
             }
         }
@@ -157,7 +171,8 @@ impl Trees {
     }
 }
 
-const HOUSE: [[f32; 2]; 3] = [[5.3, 3.7], [4.2, 3.2], [3.5, 2.7]];
+/// 家の大きさの半分（m）。
+pub const HOUSE: [[f32; 2]; 3] = [[5.3, 3.7], [4.2, 3.2], [3.5, 2.7]];
 
 /// 操作の記録。命令だけを残せば、同じ地形を作り直せる。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

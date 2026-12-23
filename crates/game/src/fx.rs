@@ -86,7 +86,7 @@ pub struct Fx {
 }
 
 /// 岩の種類ごとの色。シェーダーの地層の色と合わせる。
-const ROCK: [[f32; 3]; 5] = [[0.33, 0.32, 0.305], [0.36, 0.215, 0.12], [0.13, 0.125, 0.13], [0.31, 0.24, 0.19], [0.27, 0.19, 0.12]];
+const ROCK: [[f32; 3]; 5] = [[0.2, 0.192, 0.18], [0.235, 0.15, 0.09], [0.095, 0.092, 0.094], [0.2, 0.158, 0.125], [0.19, 0.135, 0.087]];
 
 impl Fx {
     fn r(&mut self) -> f32 {
@@ -149,15 +149,20 @@ fn setup(
     let piles: Vec<_> = (0..4).map(|k: i32| {
         let mut h = crate::stones::Heap::default();
         let u = |i: i32, c: i32| crate::foliage::rnd(k * 97 + i, c, 611);
-        for i in 0..56 {
-            let size = if i == 0 { 0.62 + 0.3 * u(0, 1) } else { 0.05 + 0.32 * u(i, 1) * u(i, 2) * u(i, 10) };
-            let at = Vec3::new((u(i, 3) - 0.5) * 2.6, size * 0.35 + if i == 0 { 0.1 } else { 0.3 * u(i, 4) }, (u(i, 5) - 0.5) * 2.2);
+        // 細かいずりの盛り上がり。その上に石が埋まっている
+        for i in 0..3 {
+            let t = Transform::from_xyz((i as f32 - 1.0) * 0.95, -0.06, (u(i, 21) - 0.5) * 0.3).with_rotation(Quat::from_rotation_y(u(i, 22) * 6.3)).with_scale(Vec3::new(1.15, 0.42 + 0.2 * u(i, 23), 1.0));
+            h.add(&shapes[(k as usize + i as usize) % 4], t, f32::MIN);
+        }
+        for i in 0..84 {
+            let size = if i == 0 { 0.4 + 0.25 * u(0, 1) } else { 0.07 + 0.3 * u(i, 1) * u(i, 2) };
+            let at = Vec3::new((u(i, 3) - 0.5) * 2.6, size * 0.35 + if i == 0 { 0.16 } else { 0.34 * (1.0 - (u(i, 5) * 2.0 - 1.0).powi(2)) }, (u(i, 5) - 0.5) * 2.2);
             let t = Transform::from_translation(at).with_rotation(Quat::from_euler(EulerRot::YXZ, u(i, 6) * 6.3, u(i, 7) * 6.3, u(i, 8) * 6.3)).with_scale(Vec3::splat(size));
             h.add(if i < 6 { &shapes[(u(i, 9) * 3.99) as usize] } else { &small[(u(i, 9) * 3.99) as usize] }, t, f32::MIN);
         }
         meshes.add(h.mesh())
     }).collect();
-    let rock = ROCK.map(|c| models.tinted("chunk", Color::linear_rgb(c[0], c[1], c[2]), &mut props));
+    let rock = ROCK.map(|c| models.made(Color::linear_rgb(c[0], c[1], c[2]), 0.0, 0.92, "rock", &mut props));
     let one = |c: &mut Commands, m: &Handle<Mesh>| {
         c.spawn((Mesh3d(m.clone()), MeshMaterial3d(rock[0].clone()), Transform::from_scale(Vec3::ZERO), Visibility::Hidden)).id()
     };

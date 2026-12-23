@@ -1,6 +1,7 @@
 //! 里道 -SATOMICHI- 日本の山にトンネルと道を通すゲーム。
 
 mod audio;
+mod bank;
 mod bench;
 mod bot;
 mod cavelight;
@@ -140,7 +141,7 @@ fn main() {
         sky::SkyPlugin,
         foliage::FoliagePlugin,
         cavelight::CaveLightPlugin,
-        (water::WaterPlugin, stones::StonesPlugin, rig::RigPlugin),
+        (water::WaterPlugin, stones::StonesPlugin, bank::BankPlugin, rig::RigPlugin),
         props::PropsPlugin,
         machines::MachinesPlugin,
         player::PlayerPlugin,
@@ -180,6 +181,7 @@ struct Made {
     look: ground::Prepared,
     ground: [Vec<u8>; 2],
     leaf: [Vec<u8>; 2],
+    scan: [Vec<u8>; 2],
     /// かかった時間の記録
     note: String,
 }
@@ -189,6 +191,7 @@ fn make(a: &Args) -> Made {
     std::thread::scope(|s| {
         let ground = s.spawn(textures::load_or_bake);
         let leaf = s.spawn(textures::load_foliage);
+        let scan = s.spawn(textures::load_scans);
         let (world, feat, how) = land();
         let mut note = format!("{how} {:.2}秒", t.elapsed().as_secs_f32());
         let sim = if a.staged() && a.world.is_none() {
@@ -197,14 +200,18 @@ fn make(a: &Args) -> Made {
             let first = world.save();
             let mut s = sim::Sim::new(world, feat);
             s.fresh = Some(first);
+            // 最初の1刻みから残す。後から始めると、置いた直後のベルトの出口などの命令が抜けて、再生が食い違う
+            if a.record.is_some() {
+                s.record = Some(sim::Replay { config: s.world.cfg, ..default() });
+            }
             s
         };
         let look = ground::Prepared::new(&sim);
         note += &format!("、準備 {:.2}秒 {}刻み", t.elapsed().as_secs_f32(), sim.world.tick);
         let done = |h: std::thread::ScopedJoinHandle<[Vec<u8>; 2]>| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-        let (ground, leaf) = (done(ground), done(leaf));
+        let (ground, leaf, scan) = (done(ground), done(leaf), done(scan));
         note += &format!("、素材 {:.2}秒", t.elapsed().as_secs_f32());
-        Made { sim, look, ground, leaf, note }
+        Made { sim, look, ground, leaf, scan, note }
     })
 }
 
@@ -259,10 +266,11 @@ fn ready(
     mut warm: ResMut<warm::Warm>,
 ) {
     let Some(h) = making.0.take_if(|h| h.is_finished()) else { return };
-    let Made { sim: s, look, ground: tex, leaf, note } = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let Made { sim: s, look, ground: tex, leaf, scan, note } = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     info!("{note}");
     commands.remove_resource::<Making>();
     commands.insert_resource(foliage::LeafTextures(leaf));
+    commands.insert_resource(bank::ScanTextures(scan));
     ground::setup(&mut commands, &s, look, tex, &mut images, &mut meshes, &mut mats);
     let (at, yaw) = save::spawn_point(&s, 0);
     let mut players = vec![player::Player::new(0, at, yaw)];

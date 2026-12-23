@@ -5,7 +5,7 @@ use crate::sim::Sim;
 use crate::sky::{Sky, sun_direction};
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::VisibilityRange,
+    camera::{primitives::Aabb, visibility::VisibilityRange},
     gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode},
     light::NotShadowCaster,
     mesh::{Indices, PrimitiveTopology},
@@ -54,11 +54,17 @@ fn skin_of(name: &str) -> Vec4 {
         "rock" => (0, 0.9, 8, 0.0),
         "white" | "persimmon" | "ivory" | "stripe" | "frame" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
         "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
-        "rubber" | "belt" | "dark" | "seat" | "duct" => (-1, 1.0, 7, 0.0),
+        "rubber" | "belt" | "dark" | "seat" => (-1, 1.0, 7, 0.0),
         // 看板や字など、色で読ませるもの
         _ => (-1, 1.0, 10, 0.0),
     };
     Vec4::new(layer as f32, size, class as f32, keep)
+}
+impl PropExt {
+    /// 汚れの強さ（0〜1）を変える。
+    pub fn dirt(&mut self, k: f32) {
+        self.params.kind.y = k;
+    }
 }
 impl MaterialExtension for PropExt {
     fn fragment_shader() -> ShaderRef {
@@ -73,6 +79,44 @@ struct PartDef {
     at: Transform,
     prims: Vec<(Handle<Mesh>, Handle<PropMat>, bool)>,
     extras: Option<String>,
+}
+
+/// これより遠くでは、影は軽い形だけが落とす（m）。
+const FAR_SHADE: f32 = 74.0;
+
+/// 影を落とす部品の、大きさ（m）と真ん中。
+#[derive(Component)]
+struct Casts(f32, Vec3);
+
+/// 遠くの小さな部品は、影を落とさない。影が見分けられる距離は、部品の大きさに比例する。
+/// 村と工事の部品は合わせて数千あり、全部を影の画像へ描くと1コマ約3msかかる。数コマに分けて見直す。
+#[allow(clippy::type_complexity)]
+fn small_shadows(
+    mut commands: Commands,
+    cams: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
+    fresh: Query<(Entity, &Aabb, &GlobalTransform, Option<&VisibilityRange>), (With<MeshMaterial3d<PropMat>>, Without<Casts>, Without<NotShadowCaster>)>,
+    all: Query<(Entity, &Casts, &GlobalTransform, Has<NotShadowCaster>)>,
+    mut turn: Local<u64>,
+) {
+    for (e, b, t, r) in &fresh {
+        // 離れたときだけ現れる軽い形は、遠くの影を受け持つ
+        if r.is_some_and(|r| r.start_margin.end > 0.0) {
+            continue;
+        }
+        commands.entity(e).try_insert(Casts(t.radius_vec3a(b.half_extents), b.center.into()));
+    }
+    let Some(eye) = cams.iter().next().map(|c| c.translation()) else { return };
+    *turn = (*turn + 1) % 12;
+    for (e, r, t, off) in all.iter().filter(|q| q.0.to_bits() % 12 == *turn) {
+        // 切り替えの距離に幅を持たせ、行き来してもちらつかせない
+        let far = (r.0 * 42.0).clamp(12.0, FAR_SHADE) * if off { 0.92 } else { 1.0 };
+        let hide = t.transform_point(r.1).distance(eye) - r.0 > far;
+        if hide && !off {
+            commands.entity(e).try_insert(NotShadowCaster);
+        } else if !hide && off {
+            commands.entity(e).try_remove::<NotShadowCaster>();
+        }
+    }
 }
 
 /// 読み込んだモデル。名前（glb の中の根の名前）で呼び出す。
@@ -210,6 +254,7 @@ pub struct PropsPlugin;
 impl Plugin for PropsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<PropMat>::default())
+            .add_systems(Update, small_shadows)
             .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| {
                 c.insert_resource(Loading(FILES.map(|f| a.load(format!("models/{f}.glb"))).to_vec()))
             })
@@ -264,7 +309,7 @@ fn load(
                 // 人が働く場所の道具は、土にまみれている
                 let work = matches!(file, "props" | "works" | "site" | "slope");
                 // 石積みの石は、どれも同じ石の色にそろえる。苔はシェーダーが、つながった広がりで付ける
-                let color = if short == "moss" { Color::linear_rgb(0.27, 0.26, 0.22) } else { m.base_color };
+                let color = if short == "moss" { Color::linear_rgb(0.27, 0.26, 0.22) } else if short == "ivory" { Color::srgb_u8(196, 188, 166) } else { m.base_color };
                 let mat = PropMat {
                     base: StandardMaterial {
                         base_color: color,
@@ -276,7 +321,7 @@ fn load(
                     },
                     extension: PropExt {
                         params: PropParams {
-                            kind: Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 1.0 } else if work { 0.8 } else { 0.35 }, 0.0),
+                            kind: Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 0.55 } else if work { 0.6 } else { 0.35 }, 0.0),
                             base: color.to_linear().to_vec4(),
                             skin: skin_of(short),
                         },
@@ -372,10 +417,20 @@ fn village(
     let Some(sim) = sim else { return };
     let m = |v: i64| v as f32 / METER_G as f32;
     let at = |x: f32, z: f32, yaw: f32| Transform::from_xyz(x, sim.surface(x, z), z).with_rotation(Quat::from_rotation_y(yaw));
+    // 遠くの家の影：屋根は軽い形が、壁はこの箱が落とす
+    let walls = crate::sim::HOUSE.map(|[w, d]| meshes.add(Cuboid::new(w * 1.9, 2.8, d * 1.9)));
+    let shade = mats.add(StandardMaterial::default());
     for h in &sim.feat.houses {
         let (x, z) = (h.x as f32 / METER_G as f32, h.z as f32 / METER_G as f32);
         let yaw = h.yaw as f32 / 256.0 * std::f32::consts::TAU;
         models.spawn(&mut commands, &format!("house_{}", h.kind), at(x, z, yaw));
+        commands.spawn((
+            Mesh3d(walls[h.kind as usize].clone()),
+            MeshMaterial3d(shade.clone()),
+            at(x, z, yaw) * Transform::from_xyz(0.0, 1.4, 0.0),
+            VisibilityRange { start_margin: FAR_SHADE - 14.0..FAR_SHADE - 8.0, end_margin: 1e6..1e6, use_aabb: false },
+            bevy::camera::visibility::RenderLayers::layer(crate::foliage::SHADOW_LAYER),
+        ));
         let f = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
         let r = f.cross(Vec3::Y);
         if h.kind != 2 && (h.x / 1024) % 2 == 0 {

@@ -170,6 +170,21 @@ fn 倒れた木は読み込んでも戻らない() {
     assert_eq!(sim.trees.fallen(), saved);
 }
 
+/// 木を番号で残していた版の保存でも、倒した木がそのまま倒れている。
+#[test]
+fn 前の版の保存でも同じ木が倒れる() {
+    let mut sim = start();
+    let first = sim.trees.fallen();
+    // 前の版での番号と、その木があった所
+    let old = [(0, [97, 12]), (8335, [1531, 664]), (27454, [529, 2256]), (27455, [779, 2253]), (37355, [713, 3045]), (37460, [716, 3055]), (48200, [4070, 4067])];
+    sim.trees.lay_old(&old.map(|q| q.0));
+    let now = sim.trees.fallen();
+    for (id, at) in old {
+        assert!(now.contains(&at), "{id} 番の木 {at:?}");
+    }
+    assert_eq!(now.len(), first.len() + old.iter().filter(|q| !first.contains(&q.1)).count());
+}
+
 /// 新しい舗装と元の道の間に、砂利が残らない。
 #[test]
 fn 終点で元の道につながる() {

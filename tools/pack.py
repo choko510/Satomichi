@@ -16,7 +16,7 @@ env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
 subprocess.run(["cargo", "build", "--profile", "dist", "-p", "game", "--target-dir", "target/pack"], env=env, check=True)
 
 version = re.search(r"const VERSION: u32 = (\d+)", (root / "crates/game/src/textures.rs").read_text("utf-8"))[1]
-baked = [f"{s}_{k}_v{version}.bc7" for s in ("ground", "foliage") for k in (0, 1)]
+baked = [f"{s}_{k}_v{version}.bc7" for s in ("ground", "foliage", "scan") for k in (0, 1)]
 for b in baked:
     if not (root / "assets/baked" / b).exists():
         sys.exit(f"{b} がありません。先にゲームを1回起動して、素材を作ってください")

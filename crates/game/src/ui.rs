@@ -808,6 +808,15 @@ fn marker(
     }
 }
 
+/// ほかの札と重ならない高さ。下、上の順に、近いところから探す。
+fn apart(p: Vec2, others: impl Iterator<Item = Vec2>, room: std::ops::Range<f32>) -> Vec2 {
+    let near: Vec<Vec2> = others.filter(|o| (o.x - p.x).abs() < 268.0).collect();
+    (0..40)
+        .map(|k| p.y + if k % 2 == 1 { 1.0 } else { -1.0 } * ((k + 1) / 2) as f32 * 16.0)
+        .find(|y| (*y == p.y || room.contains(y)) && near.iter().all(|o| (o.y - y).abs() >= 62.0))
+        .map_or(p, |y| p.with_y(y))
+}
+
 /// 上から見ているときに、道を作る場所の旗を出す。真ん中にいちばん近いものを選べる。
 #[allow(clippy::type_complexity)]
 fn flags(
@@ -843,8 +852,14 @@ fn flags(
     if local.pick != pick {
         local.pick = pick;
     }
+    // ふちに寄せた札どうしが重ならないよう、番号の順に、近くの空いた高さへずらす
+    let mut spots: Vec<Option<Vec2>> = Vec::new();
+    for i in 0..m.jobs.len() {
+        let p = if on { at(i) } else { None };
+        spots.push(p.map(|p| apart(p, spots.iter().flatten().copied(), 60.0..size.y / scale.0 - 110.0)));
+    }
     for (f, mut n, mut v, mut c, kids) in &mut marks {
-        let p = (f.0 < m.jobs.len() && on).then(|| at(f.0)).flatten();
+        let p = spots.get(f.0).copied().flatten();
         v.set_if_neq(if p.is_some() { Visibility::Inherited } else { Visibility::Hidden });
         let Some(p) = p else { continue };
         n.left = px(p.x - 130.0);
@@ -1090,4 +1105,21 @@ fn toast(
 /// 起動したときの最初の画面を決める。
 pub fn first_page(args: &Args) -> Page {
     if args.play || args.load { Page::Play } else { Page::Title }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_do_not_overlap() {
+        for start in [60.0, 300.0, 610.0] {
+            let mut done: Vec<Vec2> = vec![];
+            for _ in 0..3 {
+                let p = apart(Vec2::new(150.0, start), done.iter().copied(), 60.0..611.0);
+                assert!((60.0..=611.0).contains(&p.y) && done.iter().all(|o| (o.y - p.y).abs() >= 62.0), "{p} {done:?}");
+                done.push(p);
+            }
+        }
+    }
 }

@@ -33,6 +33,11 @@ pub const LAYERS: [&str; 20] = [
     "concrete_wall_007",      // 18 型枠で打ったコンクリート
     "dry_decay_leaves",       // 19 枯れ葉
 ];
+/// 岸の岩の立体スキャン。並びは `tools/fetch_scans.py` と `tools/blender/scans.py` の SCANS と同じ。
+pub const SCANS: [&str; 10] = [
+    "rock_face_01", "rock_face_02", "mountainside", "namaqualand_cliff_02", "boulder_01",
+    "namaqualand_boulder_03", "namaqualand_boulder_04", "namaqualand_boulder_06", "rock_moss_set_01", "rock_moss_set_02",
+];
 /// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
 pub const FOLIAGE: [&str; 23] = [
     "cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades", "maple", "pine",
@@ -64,6 +69,11 @@ pub fn load_or_bake() -> [Vec<u8>; 2] {
 /// 変換済みの枝葉。0 = 色と透明、1 = 法線。
 pub fn load_foliage() -> [Vec<u8>; 2] {
     cached("foliage", FOLIAGE_SIZE, &FOLIAGE, bake_foliage)
+}
+
+/// 変換済みの岩の絵。0 = 色、1 = 法線・粗さ・遮蔽。
+pub fn load_scans() -> [Vec<u8>; 2] {
+    cached("scan", SIZE, &SCANS, bake_scan)
 }
 
 fn cached(set: &str, size: usize, names: &[&str], bake: fn(&str) -> [Vec<u8>; 2]) -> [Vec<u8>; 2] {
@@ -148,6 +158,29 @@ fn bake_layer(name: &str) -> [Vec<u8>; 2] {
     [compress(a, SIZE, true, false), compress(b, SIZE, false, false)]
 }
 
+/// 産地の違う岩を、この谷の岩の色にそろえる。絵の平均の色だけを入れ替えるので、苔や割れ目の色の差は残る。
+fn bake_scan(name: &str) -> [Vec<u8>; 2] {
+    let name = format!("scan_{name}");
+    let has = asset_dir().join("textures").join(format!("{name}_arm.jpg")).exists();
+    let (diff, nor, arm) = (open(&name, "diff"), open(&name, "nor"), open(&name, if has { "arm" } else { "rough" }));
+    let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+    let n = (SIZE * SIZE) as f32;
+    let mean = diff.pixels().fold([0.0f64; 3], |m, p| [0, 1, 2].map(|k| m[k] + lin(p[k]) as f64)).map(|v| (v as f32 / n).max(1e-3));
+    const HERE: [f32; 3] = [0.088, 0.083, 0.075];
+    let a = diff
+        .pixels()
+        .map(|p| {
+            let c = [0, 1, 2].map(|k| lin(p[k]) / mean[k] * HERE[k]);
+            let g = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+            let [r, g, b] = c.map(|v| (g + (v - g) * 0.8).clamp(0.0, 1.0));
+            [r, g, b, 1.0]
+        })
+        .collect();
+    let v = |p: u8| p as f32 / 255.0;
+    let b = nor.pixels().zip(arm.pixels()).map(|(m, r)| [v(m[0]), v(m[1]), v(r[1]), if has { v(r[0]) } else { 1.0 }]).collect();
+    [compress(a, SIZE, true, false), compress(b, SIZE, false, false)]
+}
+
 fn bake_foliage(name: &str) -> [Vec<u8>; 2] {
     let dir = asset_dir().join("foliage");
     let load = |f: String| image::open(dir.join(&f)).unwrap_or_else(|e| panic!("素材を読めません {f}: {e}")).to_rgba8();
@@ -218,6 +251,12 @@ pub fn repeat_sampler(aniso: u16) -> ImageSampler {
 
 pub fn to_image(data: Vec<u8>, foliage: bool, srgb: bool) -> Image {
     let (size, layers) = if foliage { (FOLIAGE_SIZE, FOLIAGE.len()) } else { (SIZE, LAYERS.len()) };
+    array_image(data, size, layers, srgb, if foliage { 4 } else { 8 })
+}
+pub fn scan_image(data: Vec<u8>, srgb: bool) -> Image {
+    array_image(data, SIZE, SCANS.len(), srgb, 8)
+}
+fn array_image(data: Vec<u8>, size: usize, layers: usize, srgb: bool, aniso: u16) -> Image {
     let mut img = Image::new_uninit(
         Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: layers as u32 },
         TextureDimension::D2,
@@ -229,6 +268,6 @@ pub fn to_image(data: Vec<u8>, foliage: bool, srgb: bool) -> Image {
     img.data = Some(data);
     img.texture_view_descriptor =
         Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..default() });
-    img.sampler = repeat_sampler(if foliage { 4 } else { 8 });
+    img.sampler = repeat_sampler(aniso);
     img
 }

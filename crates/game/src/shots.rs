@@ -9,6 +9,7 @@ use bevy::{
     render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
 };
 
+#[derive(Clone, Copy)]
 pub struct View {
     pub name: &'static str,
     pub eye: Vec3,
@@ -140,6 +141,26 @@ fn run(
         return;
     }
     let shots = &mut *shots;
+    // 名前に glide を含む2つの視点の間を、歩く速さで進みながら1コマずつ撮る。残像や、形の切り替わりのちらつきを調べる
+    if shots.views.len() == 2 && shots.views[0].name.contains("glide") && voxels.is_idle() && warm.ready {
+        const STEP: f32 = 0.09;
+        let (a, b) = (shots.views[0], shots.views[1]);
+        let n = (a.eye.distance(b.eye) / STEP) as u32;
+        shots.frames += 1;
+        let k = shots.frames.saturating_sub(SETTLE * 2);
+        let t = k as f32 / n as f32;
+        for mut c in &mut cams {
+            *c = Transform::from_translation(a.eye.lerp(b.eye, t)).looking_at(a.look.lerp(b.look, t), Vec3::Y);
+        }
+        (sky.hour, sky.ev, sky.instant, sky.mist) = (a.hour, a.ev, true, a.mist);
+        if k > 0 && k <= n {
+            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("shots/work/glide/{k:03}.jpg")));
+        }
+        if k > n + 8 && pending.is_empty() {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
     let v = &shots.views[shots.i];
     for mut t in &mut cams {
         *t = Transform::from_translation(v.eye).looking_at(v.look, Vec3::Y);

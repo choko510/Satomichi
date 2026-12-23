@@ -36,7 +36,7 @@ fn grade(quality: u8) -> Grade {
     use ScreenSpaceAmbientOcclusionQualityLevel::*;
     match quality {
         0 => Grade { pixels: 1440.0 * 810.0, scale: 0.75, over: 1.0, fog: 16, shadow: 1536, ao: Low },
-        1 => Grade { pixels: 1920.0 * 1080.0, scale: 0.75, over: 1.0, fog: 20, shadow: 2048, ao: Medium },
+        1 => Grade { pixels: 1920.0 * 1080.0, scale: 0.75, over: 1.0, fog: 16, shadow: 2048, ao: Medium },
         // 1440p の画面ではそのままの細かさ、4K の画面では6割あまりで描いて引き伸ばす。4K の全画素を塗ると、この環境では30fps前後に落ちる
         _ => Grade { pixels: 2560.0 * 1440.0, scale: 1.0, over: 0.88, fog: 20, shadow: 2048, ao: Medium },
     }

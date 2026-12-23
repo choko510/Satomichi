@@ -163,6 +163,12 @@ pub struct Forest {
     pub ready: bool,
 }
 impl Forest {
+    /// 岩場の草1株（種類 0〜3）。近くで見る形と、葉を減らして太らせた、離れて見る形。
+    pub fn weed(&self, k: usize) -> ([Mesh; 2], Handle<LeafMat>) {
+        let (near, mat) = self.weeds(std::iter::once((k, Transform::IDENTITY)));
+        let far = thin(&near, 3, 1.7);
+        ([near, far], mat)
+    }
     /// 決まった所に生えた草を、1つの形にまとめる。`at` は（種類 0〜3、置き方）。
     pub fn weeds(&self, at: impl Iterator<Item = (usize, Transform)>) -> (Mesh, Handle<LeafMat>) {
         let mut out = Merge::default();
@@ -355,7 +361,7 @@ pub fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
 }
 
 /// 草の段ごとの、タイルの大きさ（4m の何倍か）と、敷く範囲（m）。株が伸び縮みする距離は `foliage.wesl` の `reach` と合わせる。
-const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 10.0, 34.0), (2, 26.0, 78.0), (4, 62.0, 215.0)];
+const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 8.8, 34.0), (2, 21.0, 78.0), (4, 48.0, 215.0)];
 
 /// 葉を `every` 本に1本だけ残し、`wide` 倍に太らせた軽い株。遠くの草に使う。
 fn thin(m: &Mesh, every: usize, wide: f32) -> Mesh {
@@ -693,8 +699,9 @@ fn falling(mut commands: Commands, time: Res<Time>, mut q: Query<(Entity, &mut T
 }
 
 fn range(a: f32, b: f32) -> VisibilityRange {
-    let m = |v: f32| if v > 0.0 { v - 5.0..v + 5.0 } else { 0.0..0.0 };
-    VisibilityRange { start_margin: m(a), end_margin: m(b), use_aabb: false }
+    // 遠い側の形がすっかり現れてから、近い側の形が消える。同時に入れ替えると、途中で両方が半分ずつになり、葉がやせて見える
+    let from = if a > 0.0 { a - 9.0..a - 1.0 } else { 0.0..0.0 };
+    VisibilityRange { start_margin: from, end_margin: b + 1.0..b + 9.0, use_aabb: false }
 }
 
 fn stream_trees(
@@ -735,9 +742,9 @@ fn stream_trees(
             let lo = Vec2::new(cx as f32, cz as f32) * CHUNK;
             let p = Vec2::new(eye.x, eye.z);
             let d = (lo - p).max(p - lo - CHUNK).max(Vec2::ZERO).length();
-            let near = d < MID + 8.0;
+            let near = d < MID + 11.0;
             // すべての木が 1本ずつの範囲に入った区画だけ、板の絵を隠す。途中の区画では、シェーダーが木ごとの距離で入れ替える
-            let whole = (p - lo).abs().max((lo + CHUNK - p).abs()).length() < MID - 8.0 && eye.y - c.trees[0].pos.y < 30.0;
+            let whole = (p - lo).abs().max((lo + CHUNK - p).abs()).length() < MID - 10.0 && eye.y - c.trees[0].pos.y < 30.0;
             if c.dirty {
                 if budget == 0 {
                     f.ready = false;
@@ -783,7 +790,7 @@ fn stream_trees(
                     let b = one(1, range(split, MID));
                     c.near.push((i, [Some(a), Some(b)]));
                 }
-            } else if !near && !c.near.is_empty() && d > MID + 16.0 {
+            } else if !near && !c.near.is_empty() && d > MID + 19.0 {
                 for e in c.near.drain(..).flat_map(|n| n.1).flatten() {
                     commands.entity(e).despawn();
                 }

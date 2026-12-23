@@ -54,10 +54,11 @@ fn setup(
     let m = |v: i64| v as f32 / METER_G as f32;
     let (mut pos, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new());
     // UV：流れに沿った距離と、中心からの横の距離（m）。頂点色：流れの向きと速さ（田は 0）
-    const COLS: u32 = 8;
+    const COLS: u32 = 40;
     let mut flow = Vec::new();
     // 川と、そこへ合わさる支流
-    for (r, half) in [(&sim.feat.river, sim.feat.river_half), (&sim.feat.stream, sim.feat.stream_half)] {
+    let river: Vec<Vec3> = sim.feat.river.iter().map(|q| crate::sim::feature_point(*q)).collect();
+    for (branch, (r, half)) in [(&sim.feat.river, sim.feat.river_half), (&sim.feat.stream, sim.feat.stream_half)].into_iter().enumerate() {
         if r.len() < 2 {
             continue;
         }
@@ -72,6 +73,21 @@ fn setup(
                 0.5 * (b * 2.0 + (c - a) * t + (a * 2.0 - b * 5.0 + c * 4.0 - d) * t * t + (b * 3.0 - a - c * 3.0 + d) * t * t * t)
             })
             .collect();
+        // 支流は、川の水ぎわまで下って川の水面につながる
+        let to_river = |q: Vec3| river.windows(2).map(|s| {
+            let (a, d) = (s[0].xz(), s[1].xz() - s[0].xz());
+            let t = ((q.xz() - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            (q.xz().distance(a + d * t) - m(sim.feat.river_half), s[0].y + (s[1].y - s[0].y) * t)
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((f32::MAX, 0.0));
+        let p: Vec<Vec3> = if branch == 0 { p } else {
+            p.into_iter().filter_map(|q| {
+                let (d, y) = to_river(q);
+                let g = METER_G as f32;
+                let lv = sim_core::worldgen::mouth_level((q.y * METER as f32) as i64, (y * METER as f32) as i64, (d * g) as i64) as f32 / METER as f32;
+                // 川の中では川の水面のすぐ下へもぐらせ、重なりを見せない
+                (d > -1.5).then(|| q.with_y(lv - 0.04 * (1.0 - d * 0.5).clamp(0.0, 1.0)))
+            }).collect()
+        };
         let w = m(half) + 5.0;
         let mut s = 0.0;
         let first = pos.len() as u32;
@@ -81,9 +97,25 @@ fn setup(
             if k > 0 {
                 s += p[k].distance(p[k - 1]);
             }
+            // 真ん中から外へたどり、地面が水面より高くなったら、そこが岸。その先に低い土地があっても、水は届かない
+            let mut y = [p[k].y; COLS as usize + 1];
+            for dir in [1i32, -1] {
+                let mut shore = false;
+                for n in 1..=COLS as i32 / 2 {
+                    let c = COLS as i32 / 2 + n * dir;
+                    let q = p[k] + side * (n * dir) as f32 / (COLS / 2) as f32 * w;
+                    let ground = sim.base_height(q.x, q.z);
+                    if shore {
+                        y[c as usize] = p[k].y.min(ground) - 1.5;
+                    }
+                    let far = (q - p[k]).length();
+                    // 支流は溝の中だけ。まわりの平らな草地が水面と同じ高さでも、浅くあふれさせない
+                    shore |= ground > p[k].y + 0.12 && far > m(half) * 0.8 || branch == 1 && far > m(half) && ground > p[k].y - 0.3;
+                }
+            }
             for c in 0..=COLS {
                 let l = (c as f32 / COLS as f32 * 2.0 - 1.0) * w;
-                pos.push((p[k] + side * l).to_array());
+                pos.push((p[k] + side * l).with_y(y[c as usize]).to_array());
                 uv.push([s, l]);
                 flow.push([d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, 1.0, 1.0]);
             }

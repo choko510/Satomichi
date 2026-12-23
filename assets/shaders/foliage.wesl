@@ -60,10 +60,11 @@ fn sway(p: vec3<f32>, amount: f32, phase: f32, t: f32) -> vec3<f32> {
 // 草の段（近いほど細かい）ごとに、株が現れて消える距離。隣の段と入れ替わりに伸び縮みする。距離は株ごとに少しずつ違う。
 // 敷く範囲は `foliage.rs` の RINGS と合わせる
 fn reach(ring: u32, d: f32, r: f32) -> f32 {
-    var a = vec4(-2.0, -1.0, 10.0, 14.0);
-    if (ring == 1u) { a = vec4(10.0, 14.0, 26.0, 34.0); }
-    if (ring == 2u) { a = vec4(26.0, 34.0, 62.0, 78.0); }
-    if (ring == 3u) { a = vec4(62.0, 78.0, 120.0, 212.0); }
+    // 近い段の株が伸びきってから、遠い段の株が縮む。同じ所で入れ替えると、いったん草がやせて見える
+    var a = vec4(-2.0, -1.0, 11.8, 14.0);
+    if (ring == 1u) { a = vec4(8.8, 11.6, 28.6, 34.0); }
+    if (ring == 2u) { a = vec4(21.0, 28.0, 65.0, 78.0); }
+    if (ring == 3u) { a = vec4(48.0, 64.0, 120.0, 212.0); }
     let s = (a.yw - a.xz) * 0.35;
     let e = mix(a.xz, a.yw - s, r);
     return saturate((d - e.x) / s.x) * (1.0 - saturate((d - e.y) / s.y));
@@ -133,6 +134,16 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
     let c = vec2<i32>(floor(root * 4.0 + 0.5));
     let dim = vec2<i32>(textureDimensions(cells));
     let cell = textureLoad(cells, clamp(c, vec2(0), dim - 1), 0);
+    // 見えない株は、ここで1点につぶして終える。生え方のむらの計算は重い
+    let base = vec3(root.x, height_lerp(root), root.y);
+    let show = reach(code >> 8u, distance(view.lod_view_world_position, base), hash21(root * 5.3));
+    let wall = cell.r == 8u || cell.r == 9u;
+    let here = (wall && (kind == 1u || kind == 6u || kind == 7u)) || (cell.r == 1u && (kind == 1u || kind == 5u || kind == 6u))
+        || (cell.r == 0u && (kind == 2u || kind == 3u || kind == 6u || kind == 7u)) || (cell.r == 5u && kind == 4u);
+    if (show <= 0.0 || !here) {
+        o.p = base;
+        return o;
+    }
     let r = hash21(root * 3.1);
     let big = fbm2(root * 0.11);
     var grow = 0.0;
@@ -143,10 +154,9 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
     if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.63, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
     // 穂の出た株は、いくつかに1つ
     if (kind == 5u && plume && fract(r * 23.0) > 0.16) { grow = 0.0; }
-    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.6, 0.69, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
+    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.62, 0.735, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
     if (kind == 7u) { grow = f32(cell.r == 0u) * step(r, 0.42) * mix(0.6, 1.5, r * 2.0); }
     // 岩や吹き付けの斜面：割れ目や継ぎ目にたまった土から、まばらに生える
-    let wall = cell.r == 8u || cell.r == 9u;
     // 坑口の上のように、ほとんど垂直な所には生えない
     if (wall && (kind == 1u || kind == 6u || kind == 7u)) {
         let rise = max(abs(textureLoad(heights, clamp(c + vec2(1, 0), vec2(0), dim - 1), 0).r - textureLoad(heights, clamp(c - vec2(1, 0), vec2(0), dim - 1), 0).r),
@@ -154,11 +164,10 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
         let need = select(0.6, 0.7, cell.r == 9u) + 0.05 * f32(kind != 1u);
         if (rise < 2.3) { grow = step(need, fbm2(root * 0.55 + 70.0) * 0.75 + fract(r * 11.0) * 0.36) * mix(0.55, 1.25, fract(r * 5.0)); }
     }
-    grow *= reach(code >> 8u, distance(view.lod_view_world_position, vec3(root.x, height_lerp(root), root.y)), hash21(root * 5.3));
+    grow *= show;
     // 新しい土と踏み固めた土には生えない
     if (cell.r != 9u) { grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0); }
     if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
-    let base = vec3(root.x, height_lerp(root), root.y);
     let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
     o.p = base + off;
     // 斜面に沿って根元をずらす
@@ -226,7 +235,7 @@ fn vertex(vertex_in: Vertex) -> Vary {
         q.n = c;
         q.tint = hash21(root.xz * 1.37);
         // 近くでは立体と入れ替わる
-        q.dry = saturate((distance(root, view.lod_view_world_position) - MID) * 0.1 + 0.5);
+        q.dry = saturate((distance(root, view.lod_view_world_position) - (MID - 9.0)) / 8.0);
         if (q.dry <= 0.0) { q.p = c; }
         out.uv_b.y = fract((atan2(d.x, d.z) - color.b) / 6.2831853) * 4.0;
         color = vec4(degrees(b.tilt) / 26.0, 0.0, color.r, 0.0);

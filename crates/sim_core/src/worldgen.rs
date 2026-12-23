@@ -792,6 +792,11 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
     f
 }
 
+/// 支流の、川へ落ちる手前の水面の高さ。`d` は川の水ぎわからの距離。16m の間に、川の水面まで下がる。
+pub fn mouth_level(lv: i64, river: i64, d: i64) -> i64 {
+    river + (lv - river).max(0) * d.clamp(0, 16 * MG) / (16 * MG)
+}
+
 /// 折れ線と、それを囲む長方形。遠いマスの計算を省く。
 struct Line<'a> {
     pts: &'a [[i64; 3]],
@@ -911,6 +916,9 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
             if let Some((d, lv)) = stream_l.near(at)
                 && d < 12 * MG
             {
+                // 川へ合わさる手前では、岸の線を定規で引いたようにしない
+                let near = river_l.near(at).map_or(0, |(r, _)| smoothstep(feat.river_half + 34 * MG, feat.river_half + 16 * MG, r));
+                let d = (d + (patch * 7 * MG / (5 * ONE) * near >> 16)).max(0);
                 let cut = lv - MH * 5 / 10 + (d - MG).max(0) * MH * 62 / (100 * MG) + patch * (MH / 4) / ONE;
                 if cut < h {
                     let old = h;
@@ -933,12 +941,30 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                 // 峡谷では、水ぎわからすぐに切り立つ
                 let steep = (gorge(gz) * (ONE - opening(gz)) >> 16) * 82 >> 16;
                 let bank = water + (d - hw) * MH * (38 + steep) / (100 * MG) + patch * (MH / 3) / ONE;
-                let target = if d < hw { bed } else { bank.max(bed) };
+                let mut target = if d < hw { bed } else { bank.max(bed) };
+                // 支流の口。川の土手で溝をふさがず、川の水面まで下っていく瀬にする
+                if let Some((ds, lv)) = stream_l.near(at)
+                    && ds < 9 * MG
+                    && d >= hw
+                {
+                    let ds = (ds + patch * 7 * MG / (5 * ONE)).max(0);
+                    let lv = mouth_level(lv, water, d - hw);
+                    let cut = lv - MH * 5 / 10 + (ds - MG).max(0) * MH * 62 / (100 * MG) + patch * (MH / 4) / ONE;
+                    let open = mix(cut, target, smoothstep(5 * MG, 9 * MG, ds));
+                    let floor = water - MH * 6 / 10;
+                    target = target.min(open.max(floor));
+                    h = h.min(open.max(floor));
+                }
                 h = mix(target.min(h.max(bed)), h, smoothstep(hw + 6 * MG, hw + 16 * MG, d));
                 if d < hw + 3 * MG + patch * 2 * MG / ONE {
                     kind = Kind::River;
                     soil = MH / 2;
                     moist = 255 - (d - hw).max(0) * 60 / (3 * MG);
+                } else if d < hw + 14 * MG && stream_l.near(at).is_some_and(|(ds, _)| ds < 4 * MG + patch * 3 * MG / ONE - (d - hw) / 8) {
+                    // 支流が運んできた石が、口のまわりに扇の形にたまる
+                    kind = Kind::River;
+                    soil = soil.max(MH / 3);
+                    moist = 220;
                 }
             }
             // 宅地
@@ -973,6 +999,11 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                 let d = ((gx - y[0]).abs() - q.yard_half[0]).max((gz - y[1]).abs() - q.yard_half[1]);
                 // 沢や川の側は、削りも盛りもしない
                 if d >= 9 * MG || gx <= y[0] - q.yard_half[0] - 2 * MG {
+                    // 崖の道の置き場と本道の間に、山を薄い板のように切り残さない。端は斜面にして山へつなぐ
+                    let past = (gz - y[1]).abs() - q.yard_half[1];
+                    if q.kind == SiteKind::Cliff && past < 14 * MG && gx <= y[0] - q.yard_half[0] - 2 * MG && gx > y[0] - 60 * MG {
+                        h = h.min(y[2] + MH / 5 + past.max(0) * MH * 17 / (10 * MG) + patch * MH / ONE * past.clamp(0, MG) / MG);
+                    }
                     continue;
                 }
                 h = mix(y[2] + patch * (MH / 40) / ONE, h, smoothstep(0, 9 * MG, d));

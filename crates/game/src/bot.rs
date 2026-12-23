@@ -121,8 +121,10 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         time.set_relative_speed(args.speed);
         time.set_max_delta(std::time::Duration::from_secs_f32(0.25 * args.speed.max(1.0)));
     }
-    if args.record.is_some() {
-        sim.record = Some(crate::sim::Replay { config: sim.world.cfg, ..default() });
+    // 設定の読み込みで崩落の設定が変わっていることがある
+    let cfg = sim.world.cfg;
+    if let Some(r) = &mut sim.record {
+        r.config = cfg;
     }
     let (start, goal) = (feature_point(sim.feat.places[0].start), feature_point(sim.feat.places[0].goal));
     let line = (goal - start).with_y(0.0).normalize();
