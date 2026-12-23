@@ -11,8 +11,8 @@ use bevy::{
 use std::path::PathBuf;
 
 /// 並びはシェーダー（`ground_common.wesl`）の番号と同じ。
-pub const LAYERS: [&str; 18] = [
-    "rock_boulder_dry",       // 0 硬い岩
+pub const LAYERS: [&str; 20] = [
+    "rock_face",              // 0 硬い岩
     "rock_face_03",           // 1 砂岩
     "dark_rock",              // 2 泥岩
     "river_small_rocks",      // 3 断層
@@ -23,13 +23,15 @@ pub const LAYERS: [&str; 18] = [
     "gravel_floor_02",        // 8 砂利
     "brown_mud_03",           // 9 泥
     "ganges_river_pebbles",   // 10 川
-    "asphalt_02",             // 11 舗装
+    "asphalt_plain",          // 11 舗装（asphalt_02 のひびのない所。tools/plain_asphalt.py）
     "rough_concrete",         // 12 吹き付け
     "forrest_ground_01",      // 13 苔の地面
     "japanese_cedar_bark",    // 14 杉の幹
     "wood_planks_grey",       // 15 板
     "white_plaster_rough_01", // 16 しっくい
     "japanese_stone_wall",    // 17 石垣
+    "concrete_wall_007",      // 18 型枠で打ったコンクリート
+    "dry_decay_leaves",       // 19 枯れ葉
 ];
 /// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
 pub const FOLIAGE: [&str; 23] = [
@@ -38,7 +40,7 @@ pub const FOLIAGE: [&str; 23] = [
 ];
 const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
 
 /// 素材のフォルダ。配布したものは実行ファイルの隣、開発中はその親をたどった先（リポジトリ）にある。
 pub fn find_assets() -> Option<PathBuf> {

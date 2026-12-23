@@ -143,7 +143,7 @@ impl Shape {
         self.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
     }
     /// 丸い断面を、つなぎ目なくなめらかに押し出す。`nor` は断面の各点の法線。
-    fn smooth(&mut self, path: &[Frame], cut: &[(Vec2, Vec2, f32)], col: [f32; 4]) {
+    pub fn smooth(&mut self, path: &[Frame], cut: &[(Vec2, Vec2, f32)], col: [f32; 4]) {
         for w in cut.windows(2) {
             let base = self.pos.len() as u32;
             for f in path {
@@ -176,7 +176,7 @@ impl Shape {
         let up = (p[1] - p[0]).cross(p[2] - p[0]).dot(n) > 0.0;
         self.idx.extend(if up { [b, b + 1, b + 2, b, b + 2, b + 3] } else { [b, b + 2, b + 1, b, b + 3, b + 2] });
     }
-    fn block(&mut self, c: Vec3, x: Vec3, y: Vec3, z: Vec3, col: [f32; 4]) {
+    pub fn block(&mut self, c: Vec3, x: Vec3, y: Vec3, z: Vec3, col: [f32; 4]) {
         for (a, b, n) in [(x, y, z), (y, z, x), (z, x, y)] {
             for s in [1.0, -1.0] {
                 let o = c + n * s;
@@ -300,6 +300,11 @@ impl LineMap {
         }
         out
     }
+}
+
+/// 路面の描き方の番号。形が変わるか、開通して古びると変わる。
+fn look_of(job: &crate::mission::Job) -> u32 {
+    job.fin.rev.wrapping_mul(2) | u32::from(job.done.contains(&Stage::Bus))
 }
 
 /// 開通した道の中心線。舗装の真ん中を通り、角のないなめらかな線にする。
@@ -539,7 +544,7 @@ fn built(
         [c(a.x - 4.5), c(a.y - 4.5), c(b.x + 4.5), c(b.y + 4.5)]
     };
     let touched = mission.jobs.iter().any(|j| !j.fin.touched.is_empty());
-    let stale = mission.jobs.iter().zip(&works.lines).any(|(j, l)| j.fin.rev != l.0 && !j.fin.road.is_empty());
+    let stale = mission.jobs.iter().zip(&works.lines).any(|(j, l)| look_of(j) != l.0 && !j.fin.road.is_empty());
     if !touched && !stale {
         return;
     }
@@ -550,13 +555,14 @@ fn built(
             continue;
         }
         let (rev, old) = works.lines[k];
-        let range = if rev != f.rev {
+        let now = look_of(job);
+        let range = if rev != now {
             let mut r = area(&f.road);
             if rev != u32::MAX {
                 // 前の形も消す
                 r = [r[0].min(old[0]), r[1].min(old[1]), r[2].max(old[2]), r[3].max(old[3])];
             }
-            works.lines[k] = (f.rev, r);
+            works.lines[k] = (now, r);
             r
         } else if let Some(s) = list.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
             let near: Vec<Sta> = [s.0, s.1].iter().filter_map(|s| at(&f.road, *s)).chain(f.road.iter().copied().filter(|q| q.s >= s.0 && q.s <= s.1)).collect();
@@ -574,7 +580,7 @@ fn built(
         };
         for w in f.road.windows(2) {
             let paint = if f.narrow { Paint::Edge } else if w[0].covered { Paint::Solid } else { Paint::Dash };
-            map.stroke(w[0].p, w[1].p, w[0].s, w[0].half, f.lane(2, w[0].s), paint, 1.0, &done);
+            map.stroke(w[0].p, w[1].p, w[0].s, w[0].half, f.lane(2, w[0].s), paint, if now & 1 == 1 { 0.6 } else { 1.0 }, &done);
         }
         send(&map, &ground, &mut up);
     }
@@ -782,7 +788,7 @@ fn rails(
     for e in works.rails.drain(..) {
         commands.entity(e).despawn();
     }
-    let white = white.get_or_insert_with(|| models.tinted("guardpost", Color::srgb(0.84, 0.85, 0.83), &mut mats)).clone();
+    let white = white.get_or_insert_with(|| models.worn("guardpost", Color::srgb(0.76, 0.76, 0.73), &mut mats)).clone();
     for l in &lines {
         let middle = l.iter().fold(Vec3::ZERO, |a, b| a + *b) / l.len() as f32;
         // 道の側（左右どちらか）は、近い道の中心の方向で決める

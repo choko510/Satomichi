@@ -4,17 +4,17 @@ use bevy::{
     asset::io::embedded::EmbeddedAssetRegistry,
     anti_alias::taa::TemporalAntiAliasing,
     camera::Exposure,
-    core_pipeline::tonemapping::Tonemapping,
+    core_pipeline::tonemapping::{DebandDither, Tonemapping},
     light::{
         Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume,
         ShadowFilteringMethod, SunDisk, VolumetricFog, VolumetricLight,
         atmosphere::{Falloff, PhaseFunction, ScatteringMedium, ScatteringTerm},
         light_consts::lux,
     },
-    pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
+    pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceTransmission, ScreenSpaceTransmissionQuality, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     post_process::bloom::Bloom,
     prelude::*,
-    render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, Msaa, NoIndirectDrawing},
+    render::view::{Msaa, NoIndirectDrawing},
 };
 
 /// 画面に映すカメラ。画面分割や観戦で増えることがある。
@@ -118,11 +118,9 @@ pub fn camera_bundle() -> impl Bundle {
         AtmosphereSettings { aerial_view_lut_max_distance: 4000.0, sky_max_samples: 0, ..default() },
         AtmosphereEnvironmentMapLight::default(),
         Exposure { ev100: 13.0 },
-        Tonemapping::TonyMcMapface,
-        ColorGrading::with_identical_sections(
-            ColorGradingGlobal { post_saturation: 1.12, ..default() },
-            ColorGradingSection { contrast: 1.0, ..default() },
-        ),
+        // 光の強さのまま画像に描き、階調は拡大するときに付ける（upscale.wesl）
+        Tonemapping::None,
+        DebandDither::Disabled,
         Bloom::NATURAL,
         Msaa::Off,
         (
@@ -134,6 +132,8 @@ pub fn camera_bundle() -> impl Bundle {
             },
             ContactShadows { length: 0.35, linear_steps: 8, ..default() },
             ShadowFilteringMethod::Temporal,
+            // 水面が、うしろに描いた絵を読むため（water.wesl）
+            ScreenSpaceTransmission { steps: 1, quality: ScreenSpaceTransmissionQuality::Low },
             VolumetricFog { ambient_intensity: 0.0, step_count: 48, jitter: 0.6, ..default() },
         ),
     )
@@ -257,7 +257,7 @@ fn fog_follow(
         t.translation = Vec3::new(eye.translation.x, 60.0, eye.translation.z);
         t.scale = Vec3::new(260.0, 130.0, 260.0);
         // 薄いところは控えめに。昼の山がかすまず、近くの林の葉の陰がはっきり見える
-        f.density_factor = 0.00006 + sky.mist.powi(3) * 0.0036;
+        f.density_factor = 0.00002 + sky.mist.powi(4) * 0.006;
         f.scattering = 0.6;
         f.absorption = 0.02;
         f.scattering_asymmetry = 0.55;

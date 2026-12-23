@@ -156,8 +156,21 @@ pub struct Forest {
     shown: BTreeMap<(usize, i32, i32, bool), Entity>,
     /// 前に敷き直したときの目の位置
     laid: Vec3,
-    paddy: BTreeSet<(i32, i32)>,
+    /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
+    paddy: BTreeMap<(i32, i32), bool>,
+    /// 法面の割れ目に生える草（シダ、笹、草、若木）
+    weeds: [Mesh; 4],
     pub ready: bool,
+}
+impl Forest {
+    /// 決まった所に生えた草を、1つの形にまとめる。`at` は（種類 0〜3、置き方）。
+    pub fn weeds(&self, at: impl Iterator<Item = (usize, Transform)>) -> (Mesh, Handle<LeafMat>) {
+        let mut out = Merge::default();
+        for (k, t) in at {
+            out.add(&self.weeds[k % 4], t, |u, _| trunk_code(u));
+        }
+        (out.mesh(), self.mat.clone())
+    }
 }
 
 /// 倒れていく木。
@@ -377,7 +390,7 @@ fn thin(m: &Mesh, every: usize, wide: f32) -> Mesh {
 
 /// 草の敷物。`kinds` は（株、種類、間隔、大きさ）。`ring` は [`RINGS`] の番号。
 /// 株の根元は 4m 四方の中の位置で持ち、大きいタイルは置くときに横へ引き伸ばす。そのぶん、株の横幅は縮めておく。
-fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32, grid: bool) -> Mesh {
+fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32) -> Mesh {
     let mut out = Merge::default();
     let big = RINGS[ring].0 as f32;
     for (k, (m, class, gap, scale)) in kinds.iter().enumerate() {
@@ -385,7 +398,7 @@ fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32, grid: b
         let n = (4.0 / gap).round() as i32;
         for z in 0..n {
             for x in 0..n {
-                let j = |c: i32| if grid { 0.5 } else { rnd(x * 7 + seed, z * 13 + c, k as i32) };
+                let j = |c: i32| rnd(x * 7 + seed, z * 13 + c, k as i32);
                 let r = Vec2::new((x as f32 + j(1)) * gap, (z as f32 + j(2)) * gap).min(Vec2::splat(3.98));
                 let q = (r * 64.0).floor();
                 let root = q / 64.0;
@@ -398,6 +411,31 @@ fn carpet_mesh(kinds: &[(&Mesh, u32, f32, f32)], ring: usize, seed: i32, grid: b
                     *p = [root.x + (p[0] - root.x) / big, p[1], root.y + (p[2] - root.y) / big];
                     *n = [n[0] / big, n[1], n[2] / big];
                 }
+            }
+        }
+    }
+    out.mesh()
+}
+
+/// 田植え機で植えた稲。条の間は約30cm、株の間は約15cm。遠くでは株をまとめて、条だけを残す。
+fn rice_mesh(m: &Mesh, ring: usize) -> Mesh {
+    let mut out = Merge::default();
+    let big = RINGS[ring].0 as f32;
+    let (rows, along) = (13 * RINGS[ring].0, [26, 15, 13, 11][ring]);
+    let wide = 13.0 * big / along as f32 * 2.0;
+    for x in 0..rows {
+        for z in 0..along {
+            let u = |c: i32| rnd(x * 7 + 6, z * 13 + c, ring as i32);
+            let r = Vec2::new((x as f32 + 0.5) * 4.0 / rows as f32 + (u(1) - 0.5) * 0.03 / big, (z as f32 + 0.5 + (u(2) - 0.5) * 0.3) * 4.0 / along as f32);
+            let q = (r * 64.0).floor();
+            let t = Transform::from_rotation(Quat::from_rotation_y(u(3) * std::f32::consts::TAU));
+            let from = out.pos.len();
+            let tall = 0.72 * (0.88 + 0.24 * u(4));
+            out.add(m, t, |u, _| *u = [u[0] + 32.0 * 4.0 + 256.0 * ring as f32, q.x * 256.0 + q.y]);
+            for (p, n) in out.pos[from..].iter_mut().zip(&mut out.nor[from..]) {
+                // 条の向きには、まとめた株の分だけ広げる
+                *p = [r.x + p[0] * 0.42 / big, p[1] * tall, r.y + p[2] * 0.5 * wide.max(1.0) / big];
+                *n = [n[0] / big, n[1], n[2] / big];
             }
         }
     }
@@ -449,10 +487,9 @@ fn prepare(
             2 => &[(&gr, 1, 0.9, 1.7), (&fern, 2, 1.6, 1.6), (&sasa, 3, 1.4, 1.7), (&tall, 5, 1.0, 1.0), (&young, 7, 1.6, 1.0)],
             _ => &[(&gr, 1, 1.45, 2.0), (&sasa, 3, 2.3, 2.0), (&tall, 5, 1.45, 1.15)],
         };
-        carpet_mesh(kinds, k, 3 + k as i32, false)
+        carpet_mesh(kinds, k, 3 + k as i32)
     });
-    let rice_m = [(0.25, 1.0), (0.5, 1.7), (0.5, 1.7), (0.8, 1.9)];
-    let rice_m = [0, 1, 2, 3].map(|k| carpet_mesh(&[(&thin(&rice, [1, 1, 3, 5][k], [1.0, 1.0, 2.2, 3.4][k]), 4, rice_m[k].0, rice_m[k].1)], k, 6, true));
+    let rice_m = [0, 1, 2, 3].map(|k| rice_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k]), k));
     let mat = mats.add(LeafMat {
         base: StandardMaterial {
             alpha_mode: AlphaMode::Mask(0.5),
@@ -507,9 +544,13 @@ fn prepare(
         .flat_map(|p| {
             let (x, z, hx, hz) = (p.at[0] as f32 / g, p.at[1] as f32 / g, p.half[0] as f32 / g, p.half[1] as f32 / g);
             let r = |v: f32| (v / 4.0).floor() as i32;
-            (r(z - hz)..=r(z + hz)).flat_map(move |j| (r(x - hx)..=r(x + hx)).map(move |i| (i, j)))
+            let inside = move |i: i32, c: f32, h: f32| i as f32 * 4.0 > c - h + 0.75 && (i + 1) as f32 * 4.0 < c + h - 0.75;
+            (r(z - hz)..=r(z + hz)).flat_map(move |j| (r(x - hx)..=r(x + hx)).map(move |i| ((i, j), inside(i, x, hx) && inside(j, z, hz))))
         })
-        .collect();
+        .fold(BTreeMap::new(), |mut m, (k, v)| {
+            *m.entry(k).or_insert(false) |= v;
+            m
+        });
     commands.insert_resource(Forest {
         mat,
         plain,
@@ -521,6 +562,7 @@ fn prepare(
         shown: BTreeMap::new(),
         laid: Vec3::MAX,
         paddy,
+        weeds: [fern, sasa, gr2, young],
         ready: false,
     });
 }
@@ -776,11 +818,17 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
             if d - half > *hi || d + half < *lo {
                 continue;
             }
-            let wet = (0..*big).flat_map(|j| (0..*big).map(move |i| (i, j))).filter(|(i, j)| f.paddy.contains(&(x * big + i, z * big + j))).count() as i32;
-            if wet > 0 {
+            let (mut wet, mut mud) = (false, true);
+            for (i, j) in (0..*big).flat_map(|j| (0..*big).map(move |i| (i, j))) {
+                let q = f.paddy.get(&(x * big + i, z * big + j));
+                wet |= q.is_some();
+                mud &= q == Some(&true);
+            }
+            if wet {
                 want.insert((k, x, z, true));
             }
-            if wet < big * big {
+            // 田にかかる区画でも、畔には草が生える
+            if !mud {
                 want.insert((k, x, z, false));
             }
         }

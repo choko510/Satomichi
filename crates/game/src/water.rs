@@ -4,7 +4,7 @@ use crate::ground::GroundMaterials;
 use crate::sim::Sim;
 use bevy::{
     asset::RenderAssetUsages,
-    light::{NotShadowCaster, NotShadowReceiver},
+    light::NotShadowCaster,
     mesh::{Indices, PrimitiveTopology},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
@@ -43,7 +43,8 @@ fn setup(
 ) {
     let mat = mats.add(WaterMat {
         base: StandardMaterial {
-            alpha_mode: AlphaMode::Blend,
+            // 不透明な物をすべて描いたあとの絵を読めるようにする。透け方と映り方はシェーダーで決める
+            specular_transmission: 1.0,
             perceptual_roughness: 0.06,
             reflectance: 0.35,
             ..default()
@@ -118,6 +119,5 @@ fn setup(
         MeshMaterial3d(mat),
         Transform::default(),
         NotShadowCaster,
-        NotShadowReceiver,
     ));
 }

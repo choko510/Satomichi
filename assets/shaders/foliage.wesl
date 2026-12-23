@@ -107,17 +107,17 @@ fn picture_lod(uv: vec2<f32>) -> f32 {
 
 // 木ごとの葉の色。広葉樹は深緑から黄緑まで大きくちがい、花や若葉で明るい木が混じる
 fn hue(code: u32, v: f32) -> vec3<f32> {
-    if (code == 12u || code == 20u) { return mix(vec3(1.0, 1.05, 0.75), vec3(1.6, 1.3, 0.75), v); }
+    if (code == 12u || code == 20u) { return mix(vec3(0.78, 0.86, 0.6), vec3(1.2, 1.05, 0.62), v); }
     let conifer = code <= 1u || code == 11u || code == 5u || code == 6u || code == 15u || code == 16u || code == 19u;
-    if (conifer) { return mix(vec3(0.62, 0.72, 0.52), vec3(1.12, 1.02, 0.66), v); }
+    if (conifer) { return mix(vec3(0.44, 0.58, 0.46), vec3(0.86, 0.86, 0.58), v); }
     let broad = code == 2u || code == 3u || code == 4u || code == 10u || code >= 15u || code == 7u;
     if (!broad) { return mix(vec3(0.7, 0.88, 0.78), vec3(1.32, 1.12, 0.78), v); }
-    return mix(vec3(0.76, 0.9, 0.6), vec3(1.6, 1.34, 0.72), v) * mix(vec3(1.0), vec3(1.5, 1.32, 0.8), smoothstep(0.8, 0.95, fract(v * 13.7)));
+    return mix(vec3(0.72, 0.88, 0.56), vec3(1.75, 1.46, 0.72), v) * mix(vec3(1.0), vec3(1.5, 1.32, 0.8), smoothstep(0.8, 0.95, fract(v * 13.7)));
 }
 
 struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32 }
 
-fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, instance: u32) -> Placed {
+fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume: bool, instance: u32) -> Placed {
     let m = mesh_functions::get_world_from_local(instance);
     let code = u32(uv1.x + 0.5);
     let kind = (code >> 5u) & 7u;
@@ -140,12 +140,23 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     if (kind == 2u) { grow = f32(cell.r == 0u) * smoothstep(0.50, 0.58, big + (r - 0.5) * 0.25) * mix(0.75, 1.2, r); }
     if (kind == 3u) { grow = f32(cell.r == 0u) * smoothstep(0.47, 0.41, big + (r - 0.5) * 0.2) * mix(0.7, 1.25, r); }
     if (kind == 4u) { grow = f32(cell.r == 5u) * mix(0.9, 1.1, r); }
-    if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.6, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
-    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.6, 0.72, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
+    if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.63, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
+    // 穂の出た株は、いくつかに1つ
+    if (kind == 5u && plume && fract(r * 23.0) > 0.16) { grow = 0.0; }
+    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.6, 0.69, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
     if (kind == 7u) { grow = f32(cell.r == 0u) * step(r, 0.42) * mix(0.6, 1.5, r * 2.0); }
+    // 岩や吹き付けの斜面：割れ目や継ぎ目にたまった土から、まばらに生える
+    let wall = cell.r == 8u || cell.r == 9u;
+    // 坑口の上のように、ほとんど垂直な所には生えない
+    if (wall && (kind == 1u || kind == 6u || kind == 7u)) {
+        let rise = max(abs(textureLoad(heights, clamp(c + vec2(1, 0), vec2(0), dim - 1), 0).r - textureLoad(heights, clamp(c - vec2(1, 0), vec2(0), dim - 1), 0).r),
+            abs(textureLoad(heights, clamp(c + vec2(0, 1), vec2(0), dim - 1), 0).r - textureLoad(heights, clamp(c - vec2(0, 1), vec2(0), dim - 1), 0).r));
+        let need = select(0.6, 0.7, cell.r == 9u) + 0.05 * f32(kind != 1u);
+        if (rise < 2.3) { grow = step(need, fbm2(root * 0.55 + 70.0) * 0.75 + fract(r * 11.0) * 0.36) * mix(0.55, 1.25, fract(r * 5.0)); }
+    }
     grow *= reach(code >> 8u, distance(view.lod_view_world_position, vec3(root.x, height_lerp(root), root.y)), hash21(root * 5.3));
     // 新しい土と踏み固めた土には生えない
-    grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0);
+    if (cell.r != 9u) { grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0); }
     if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
     let base = vec3(root.x, height_lerp(root), root.y);
     let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
@@ -201,7 +212,7 @@ fn vertex(vertex_in: Vertex) -> Vary {
     let nor = vec3(0.0, 1.0, 0.0);
 @else
     let nor = v.normal;
-    var q = place(v.position, nor, v.uv_b, v.color, vertex_in.instance_index);
+    var q = place(v.position, nor, v.uv_b, v.color, v.uv.x > 0.49, vertex_in.instance_index);
     var color = v.color;
     let code = u32(v.uv_b.x + 0.5) & 31u;
     let tree = far_tree(code);
@@ -328,7 +339,7 @@ fn sky_light(n: vec3<f32>) -> vec3<f32> {
 // 遠くの葉だけの、軽い光の計算。日光、影、空の光、裏から透ける光を1回ずつ足す。
 // 汎用の計算は影を2回、空を4回読むので、葉が何枚も重なる森では3倍以上重い
 @if(!PREPASS_PIPELINE)
-fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, through: f32, occ: vec3<f32>, z: f32, xy: vec2<f32>, lift: f32, wide: f32) -> vec3<f32> {
+fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, through: f32, occ: vec3<f32>, z: f32, xy: vec2<f32>, lift: f32, wide: f32, crown: vec3<f32>) -> vec3<f32> {
     let front = color * (1.0 - through);
     let back = color * through;
     let v = normalize(view.world_position.xyz - p.xyz);
@@ -347,6 +358,8 @@ fn far_leaf(p: vec4<f32>, n: vec3<f32>, side: vec3<f32>, color: vec3<f32>, throu
         let mu = dot(l, q / r);
         e *= lighting::sample_transmittance_lut(r, mu) * calculate_visible_sun_ratio(a, r, mu, (*light).sun_disk_angular_size);
 }
+        // 樹冠の、太陽と反対の側は、自分の葉の影に入る
+        if (any(crown != vec3(0.0))) { e *= mix(0.12, 1.0, smoothstep(-0.35, 0.5, dot(crown, l))); }
         if (any(e > vec3(0.0)) && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             // 遠くの木は、葉の形ではなく単純な立体で影を落とす（foliage.rs の HULL）。葉が自分の木の立体に隠れないよう、太陽の側へ抜けたところで調べる
             let step = max(lift, wide * 0.5 / max(length(l.xz), 0.4));
@@ -375,8 +388,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let n = normalize((b.right * t.x + b.up * t.y) * 1.25 + b.out * t.z + vec3(0.0, 1e-4, 0.0));
         // 下のほうは、まわりの木にさえぎられて空があまり見えない
         let open = mix(0.4, 1.0, smoothstep(0.05, 0.8, in.uv.y));
+        // 樹冠を、大きな丸いかたまりがいくつか重なったものとみなす
+        let q = vec2((in.uv.x - 0.5) * 2.1, (in.uv.y - 0.52) * 1.9);
+        let puff = (vec2(vnoise2(in.uv * 5.0 + in.color.g * 60.0), vnoise2(in.uv * 5.0 + in.color.g * 60.0 + 19.0)) - 0.5) * 1.5;
+        let s = q + puff;
+        let crown = normalize(b.right * s.x + b.up * s.y + b.out * sqrt(max(1.0 - dot(s, s), 0.05)));
         var out: FragmentOutput;
-        out.color = vec4(far_leaf(in.world_position, n, n, c.rgb * hue(code, in.color.g) * vec3(1.0, 1.0, 0.92), 0.32, vec3(open), view_z, in.position.xy, 0.0, in.color.b), 1.0);
+        out.color = vec4(far_leaf(in.world_position, n, n, c.rgb * hue(code, in.color.g) * vec3(1.0, 1.0, 0.92), 0.32, vec3(open), view_z, in.position.xy, 0.0, in.color.b, crown), 1.0);
         pbr.N = n;
         pbr.material.base_color = vec4(c.rgb, 1.0);
         out.color = main_pass_post_lighting_processing(pbr, out.color);
@@ -406,6 +424,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             color = mix(vec3(0.085, 0.15, 0.035), vec3(0.17, 0.18, 0.05), smoothstep(0.35, 0.75, patchy)) * (1.0 - 0.45 * smoothstep(0.05, 0.0, abs(k - 0.5)));
             color = mix(color, vec3(0.42, 0.45, 0.36), smoothstep(0.06, 0.02, abs(k - 0.57)) * 0.7);
         }
+        if ((code == 31u || code == 30u) && distance(p, view.world_position.xyz) < 60.0) {
+            // 縦に長く裂けた樹皮。細い帯が重なり、間に深い溝ができる
+            let q = vec2(in.uv.x * 13.0 + vnoise2(vec2(in.uv.x * 6.0, in.uv.y * 2.4)) * 1.3, in.uv.y * 1.5);
+            let strip = vnoise2(q) * 0.62 + vnoise2(q * vec2(2.7, 2.1) + 9.0) * 0.38;
+            let strong = select(0.55, 1.0, code == 31u) * smoothstep(60.0, 12.0, distance(p, view.world_position.xyz));
+            let gx = (vnoise2(q + vec2(0.25, 0.0)) - vnoise2(q - vec2(0.25, 0.0))) * 1.6;
+            n = normalize(n - side * gx * strong);
+            color *= mix(1.0, mix(0.28, 1.35, smoothstep(0.28, 0.66, strip)), strong);
+            // 古い皮は灰色にさらされる
+            color = mix(color, vec3(dot(color, vec3(0.33))) * vec3(1.12, 1.02, 0.92), 0.45 * smoothstep(0.45, 0.7, strip));
+        }
         // くぼみは暗く、日の当たらない側には苔が付く
         color *= mix(0.42, 1.12, a.a);
         let moss = smoothstep(0.5, 0.75, patchy + n.z * 0.12) * f32(code != 29u) * 0.6;
@@ -429,6 +458,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let v = in.color.g;
         color = a.rgb * hue(code, v) * mix(0.5, 1.0, ao);
         color = mix(color, vec3(0.34, 0.27, 0.12) * (0.35 + 2.6 * a.g), in.color.a * 0.8);
+        // すすきの穂は、日に焼けた薄茶
+        if (code == 14u && in.uv.x > 0.49) { color *= vec3(0.62, 0.52, 0.38); }
         pbr.material.perceptual_roughness = 0.62;
         pbr.material.reflectance = vec3(0.32);
         pbr.material.diffuse_transmission = 0.32;
@@ -453,7 +484,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     if (away + hash21(floor(in.position.xy)) * 10.0 > 35.0 && !lamps) {
         out.color = vec4(far_leaf(in.world_position, n, pbr.world_normal, color, pbr.material.diffuse_transmission,
             pbr.diffuse_occlusion, view_z, in.position.xy,
-            4.0 * smoothstep(36.0, 60.0, away) * f32(code < 28u), 0.0), 1.0);
+            4.0 * smoothstep(36.0, 60.0, away) * f32(code < 28u), 0.0, vec3(0.0)), 1.0);
     } else {
         out.color = apply_pbr_lighting(pbr);
     }

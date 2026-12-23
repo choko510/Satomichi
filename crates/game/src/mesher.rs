@@ -127,8 +127,9 @@ impl Field {
                         let up = ((base[1] + y as i32 - 1) * CELL - h) as f32 / CELL as f32;
                         if up > cave {
                             f = up;
-                            out.top[i] = true;
                         }
+                        // 近くに空間のない岩は、急な斜面で地表まで遠く見えても、地表の側とみなす
+                        out.top[i] = up > cave || c == 127;
                     }
                     // ちょうど 0 だと面が決まらないので、岩の側に寄せる
                     let f = if f == 0.0 { -1e-6 } else { f };
@@ -194,21 +195,29 @@ impl Field {
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
         n = n.map(|v| v / l);
         let s = if fa < 0.0 { (self.surf[ia], self.surf[ib]) } else { (self.surf[ib], self.surf[ia]) };
-        // 岩の側の状態を使う。吹き付けは空間の側にも付くので両方を見る
-        let is = |k: u8| {
-            if s.0 == k {
-                1.0
-            } else if s.1 == k && k == surf::SHOTCRETE {
-                0.8
-            } else {
-                0.0
+        let is = |k: u8| f32::from(s.0 == k);
+        // 吹き付けは、まわりの表面のマスのうち、付いている割合にする。1マスごとの有無のままだと、縁が菱形の格子に見える
+        let coat = |p: [usize; 3]| {
+            let r = |v: usize| v.max(1) - 1..=(v + 1).min(P - 1);
+            let (mut on, mut all) = (0.0, 0.0);
+            for y in r(p[1]) {
+                for z in r(p[2]) {
+                    for i in r(p[0]).map(|x| at(x, y, z)).filter(|i| self.f[*i].abs() < 1.1) {
+                        all += 1.0;
+                        on += f32::from(self.surf[i] == surf::SHOTCRETE);
+                    }
+                }
             }
+            on / f32::max(all, 1.0)
         };
+        let shot = coat(a) + (coat(b) - coat(a)) * t;
+        // 岩と空間の両側に付くので、半分を超えれば一面とみなす
+        let shot = (shot * 1.5).min(1.0);
         // 地表の面は、両端とも地表が近いか、「上が空、下が岩」の縦の辺で見分ける
         let top = f32::from((self.top[ia] && self.top[ib]) || (axis == 1 && fa < 0.0 && self.top[ib]));
         m.pos.push(p.map(|v| v * 0.25));
         m.normal.push(n);
-        m.color.push([is(surf::SHOTCRETE), is(surf::RUBBLE), is(surf::ASPHALT), top]);
+        m.color.push([shot, is(surf::RUBBLE), is(surf::ASPHALT), top]);
         m.pos.len() as u32 - 1
     }
 }

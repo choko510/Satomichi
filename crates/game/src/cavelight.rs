@@ -329,8 +329,25 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
     for (t, ..) in &cams {
         let eye = t.translation();
         open = open.max(cave.sample(eye).w);
+        // 開けた所では、見ている先に日が当たっているか。山の陰の谷では、目が少し暗さに慣れる
+        let toward = crate::sky::sun_direction(sky.hour);
+        let sunny = |d: Vec3| {
+            let hidden = |from: Vec3, d: Vec3, far: f32| {
+                let mut s = 1.5;
+                while s < far {
+                    let p = from + d * s;
+                    if sim.surface(p.x, p.z) > p.y {
+                        return Some(p);
+                    }
+                    s *= 1.13;
+                }
+                None
+            };
+            hidden(eye, d, 260.0).is_none_or(|p| hidden(p + Vec3::Y * 0.8, toward, 220.0).is_none())
+        };
         for (x, y) in [(0.0, 0.0), (-0.42, 0.0), (0.42, 0.0), (0.0, 0.24), (0.0, -0.24)] {
             let d = (*t.forward() + *t.right() * x + *t.up() * y).normalize();
+            let lit = sunny(d);
             let hit = crate::machines::ray(&sim, eye, d, 26.0);
             let end = hit.unwrap_or(eye + d * 26.0) - d * 0.5;
             // 照明が当たっている面は、照り返しよりずっと明るい
@@ -344,7 +361,7 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             };
             for (p, w, add) in [(eye.lerp(end, 0.4), 0.6, 0.0), (end, 1.0, direct)] {
                 let l = cave.sample(p);
-                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w > 0.98 { 2.2 } else { 1.0 };
+                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w <= 0.98 { 1.0 } else if lit { 2.2 } else { 1.15 };
                 want += (lux.max(0.1) / 2.5).log2() * w;
                 n += w;
             }
@@ -353,7 +370,10 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
     if n == 0.0 {
         return;
     }
-    let target = (want / n - 0.35 + dusk * open * 0.9).clamp(NIGHT, 13.4) + sky.ev;
+    let level = want / n;
+    // 暗い坑内では、目が慣れても外ほどには明るく見えない。灯りの届かない所は闇のまま残す
+    let gloom = (12.4 - level).clamp(0.0, 9.0) * 0.17 * (1.0 - open);
+    let target = (level - 0.35 + gloom + dusk * open * 0.9).clamp(NIGHT, 13.4) + sky.ev;
     let k = 1.0 - (-time.delta_secs() * 2.2).exp();
     let ev = match cave.ev {
         Some(e) if !sky.instant => e + (target - e) * k,
@@ -372,7 +392,8 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             }
             mouth = if mouth >= 60.0 { 4000.0 } else { mouth.max(0.5) };
         }
-        a.sky_max_samples = (mouth * 100.0) as u32;
+        // 下の19桁が出口までの距離（cm）、上の13桁が雲の流れ（0.25秒ごと）
+        a.sky_max_samples = (mouth * 100.0) as u32 | ((time.elapsed_secs() * 4.0) as u32 & 0x1FFF) << 19;
     }
 }
 

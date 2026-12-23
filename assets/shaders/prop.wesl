@@ -1,6 +1,6 @@
 // 重機、建物、小物。頂点色の遮蔽と角のはげ、場所ごとの汚れ、坑内の光を足す。
 
-import super::common::{fbm3, vnoise3, cave_light};
+import super::common::{fbm2, fbm3, vnoise2, vnoise3, hash21, cave_light};
 import bevy_pbr::render::{
     mesh_functions,
     mesh_view_bindings::view,
@@ -13,12 +13,46 @@ struct Prop {
     // 種類（0 塗装や木、1 窓、2 灯り、3 ガラス、4 尾灯）、汚れ、角のはげ、予備
     kind: vec4<f32>,
     base: vec4<f32>,
+    // 貼る絵の番号（ground.wesl と同じ並び。負なら無し）、1枚の大きさ（m）、
+    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン）、色の残し方
+    skin: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var light_vol: texture_3d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var vol_samp: sampler;
 // 0 = 光の格子の始まりと空の明るさ、1 = 窓の明かり、雨、光の格子の幅と高さ
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var info: texture_2d<f32>;
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var tex_a: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var tex_samp: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var tex_b: texture_2d_array<f32>;
+
+struct Skin { color: vec3<f32>, height: f32, normal: vec3<f32>, rough: f32, ao: f32 }
+
+// 部品の座標で、3方向から絵を貼る。n は部品の座標での面の向き
+fn skin(layer: u32, q: vec3<f32>, n: vec3<f32>) -> Skin {
+    var o = Skin(vec3(0.0), 0.0, vec3(0.0), 0.0, 0.0);
+    var w = pow(abs(n) + vec3(1e-4), vec3(8.0));
+    w /= w.x + w.y + w.z;
+    let finer = exp2(view.mip_bias);
+    let dx = dpdx(q) * finer;
+    let dy = dpdy(q) * finer;
+    for (var k = 0; k < 3; k++) {
+        if (w[k] < 0.02) { continue; }
+        let uv = select(select(vec2(q.x, -q.y), q.xz, k == 1), vec2(q.z, -q.y), k == 0);
+        let ux = select(select(vec2(dx.x, -dx.y), dx.xz, k == 1), vec2(dx.z, -dx.y), k == 0);
+        let uy = select(select(vec2(dy.x, -dy.y), dy.xz, k == 1), vec2(dy.z, -dy.y), k == 0);
+        let a = textureSampleGrad(tex_a, tex_samp, uv, layer, ux, uy);
+        let b = textureSampleGrad(tex_b, tex_samp, uv, layer, ux, uy);
+        let d = b.rg * 2.0 - 1.0;
+        o.color += a.rgb * w[k];
+        o.height += a.a * w[k];
+        o.rough += b.b * w[k];
+        o.ao += b.a * w[k];
+        o.normal += select(select(vec3(d.x, d.y, 0.0), vec3(d.x, 0.0, -d.y), k == 1), vec3(0.0, d.y, d.x), k == 0) * w[k];
+    }
+    return o;
+}
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
@@ -46,18 +80,126 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let light = cave_light(light_vol, vol_samp, p, pbr.world_normal, vec4(i0.xyz, 0.3), vol_size, 1.0);
     let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
     var glow = vec3(0.0);
-    if (kind == 0u) {
+    let class_ = u32(prop.skin.z + 0.5);
+    // 部品の座標での面の向き
+    let gn = normalize(in.world_normal) * select(-1.0, 1.0, is_front);
+    let ln = normalize(vec3(dot(gn, m[0].xyz), dot(gn, m[1].xyz), dot(gn, m[2].xyz)));
+    let away = distance(p, view.world_position.xyz);
+    let close = 1.0 - smoothstep(12.0, 45.0, away);
+    // 面に沿った横の位置。立った面を流れる雨だれに使う
+    // 動かないコンクリートや石は、世界の座標で模様を付ける。となりの部品との境目で、汚れが切れない
+    let fixed_ = class_ == 1u;
+    let mn = select(ln, gn, fixed_);
+    let u = select(q, p, fixed_);
+    let run = dot(u, normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)));
+    let steep = 1.0 - up;
+    // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う
+    let own = select(m[3].xz, vec2(0.0), fixed_);
+    let drips = fbm2(vec2(run * 3.1, u.y * 0.28) + own) * 0.6 + vnoise2(vec2(run * 17.0, u.y * 0.7) + own.yx) * 0.4;
+    var bump = vec3(0.0);
+    if (prop.skin.x >= 0.0) {
+        let s = skin(u32(prop.skin.x + 0.5), q / prop.skin.y, ln);
+        let grey = dot(s.color, vec3(0.2126, 0.7152, 0.0722));
+        // 絵の明暗だけを使い、色は部品のものを残す
+        base = vec4(mix(base.rgb * clamp(grey / 0.22, 0.35, 1.9), s.color, prop.skin.w), 1.0);
+        bump = s.normal * 1.1;
+        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(mix(1.0, s.ao, 0.8)));
+        pbr.material.perceptual_roughness = clamp(mix(pbr.material.perceptual_roughness, s.rough, 0.7), 0.05, 1.0);
+    }
+    if (class_ == 1u) {
+        // 年を経たコンクリートと石：黒い雨だれ、むら、苔と地衣
+        let blot = fbm3(u * 0.9);
+        base = vec4(base.rgb * mix(vec3(0.62, 0.58, 0.51), vec3(1.0, 0.98, 0.94), smoothstep(0.3, 0.7, blot)), 1.0);
+        base = vec4(base.rgb * mix(1.0, 0.36, smoothstep(0.45, 0.68, drips) * steep), 1.0);
+        // すみと下の縁は汚れがたまって暗い
+        base = vec4(base.rgb * mix(0.45, 1.0, smoothstep(0.2, 0.9, c.r + (blot - 0.5) * 0.4)), 1.0);
+        let moss = smoothstep(0.5, 0.7, fbm3(u * 0.8 + 9.0) * 0.4 + fbm3(u * 2.7 + 19.0) * 0.17 + vnoise3(u * 11.0) * 0.18 + up * 0.22 + smoothstep(1.6, 0.0, q.y) * 0.13);
+        base = vec4(mix(base.rgb, vec3(0.058, 0.072, 0.028), moss * 0.78), 1.0);
+        pbr.material.perceptual_roughness = 0.93;
+    } else if (class_ == 4u) {
+        // 瓦：1枚ごとに焼き色が違い、重なりの下に影が入る
+        let tile = vec2(floor(run / 0.27), floor(q.y / 0.16));
+        base = vec4(base.rgb * mix(0.75, 1.55, hash21(tile + floor(m[3].xz))) * mix(0.8, 1.15, fbm3(q * 1.3)), 1.0);
+        let moss = smoothstep(0.6, 0.76, fbm3(q * 1.1 + 5.0) * 0.7 + vnoise3(q * 8.0) * 0.25);
+        base = vec4(mix(base.rgb, vec3(0.085, 0.09, 0.045), moss * 0.55), 1.0);
+        pbr.material.perceptual_roughness = mix(0.34, 0.62, fbm3(q * 2.1));
+        pbr.material.reflectance = vec3(0.55);
+    } else if (class_ == 5u || class_ == 6u) {
+        // 板としっくい：足元のはね泥と、軒からの雨だれ
+        base = vec4(base.rgb * mix(1.0, 0.55, smoothstep(0.5, 0.72, drips) * steep) * mix(0.8, 1.1, fbm3(q * 1.5)), 1.0);
+        let splash = smoothstep(0.9, 0.0, q.y + (fbm3(q * 3.0) - 0.5) * 0.9) * steep;
+        base = vec4(mix(base.rgb, vec3(0.12, 0.095, 0.065), splash * 0.6), 1.0);
+    } else if (class_ == 9u) {
+        // トタン：色あせ、さび、波の間の汚れ
+        base = vec4(base.rgb * mix(0.7, 1.25, fbm3(q * 0.8)), 1.0);
+        let rust = smoothstep(0.52, 0.7, fbm3(q * vec3(1.6, 0.6, 1.6) + 3.0) * 0.7 + vnoise3(q * 11.0) * 0.28);
+        base = vec4(mix(base.rgb, vec3(0.16, 0.062, 0.025) * mix(0.6, 1.3, vnoise3(q * 23.0)), rust * 0.75), 1.0);
+        pbr.material.perceptual_roughness = mix(0.5, 0.9, rust);
+    } else if (class_ == 8u) {
+        base = vec4(base.rgb * mix(0.62, 1.3, fbm3(q * 1.9 + m[3].y)) * mix(0.8, 1.15, vnoise3(q * 13.0)) * (1.0 + c.g * 0.35), 1.0);
+        pbr.material.perceptual_roughness = 0.92;
+        // 水ぎわ：ぬれて黒く光り、その上に苔と乾いた水の跡
+        let soaked = c.b;
+        let moss = smoothstep(0.55, 0.7, fbm3(q * 1.4 + 20.0) + up * 0.12) * step(0.0001, prop.kind.w) * (1.0 - soaked);
+        base = vec4(mix(base.rgb, vec3(0.055, 0.07, 0.026), moss * 0.7) * mix(1.0, 0.36, soaked), 1.0);
+        pbr.material.perceptual_roughness = mix(0.92, 0.24, soaked);
+    }
+    if (any(bump != vec3(0.0))) {
+        let b = bump - ln * dot(bump, ln);
+        let w = m[0].xyz * b.x + m[1].xyz * b.y + m[2].xyz * b.z;
+        pbr.N = normalize(pbr.N + w / length(m[1].xyz) * mix(0.35, 1.0, close));
+    }
+    if (class_ == 10u) {
+        // 看板：うすい雨だれと、日焼け
+        base = vec4(base.rgb * (1.0 - smoothstep(0.5, 0.75, drips) * steep * 0.3) * mix(0.8, 1.05, fbm3(q * 3.0)), 1.0);
+        pbr.material.perceptual_roughness = 0.5;
+    }
+    if (kind == 0u && (class_ == 0u || class_ == 2u || class_ == 3u || class_ == 7u)) {
         let n = fbm3(q * 2.3);
         let fine = vnoise3(q * 21.0);
-        // 角の塗装がはげて、下の金属が出る
-        let bare = smoothstep(0.55, 0.8, c.g * (0.45 + n) * prop.kind.z + fine * 0.12 * c.g);
-        base = vec4(mix(base.rgb, vec3(0.2, 0.17, 0.14), bare * 0.85), 1.0);
-        pbr.material.metallic = mix(pbr.material.metallic, 0.7, bare);
+        let grain = vnoise3(q * 74.0);
+        // 日焼けと、板ごとのくすみ
+        base = vec4(mix(base.rgb, vec3(dot(base.rgb, vec3(0.3, 0.6, 0.1))) * 1.05, 0.42 * prop.kind.y * smoothstep(0.3, 0.65, n)), 1.0);
+        if (class_ == 2u || class_ == 0u) {
+            // 角の塗装がはげて、まず下塗りの暗い色、次に磨かれた鉄が出る。平らな面には、石にこすれた引っかき傷
+            let hit = c.g * (0.45 + n) * prop.kind.z + (fine - 0.5) * 0.3 * c.g + (grain - 0.5) * 0.12;
+            let s1 = vnoise3(q * vec3(5.0, 90.0, 9.0) + n * 3.0);
+            let s2 = vnoise3(q * vec3(80.0, 6.0, 11.0) + n * 5.0);
+            let scrape = smoothstep(0.86, 0.94, max(s1, s2)) * smoothstep(0.5, 0.66, fbm3(q * 1.9 + 31.0)) * prop.kind.z * close;
+            let bare = max(smoothstep(0.5, 0.62, hit), scrape * 0.8);
+            let steel_ = smoothstep(0.62, 0.78, hit);
+            base = vec4(mix(base.rgb, vec3(0.075, 0.05, 0.036), bare * 0.9), 1.0);
+            base = vec4(mix(base.rgb, vec3(0.42, 0.4, 0.37), steel_), 1.0);
+            pbr.material.metallic = mix(pbr.material.metallic, 0.9, steel_);
+            pbr.material.perceptual_roughness = mix(mix(pbr.material.perceptual_roughness, 0.8, bare), 0.34, steel_);
+            // 継ぎ目から流れたさびと油の筋
+            let ooze = smoothstep(0.56, 0.74, drips) * steep * smoothstep(1.0, 0.55, c.r) * prop.kind.y;
+            base = vec4(mix(base.rgb, vec3(0.055, 0.035, 0.02), ooze * 0.7), 1.0);
+            // 雨だれの細い筋
+            base = vec4(base.rgb * (1.0 - smoothstep(0.52, 0.75, drips) * steep * 0.3), 1.0);
+        } else if (class_ == 3u) {
+            // 地の金属：細かい傷で光り方が変わり、くぼみにさびが残る
+            let brushed = vnoise3(q * vec3(60.0, 7.0, 60.0)) * 0.5 + grain * 0.5;
+            pbr.material.perceptual_roughness = clamp(pbr.material.perceptual_roughness * mix(0.65, 1.7, brushed * 0.6 + n * 0.4), 0.08, 0.95);
+            let rust = smoothstep(0.5, 0.72, n * 0.7 + (1.0 - c.r) * 0.35 + (fine - 0.5) * 0.25 - c.g * 0.3) * prop.kind.y;
+            base = vec4(mix(base.rgb * mix(0.72, 1.12, n), vec3(0.12, 0.052, 0.024) * mix(0.6, 1.4, fine), rust * 0.75), 1.0);
+            pbr.material.metallic = mix(pbr.material.metallic, 0.1, rust);
+            pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.9, rust);
+        } else {
+            // ゴム：白っぽくこすれ、溝に粉がたまる
+            base = vec4(mix(base.rgb, vec3(0.085, 0.078, 0.068), smoothstep(0.35, 0.75, n) * 0.7 + c.g * 0.25), 1.0);
+        }
         // 土ぼこりは下と上向きの面、すき間に多い
-        let low = smoothstep(1.8, 0.0, q.y + (n - 0.5) * 0.8);
-        let dust = saturate((low * 0.55 + up * 0.3 + (1.0 - c.r) * 0.4) * smoothstep(0.25, 0.7, n + fine * 0.15)) * prop.kind.y;
-        base = vec4(mix(base.rgb, vec3(0.21, 0.165, 0.115), dust), 1.0);
+        let low = smoothstep(1.7, 0.0, q.y + (n - 0.5) * 1.1);
+        let dust = saturate((low * 0.6 + up * 0.45 + (1.0 - c.r) * 0.5) * smoothstep(0.22, 0.66, n + fine * 0.2)) * prop.kind.y;
+        base = vec4(mix(base.rgb, vec3(0.2, 0.165, 0.12) * mix(0.75, 1.15, fine), dust * 0.8), 1.0);
         pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness * mix(0.8, 1.2, fine), 0.95, dust);
+        // はねた泥。足まわりに厚く、上へいくほどまばら
+        let clod = fbm3(q * 7.0 + 3.0) * 0.6 + vnoise3(q * 31.0) * 0.4;
+        let mud = smoothstep(0.6, 0.7, clod + low * 0.3 - 0.13 - c.g * 0.12) * prop.kind.y * smoothstep(0.02, 0.35, low);
+        base = vec4(mix(base.rgb, vec3(0.095, 0.068, 0.045) * mix(0.7, 1.25, grain), mud * 0.92), 1.0);
+        pbr.material.metallic *= 1.0 - max(mud, dust * 0.8);
+        pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.97, mud);
         base = vec4(base.rgb * mix(0.86, 1.1, n), 1.0);
     } else if (kind == 1u) {
         // 家ごとに、灯る窓と暗い窓がある
@@ -77,7 +219,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.perceptual_roughness = clamp(mix(pbr.material.perceptual_roughness, 0.18, wet * 0.7), 0.06, 1.0);
     base = vec4(base.rgb * (1.0 - wet * 0.3), base.a);
     pbr.material.base_color = base;
-    pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * (1.0 - cave);
+    // 足元の地面との間は、空があまり見えない
+    let foot = mix(0.55, 1.0, smoothstep(0.0, 0.45, q.y)) + 0.45 * step(q.y, -0.02);
+    pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao * min(foot, 1.0))) * (1.0 - cave);
     pbr.specular_occlusion *= mix(ao, 1.0, 0.3) * mix(1.0, light.a, cave);
     let sky_in = vec3(0.86, 0.95, 1.06) * light.a * i0.w * cave;
     let bounce = (light.rgb + sky_in) * base.rgb * (1.0 - pbr.material.metallic * 0.6) * ao * 0.3183;

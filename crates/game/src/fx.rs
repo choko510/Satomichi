@@ -142,13 +142,27 @@ fn setup(
     mut mats: ResMut<Assets<DustMat>>,
     mut props: ResMut<Assets<crate::props::PropMat>>,
 ) {
-    let (chunk, _) = models.mesh("chunk");
+    // 砕けた岩：大きいかけら1つに、細かい石と土のかたまりを寄せたもの
+    let shapes: Vec<_> = (0..4).map(|k| crate::stones::rock(k + 40, 3, 0.12)).collect();
+    let small: Vec<_> = (0..4).map(|k| crate::stones::rock(k + 60, 1, 0.12)).collect();
+    let chunks: Vec<_> = shapes.iter().map(|r| { let mut h = crate::stones::Heap::default(); h.add(r, Transform::from_scale(Vec3::splat(1.1)), f32::MIN); meshes.add(h.mesh()) }).collect();
+    let piles: Vec<_> = (0..4).map(|k: i32| {
+        let mut h = crate::stones::Heap::default();
+        let u = |i: i32, c: i32| crate::foliage::rnd(k * 97 + i, c, 611);
+        for i in 0..56 {
+            let size = if i == 0 { 0.62 + 0.3 * u(0, 1) } else { 0.05 + 0.32 * u(i, 1) * u(i, 2) * u(i, 10) };
+            let at = Vec3::new((u(i, 3) - 0.5) * 2.6, size * 0.35 + if i == 0 { 0.1 } else { 0.3 * u(i, 4) }, (u(i, 5) - 0.5) * 2.2);
+            let t = Transform::from_translation(at).with_rotation(Quat::from_euler(EulerRot::YXZ, u(i, 6) * 6.3, u(i, 7) * 6.3, u(i, 8) * 6.3)).with_scale(Vec3::splat(size));
+            h.add(if i < 6 { &shapes[(u(i, 9) * 3.99) as usize] } else { &small[(u(i, 9) * 3.99) as usize] }, t, f32::MIN);
+        }
+        meshes.add(h.mesh())
+    }).collect();
     let rock = ROCK.map(|c| models.tinted("chunk", Color::linear_rgb(c[0], c[1], c[2]), &mut props));
-    let one = |c: &mut Commands| {
-        c.spawn((Mesh3d(chunk.clone()), MeshMaterial3d(rock[0].clone()), Transform::from_scale(Vec3::ZERO), Visibility::Hidden)).id()
+    let one = |c: &mut Commands, m: &Handle<Mesh>| {
+        c.spawn((Mesh3d(m.clone()), MeshMaterial3d(rock[0].clone()), Transform::from_scale(Vec3::ZERO), Visibility::Hidden)).id()
     };
-    let entities = (0..BITS).map(|_| one(&mut commands)).collect();
-    let load = (0..LOAD).map(|_| one(&mut commands)).collect();
+    let entities = (0..BITS).map(|k| one(&mut commands, &chunks[k % 4])).collect();
+    let load = (0..LOAD).map(|k| one(&mut commands, &piles[k % 4])).collect();
     let mesh = meshes.add(empty());
     commands.spawn((
         Name::new("粉じん"),
@@ -424,9 +438,9 @@ fn belt_load(
         let on = belt.moving() > 0.02 && u(3) < 0.9;
         match belt.along(s).filter(|_| on) {
             Some((p, side)) => {
-                *t = Transform::from_translation(p + side * (u(5) - 0.5) * 0.44 + Vec3::Y * 0.06)
-                    .with_rotation(Quat::from_scaled_axis(Vec3::new(u(7), u(11), u(17)) * 6.0))
-                    .with_scale(Vec3::splat((0.12 + u(9) * 0.24) * belt.moving()));
+                *t = Transform::from_translation(p + side * (u(5) - 0.5) * 0.2 + Vec3::Y * 0.01)
+                    .with_rotation(Quat::from_rotation_y(u(7) * std::f32::consts::TAU))
+                    .with_scale(Vec3::splat((0.2 + u(9) * 0.07) * belt.moving()));
                 let m = &fx.mats[h as usize % 4];
                 if mat.0 != *m {
                     mat.0 = m.clone();

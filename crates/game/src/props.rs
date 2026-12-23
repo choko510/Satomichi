@@ -5,6 +5,7 @@ use crate::sim::Sim;
 use crate::sky::{Sky, sun_direction};
 use bevy::{
     asset::RenderAssetUsages,
+    camera::visibility::VisibilityRange,
     gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode},
     light::NotShadowCaster,
     mesh::{Indices, PrimitiveTopology},
@@ -22,6 +23,8 @@ pub type PropMat = ExtendedMaterial<StandardMaterial, PropExt>;
 pub struct PropParams {
     kind: Vec4,
     base: Vec4,
+    /// 貼る絵の番号、大きさ（m）、質感の種類、絵の色を残す割合
+    skin: Vec4,
 }
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct PropExt {
@@ -32,6 +35,30 @@ pub struct PropExt {
     light: Handle<Image>,
     #[texture(103, sample_type = "float", filterable = false)]
     info: Handle<Image>,
+    #[texture(104, dimension = "2d_array")]
+    #[sampler(105)]
+    tex_a: Handle<Image>,
+    #[texture(106, dimension = "2d_array")]
+    tex_b: Handle<Image>,
+}
+
+/// 素材の名前から、貼る絵と質感を決める。番号の意味は prop.wesl の `skin`。
+fn skin_of(name: &str) -> Vec4 {
+    let (layer, size, class, keep) = match name {
+        "concrete" | "ash" | "old" | "moss" => (18, 2.2, 1, 0.35),
+        "stone" => (12, 1.4, 1, 0.3),
+        "kawara" => (-1, 1.0, 4, 0.0),
+        "cedar_wall" | "plank" | "beam" | "wood" => (15, 1.8, 5, 0.12),
+        "plaster" | "cream" => (16, 1.6, 6, 0.0),
+        "tin" | "tin_blue" => (-1, 1.0, 9, 0.0),
+        "rock" => (0, 0.9, 8, 0.0),
+        "white" | "persimmon" | "ivory" | "stripe" | "frame" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
+        "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
+        "rubber" | "belt" | "dark" | "seat" | "duct" => (-1, 1.0, 7, 0.0),
+        // 看板や字など、色で読ませるもの
+        _ => (-1, 1.0, 10, 0.0),
+    };
+    Vec4::new(layer as f32, size, class as f32, keep)
 }
 impl MaterialExtension for PropExt {
     fn fragment_shader() -> ShaderRef {
@@ -71,6 +98,22 @@ impl Models {
                 if *glass {
                     commands.entity(k).insert(NotShadowCaster);
                 }
+                // ボルトやホースなどの細部は、見分けられる距離だけで描く。影は大きな部品に任せる。
+                // 瓦の1枚ずつなどは、離れると軽い形へ入れ替える
+                let part = p.name.as_str();
+                let reach = if part.starts_with("fine_") {
+                    commands.entity(k).insert(NotShadowCaster);
+                    Some((0.0..0.0, 34.0..42.0))
+                } else if part.starts_with("near_") {
+                    Some((0.0..0.0, 62.0..76.0))
+                } else if part.starts_with("far_") {
+                    Some((62.0..76.0, 1e6..1e6))
+                } else {
+                    None
+                };
+                if let Some((start_margin, end_margin)) = reach {
+                    commands.entity(k).insert(VisibilityRange { start_margin, end_margin, use_aabb: false });
+                }
             }
             if let Some(q) = p.parent {
                 commands.entity(e).insert(ChildOf(ids[q]));
@@ -86,9 +129,28 @@ impl Models {
         let mut m = mats.get(&self.mesh(name).1).expect("素材").clone();
         m.base.base_color = color;
         m.extension.params.base = color.to_linear().to_vec4();
-        m.extension.params.kind.y = 0.0;
-        m.extension.params.kind.z = 0.0;
+        m.extension.params.kind.y = 0.7;
+        m.extension.params.kind.z = 0.3;
+        // 川の石には苔が付く
+        m.extension.params.kind.w = f32::from(name == "loose_rock");
         mats.add(m)
+    }
+    /// 長く雨ざらしになった色。雨だれ、さび、はげが多い。
+    pub fn worn(&self, name: &str, color: Color, mats: &mut Assets<PropMat>) -> Handle<PropMat> {
+        let h = self.tinted(name, color, mats);
+        let mut m = mats.get_mut(&h).expect("素材");
+        (m.extension.params.kind.y, m.extension.params.kind.z) = (1.0, 0.75);
+        drop(m);
+        h
+    }
+    /// 名前のない素材を作る。`skin` は質感を借りる素材の名前。
+    pub fn made(&self, color: Color, metallic: f32, rough: f32, skin: &str, mats: &mut Assets<PropMat>) -> Handle<PropMat> {
+        let h = self.tinted("guardpost", color, mats);
+        let mut m = mats.get_mut(&h).expect("素材");
+        (m.base.metallic, m.base.perceptual_roughness) = (metallic, rough);
+        m.extension.params.skin = skin_of(skin);
+        drop(m);
+        h
     }
     /// 1つのメッシュと素材だけを取り出す（たくさん並べるもの用）。
     pub fn mesh(&self, name: &str) -> (Handle<Mesh>, Handle<PropMat>) {
@@ -135,7 +197,7 @@ impl Models {
     }
 }
 
-const FILES: [&str; 14] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works", "lift", "roller", "truck", "slope"];
+const FILES: [&str; 15] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works", "lift", "roller", "truck", "kei", "slope"];
 
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);
@@ -198,9 +260,14 @@ fn load(
                     _ => 0.0,
                 };
                 let glass = kind == 3.0;
+                let short = n.trim_start_matches("sm_");
+                // 人が働く場所の道具は、土にまみれている
+                let work = matches!(file, "props" | "works" | "site" | "slope");
+                // 石積みの石は、どれも同じ石の色にそろえる。苔はシェーダーが、つながった広がりで付ける
+                let color = if short == "moss" { Color::linear_rgb(0.27, 0.26, 0.22) } else { m.base_color };
                 let mat = PropMat {
                     base: StandardMaterial {
-                        base_color: m.base_color,
+                        base_color: color,
                         perceptual_roughness: m.perceptual_roughness,
                         metallic: m.metallic,
                         alpha_mode: if glass { AlphaMode::Blend } else { AlphaMode::Opaque },
@@ -209,11 +276,14 @@ fn load(
                     },
                     extension: PropExt {
                         params: PropParams {
-                            kind: Vec4::new(kind, if machine { 1.0 } else { 0.45 }, if machine { 1.0 } else { 0.25 }, 0.0),
-                            base: m.base_color.to_linear().to_vec4(),
+                            kind: Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 1.0 } else if work { 0.8 } else { 0.35 }, 0.0),
+                            base: color.to_linear().to_vec4(),
+                            skin: skin_of(short),
                         },
                         light: ground.light.clone(),
                         info: info.clone(),
+                        tex_a: ground.tex_a.clone(),
+                        tex_b: ground.tex_b.clone(),
                     },
                 };
                 (&**n, mats.add(mat))

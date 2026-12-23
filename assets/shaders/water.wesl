@@ -1,12 +1,17 @@
-// 水面。さざ波、深さによる色、浅瀬の白波、山の映り込み。
+// 水面。画面に描いた絵を使い、川底を屈折させて透かし、山や木や空を映す。
+// 映り込みは画面の奥行きをたどって探し、画面の外に出たぶんは地形の高さと空で補う。
 
 import super::common::{vnoise2, fbm2};
 import bevy_pbr::render::{
+    mesh_view_bindings as view_bindings,
     mesh_view_bindings::{view, globals},
     pbr_fragment::pbr_input_from_standard_material,
     forward_io::{VertexOutput, FragmentOutput},
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    view_transformations::{position_world_to_clip, position_ndc_to_world, depth_ndc_to_view_z, ndc_to_uv, uv_to_ndc},
 };
+import bevy_pbr::prepass::utils::prepass_depth;
+import bevy_render::maths::quat_rotate;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var heights: texture_2d<f32>;
 
@@ -19,13 +24,77 @@ fn ground(xz: vec2<f32>) -> f32 {
     return mix(a, b, f.y);
 }
 
-// q は「流れに沿った距離、流れの中心からの横の距離」。曲がるところでも模様がゆがまない。
-fn waves(p: vec2<f32>, q: vec2<f32>, speed: f32, t: f32) -> f32 {
-    let a = vnoise2(vec2(q.x * 0.9 - t * 1.5 * speed, q.y * 2.0)) * 0.5
-        + vnoise2(vec2(q.x * 2.3 - t * 2.6 * speed, q.y * 4.1 + 9.0)) * 0.28
-        + vnoise2(vec2(q.x * 5.7 - t * 3.9 * speed, q.y * 8.3 + 3.0)) * 0.14;
-    let still = (vnoise2(p * 1.6 + vec2(t * 0.35, t * 0.22)) + vnoise2(p * 3.4 - vec2(t * 0.28, t * 0.4)) * 0.5) * 0.08;
-    return mix(still, a, speed);
+// 流れの模様。2枚の模様を時間をずらして重ね、引き伸ばされる前に入れ替える（Valve の flow map と同じ考え方）。
+// q は「流れに沿った距離、流れの中心からの横の距離」。曲がるところでも模様がゆがまない
+fn ripples(q: vec2<f32>, run: f32, t: f32, fine: f32) -> f32 {
+    var h = 0.0;
+    for (var k = 0; k < 2; k++) {
+        let c = t * 0.45 + f32(k) * 0.5;
+        let f = fract(c);
+        let o = q - vec2(f * run * 2.2, 0.0) + vec2(floor(c) * 7.31, f32(k) * 3.7);
+        let w = 1.0 - abs(f * 2.0 - 1.0);
+        h += (vnoise2(o * vec2(0.8, 1.7)) * 0.52 + vnoise2(o * vec2(2.1, 3.9) + 9.0) * 0.27 + vnoise2(o * vec2(5.3, 8.1) + 3.0) * 0.14 * fine + vnoise2(o * vec2(12.0, 17.0)) * 0.05 * fine) * w;
+    }
+    return h;
+}
+// 風のさざ波（田）
+fn breeze(p: vec2<f32>, t: f32) -> f32 {
+    let gust = smoothstep(0.45, 0.75, vnoise2(p * 0.07 - vec2(t * 0.21, t * 0.16)));
+    return (vnoise2(p * 4.6 + vec2(t * 0.9, t * 0.7)) + vnoise2(p * 9.1 - vec2(t * 0.8, t * 1.3)) * 0.5) * mix(0.004, 0.028, gust);
+}
+
+fn sky_at(d0: vec3<f32>) -> vec3<f32> {
+    var d = quat_rotate(view_bindings::light_probes.view_rotation, d0);
+    d.z = -d.z;
+    let i = view_bindings::light_probes.view_cubemap_index;
+    if (i < 0) { return vec3(0.0); }
+@if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+    let c = textureSampleLevel(view_bindings::specular_environment_maps[i], view_bindings::environment_map_sampler, d, 0.0).rgb;
+@else
+    let c = textureSampleLevel(view_bindings::specular_environment_map, view_bindings::environment_map_sampler, d, 0.0).rgb;
+    return c * view_bindings::light_probes.intensity_for_view * view.exposure;
+}
+fn scene(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(view_bindings::view_transmission_texture, view_bindings::view_transmission_sampler, uv, 0.0).rgb;
+}
+fn deep_at(uv: vec2<f32>) -> f32 {
+    return prepass_depth(vec4(uv * view.viewport.zw + view.viewport.xy, 0.0, 1.0), 0u);
+}
+
+// 画面の奥行きをたどって、映るものを探す。w は見つかった確かさ
+fn mirror(p: vec3<f32>, r: vec3<f32>, dist: f32, jit: f32) -> vec4<f32> {
+    var step = 0.25 + dist * 0.035;
+    var at = step * (0.4 + jit * 0.6);
+    var last = 0.0;
+    for (var k = 0; k < 30; k++) {
+        let c = position_world_to_clip(p + r * at);
+        if (c.w < 0.05) { break; }
+        let ndc = c.xyz / c.w;
+        if (any(abs(ndc.xy) > vec2(1.0))) { break; }
+        let d = deep_at(ndc_to_uv(ndc.xy));
+        if (d > ndc.z && d > 0.0) {
+            // 奥行きの差が大きすぎるときは、手前の物の裏を通っただけ
+            let gap = -depth_ndc_to_view_z(ndc.z) + depth_ndc_to_view_z(d);
+            if (gap < step * 2.0 + 0.6) {
+                var lo = last;
+                var hi = at;
+                for (var j = 0; j < 5; j++) {
+                    let m = (lo + hi) * 0.5;
+                    let q = position_world_to_clip(p + r * m);
+                    let e = q.xyz / q.w;
+                    if (deep_at(ndc_to_uv(e.xy)) > e.z) { hi = m; } else { lo = m; }
+                }
+                let q = position_world_to_clip(p + r * hi);
+                let uv = ndc_to_uv(q.xy / q.w);
+                let edge = min(uv, 1.0 - uv);
+                return vec4(min(scene(uv), vec3(20.0)), smoothstep(0.0, 0.06, min(edge.x, edge.y)));
+            }
+        }
+        last = at;
+        at += step;
+        step *= 1.24;
+    }
+    return vec4(0.0);
 }
 
 @fragment
@@ -37,54 +106,100 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let speed = in.color.b;
     let dir = normalize(select(vec2(1.0, 0.0), in.color.rg * 2.0 - 1.0, speed > 0.5));
     let side = vec2(-dir.y, dir.x);
-    let depth = p.y - ground(p.xz);
+    let bed = ground(p.xz);
+    let depth = p.y - bed;
     if (depth < 0.0) { discard; }
     let t = globals.time;
     let dist = distance(p, view.world_position.xyz);
-    let e = 0.06 + dist * 0.002;
+    let grain = in.position.xy + 5.588238 * f32(globals.frame_count % 64u);
+    let jit = fract(52.9829189 * fract(dot(grain, vec2(0.06711056, 0.00583715))));
+
+    // 川底の盛り上がりや浅瀬では、水面が荒れて白く泡立つ
+    let ahead = ground(p.xz + dir * 0.9) - ground(p.xz - dir * 0.9);
+    let shallow = 1.0 - smoothstep(0.08, 0.5, depth);
+    // 石や岸のきわ：水面のすぐ下に、画面に見えている物がある
+    let uv0 = (in.position.xy - view.viewport.xy) / view.viewport.zw;
+    let seen = position_ndc_to_world(vec3(uv_to_ndc(uv0), max(deep_at(uv0), 1e-6)));
+    let brim = 1.0 - smoothstep(0.0, 0.3, p.y - seen.y);
+    let upset = saturate(smoothstep(0.05, 0.4, abs(ahead)) * 0.7 + shallow * 0.12 + brim * 0.42) * speed;
+
     // 傾きは流れの座標で求め、あとで世界の向きに直す
-    let h = waves(p.xz, q0, speed, t);
-    let ds = (waves(p.xz + dir * e, q0 + vec2(e, 0.0), speed, t) - h) / e;
-    let dl = (waves(p.xz + side * e, q0 + vec2(0.0, e), speed, t) - h) / e;
-    let g = (dir * ds + side * dl);
-    let shallow = 1.0 - smoothstep(0.1, 0.55, depth);
-    let amp = mix(0.05, 0.2 + shallow * 0.15, speed) / (1.0 + dist * 0.012);
+    let fine = 1.0 - smoothstep(18.0, 70.0, dist);
+    let e = 0.05 + dist * 0.0025;
+    var g = vec2(0.0);
+    var amp = 1.0;
+    if (speed > 0.5) {
+        let h = ripples(q0, 1.0, t, fine);
+        let ds = (ripples(q0 + vec2(e, 0.0), 1.0, t, fine) - h) / e;
+        let dl = (ripples(q0 + vec2(0.0, e), 1.0, t, fine) - h) / e;
+        g = dir * ds + side * dl;
+        amp = mix(0.055, 0.2, upset) / (1.0 + dist * 0.012);
+    } else {
+        let h = breeze(p.xz, t);
+        g = vec2(breeze(p.xz + vec2(e, 0.0), t) - h, breeze(p.xz + vec2(0.0, e), t) - h) / e;
+        amp = 0.8 / (1.0 + dist * 0.05);
+    }
     let n = normalize(vec3(-g.x * amp, 1.0, -g.y * amp));
 
-    // 水の中を通る光。浅いほど川底が見える
-    let path = depth / max(v.y, 0.12);
-    let clear = exp(-path * mix(2.6, 1.15, speed));
-    let body = mix(vec3(0.055, 0.05, 0.028), vec3(0.018, 0.05, 0.043), speed);
-    let foam_n = fbm2(vec2(q0.x * 0.8 - t * 1.25, q0.y * 2.6));
-    // 白波：流れの筋の中に、細かい泡の網目がある
-    let lace = fbm2(vec2(q0.x * 3.1 - t * 2.1, q0.y * 7.0)) * 0.6 + vnoise2(vec2(q0.x * 11.0 - t * 5.0, q0.y * 19.0)) * 0.4;
-    let foam = speed * smoothstep(0.52, 0.8, foam_n + shallow * 0.2) * smoothstep(0.36, 0.68, lace) * smoothstep(0.02, 0.12, depth) * 0.7;
+    // 屈折：水面の傾きの分だけ、底の見える位置がずれる
+    let bend = n.xz * min(depth, 0.8) * 0.55;
+    var uv1 = uv0;
+    let c1 = position_world_to_clip(vec3(p.x + bend.x, p.y, p.z + bend.y));
+    uv1 = ndc_to_uv(c1.xy / c1.w);
+    // ずらした先が水面より手前の物なら、ずらさない
+    if (deep_at(uv1) > in.position.z) { uv1 = uv0; }
+    let under = min(scene(uv1), vec3(20.0));
+    // 水の中を通る光。赤から先に消えるので、深いほど青緑に沈む。田は泥で濁る
+    let path = depth * (1.0 / max(v.y, 0.18) * 0.72 + 1.1);
+    let clear = exp(-path * mix(vec3(3.4, 4.2, 6.5), vec3(1.05, 0.56, 0.72), speed));
+    let body = mix(vec3(0.05, 0.036, 0.018), vec3(0.011, 0.026, 0.02), speed);
+
+    // 泡：荒れた所で生まれ、流れに沿って細い筋になって消える
+    let streak = fbm2(vec2(q0.x * 0.55 - t * 1.1, q0.y * 2.3)) * 0.6 + upset * 0.62;
+    let lace = fbm2(vec2(q0.x * 3.3 - t * 2.3, q0.y * 5.6)) * 0.55 + vnoise2(vec2(q0.x * 12.0 - t * 5.5, q0.y * 17.0)) * 0.45;
+    let foam = speed * smoothstep(0.58, 0.95, streak) * smoothstep(0.34, 0.7, lace + upset * 0.12) * smoothstep(0.01, 0.06, depth);
 
     let nv = saturate(dot(n, v));
     let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
 
     var pbr = pbr_input_from_standard_material(in, is_front);
-    pbr.material.base_color = vec4(mix(body, vec3(0.75, 0.8, 0.8), foam), 1.0);
-    pbr.material.perceptual_roughness = mix(0.07, 0.6, foam);
+    pbr.material.base_color = vec4(mix(body * (1.0 - clear), vec3(0.72, 0.76, 0.76), foam), 1.0);
+    pbr.material.perceptual_roughness = mix(0.09, 0.8, foam);
     pbr.material.metallic = 0.0;
+    pbr.material.specular_transmission = 0.0;
     pbr.world_normal = vec3(0.0, 1.0, 0.0);
     pbr.N = n;
-    // 水面に映るもの：低い角度では空でなく山と森。地形の高さをたどって調べる
-    let r = reflect(-v, n);
-    var sky = 1.0;
-    var q = p;
-    for (var k = 1; k < 12; k++) {
-        q += r * f32(k) * 1.7;
-        let canopy = select(0.0, 9.0, fbm2(q.xz * 0.03) > 0.42 && ground(q.xz) > p.y + 5.0);
-        sky = min(sky, saturate((q.y - ground(q.xz) - canopy) * 0.6 + 0.5));
+    // 空の映り込みは、下で自分で足す。太陽のきらめきだけを任せる
+    pbr.specular_occlusion = 0.0;
+
+    // 水面に映るもの
+    var r = reflect(-v, n);
+    r.y = max(r.y, 0.015);
+    r = normalize(r);
+    let m = mirror(p, r, dist, jit);
+    var back = vec3(0.0);
+    if (m.w < 1.0) {
+        // 画面の外：低い角度では、空でなく山と森が映る
+        var open = 1.0;
+        var q = p;
+        for (var k = 1; k < 12; k++) {
+            q += r * f32(k) * 1.7;
+            let canopy = select(0.0, 9.0, fbm2(q.xz * 0.03) > 0.42 && ground(q.xz) > p.y + 5.0);
+            open = min(open, saturate((q.y - ground(q.xz) - canopy) * 0.6 + 0.5));
+        }
+        open = min(open, smoothstep(0.1, 0.28, r.y + (fbm2(r.xz * 5.0) - 0.5) * 0.12));
+        let sky = sky_at(r);
+        let woods = sky_at(vec3(0.0, 1.0, 0.0)) * vec3(0.12, 0.17, 0.075) * mix(0.6, 1.4, fbm2(r.xz * 14.0));
+        back = mix(woods, sky, open);
     }
-    sky = min(sky, smoothstep(0.1, 0.28, r.y + (fbm2(r.xz * 5.0) - 0.5) * 0.12));
-    pbr.specular_occlusion *= mix(0.09, 1.0, sky);
+    let shine = mix(back, m.rgb, m.w);
+
+    var c = apply_pbr_lighting(pbr).rgb;
+    c += under * clear * (1.0 - foam) * (1.0 - fresnel);
+    c += shine * fresnel * (1.0 - foam * 0.85);
+    // 岸のきわは、ぬれた土へなじむ
+    c = mix(under * mix(1.0, 0.62, speed), c, smoothstep(0.0, 0.035, depth));
     var out: FragmentOutput;
-    var c = apply_pbr_lighting(pbr);
-    let a = saturate(1.0 - clear * (1.0 - fresnel)) ;
-    c.a = max(a, foam) * smoothstep(0.0, 0.05, depth);
-    c = vec4(c.rgb, c.a);
-    out.color = main_pass_post_lighting_processing(pbr, c);
+    out.color = main_pass_post_lighting_processing(pbr, vec4(c, 1.0));
     return out;
 }

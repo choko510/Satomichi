@@ -6,7 +6,20 @@ s = scene("preview"); x = 0; objs = []
 for n in names:
     bpy.ops.object.select_all(action="DESELECT")
     bpy.ops.import_scene.gltf(filepath=os.path.join(OUT, n + ".glb"))
+    # 遠く用の軽い形（far_）は、近く用と重なるので外す
+    for o in list(bpy.context.selected_objects):
+        if o.name.startswith("far_"): bpy.data.objects.remove(o)
     new = list(bpy.context.selected_objects); objs += new
+    # 頂点色は汚れの計算用なので、下見では消す
+    for o in new:
+        if o.type == "MESH":
+            for c in list(o.data.color_attributes): o.data.color_attributes.remove(c)
+    for m in bpy.data.materials:
+        if m.use_nodes:
+            for n in m.node_tree.nodes:
+                if n.type == "BSDF_PRINCIPLED" and n.inputs["Base Color"].is_linked:
+                    q = next((x for x in m.node_tree.nodes if x.type in ("MIX", "MIX_RGB")), None); c = next((tuple(i.default_value) for i in q.inputs if i.type == "RGBA" and not i.is_linked), None) if q else None
+                    m.node_tree.links.remove(n.inputs["Base Color"].links[0]); n.inputs["Base Color"].default_value = c or (0.5, 0.5, 0.5, 1)
     for o in new:
         for k, v in opts.items():
             if o.name.split(".")[0] == k: o.rotation_mode = "XYZ"; o.rotation_euler.x += math.radians(float(v))

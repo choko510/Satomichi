@@ -69,11 +69,11 @@ pub fn views(sim: &Sim) -> Vec<View> {
     };
     vec![
         v("road", road[k] + Vec3::Y * 1.7, road[k + 4] + Vec3::Y * 5.0, 15.0, 0.0, 0.2),
-        v("digger", l.at(face - 12.5) + Vec3::Y * 2.0 - r * 1.7, l.at(face - 4.0) + Vec3::Y * 1.9, 9.0, 0.0, 0.2),
+        v("digger", l.at(face - 13.5) + Vec3::Y * 1.9 + r * 0.6, l.at(face - 4.0) + Vec3::Y * 1.9 - r * 0.8, 9.0, 0.0, 0.2),
         v("yard", l.at(20.0) + Vec3::Y * 2.4 + r * 6.0, l.at(33.0) + Vec3::Y * 1.2 - r * 1.0, 14.6, 0.0, 0.2),
         v("tunnel", l.at(s + 22.0) + Vec3::Y * 1.7 + r * 1.2, l.at(s + 60.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
         v("tunnel_out", l.at(s + 26.0) + Vec3::Y * 1.7, l.at(s - 20.0) + Vec3::Y * 2.0, 9.0, 0.0, 0.2),
-        v("portal", mouth - d * 17.0 + r * 5.0 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 14.6, 0.0, 0.2),
+        v("portal", mouth - d * 14.0 - r * 4.5 + Vec3::Y * 2.2, mouth + Vec3::Y * 3.2, 14.6, 0.0, 0.2),
         v("valley", g(60.0, 552.0, 60.0), Vec3::new(330.0, 40.0, 842.0), 7.2, 0.0, 0.5),
         v("rock", l.at(s + 14.0) + Vec3::Y * 1.6 + r * 1.0, l.at(s + 16.0) - r * 3.5 + Vec3::Y * 1.8, 9.0, 0.0, 0.0),
         v("forest", g(240.0, 842.0, 1.7), g(262.0, 857.0, 4.5), 9.5, 0.0, 0.4),
@@ -121,7 +121,9 @@ fn run(
                 let f: Vec<f32> = one.split(':').skip(1).filter_map(|v| v.parse().ok()).collect();
                 if let [a, b, c, d, e, g, h] = f[..] {
                     let name: &'static str = Box::leak(one.split(':').next().unwrap_or("view").to_string().into_boxed_str());
-                    shots.views.push(View { name, eye: Vec3::new(a, b, c), look: Vec3::new(d, e, g), hour: h, ev: 0.0, mist: 0.2 });
+                    // 名前が _ で始まるものは、高さを地面から測る
+                    let up = |x: f32, y: f32, z: f32| Vec3::new(x, if name.starts_with('_') { y + sim.surface(x, z) } else { y }, z);
+                    shots.views.push(View { name, eye: up(a, b, c), look: up(d, e, g), hour: h, ev: 0.0, mist: 0.2 });
                 }
             }
         }

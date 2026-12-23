@@ -499,6 +499,7 @@ pub struct Shown {
     marks: BTreeMap<u32, Entity>,
     walls: BTreeMap<usize, Entity>,
     leaves: BTreeMap<usize, Entity>,
+    shade: Option<Handle<StandardMaterial>>,
     litter: Option<Handle<StandardMaterial>>,
     hammer: Option<Entity>,
     net: Option<Handle<StandardMaterial>>,
@@ -568,6 +569,12 @@ fn net_image() -> Image {
 
 /// 網の1列。上から `net` の割合まで垂れている。縦の綱を両端に通す。
 fn net_mesh(q: &Col, net: f32) -> (Mesh, Mesh) {
+    net_parts(q, net, 0.09, 0.0)
+}
+fn shade_mesh(q: &Col, net: f32) -> Mesh {
+    net_parts(q, net, 0.03, 0.045).0
+}
+fn net_parts(q: &Col, net: f32, off: f32, slip: f32) -> (Mesh, Mesh) {
     let mut s = Form::default();
     let mut rope = Form::default();
     let n = q.pts.len() - 1;
@@ -589,7 +596,7 @@ fn net_mesh(q: &Col, net: f32) -> (Mesh, Mesh) {
     }
     let w = COL * 0.52;
     for v in path.windows(2) {
-        let c = |(p, o, s): (Vec3, Vec3, f32), x: f32| (p + o * 0.09 + a * x, [x / 0.13, s / 0.13]);
+        let c = |(p, o, s): (Vec3, Vec3, f32), x: f32| (p + o * off + a * x, [(x + slip) / 0.13, (s - slip) / 0.13]);
         let (b0, b1, b2, b3) = (c(v[0], -w), c(v[0], w), c(v[1], w), c(v[1], -w));
         s.sheet([b0.0, b1.0, b2.0, b3.0], [b0.1, b1.1, b2.1, b3.1], v[0].1);
     }
@@ -612,7 +619,7 @@ fn show(
     sim: Res<Sim>,
     mission: Res<Mission>,
     models: Res<Models>,
-    ground: Res<GroundMaterials>,
+    (ground, forest): (Res<GroundMaterials>, Option<Res<crate::foliage::Forest>>),
     players: Res<Players>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
@@ -627,15 +634,22 @@ fn show(
         for e in all.chain(old.posts.into_values().flat_map(|p| [Some(p.0), p.1]).flatten()).chain(old.marks.into_values()).chain(old.walls.into_values()).chain(old.leaves.into_values()).chain(old.hammer) {
             commands.entity(e).despawn();
         }
-        (sh.epoch, sh.net, sh.white, sh.litter) = (sim.epoch, old.net, old.white, old.litter);
+        (sh.epoch, sh.net, sh.shade, sh.white, sh.litter) = (sim.epoch, old.net, old.shade, old.white, old.litter);
     }
     let net = sh
         .net
         .get_or_insert_with(|| {
-            mats.add(StandardMaterial { base_color: Color::srgb(0.78, 0.79, 0.78), base_color_texture: Some(images.add(net_image())), alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.5, metallic: 0.4, double_sided: true, cull_mode: None, ..default() })
+            mats.add(StandardMaterial { base_color: Color::srgb(0.86, 0.88, 0.88), base_color_texture: Some(images.add(net_image())), alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.42, metallic: 0.8, double_sided: true, cull_mode: None, ..default() })
         })
         .clone();
-    let white = sh.white.get_or_insert_with(|| models.tinted("guardpost", Color::srgb(0.84, 0.85, 0.83), &mut props)).clone();
+    let shade = sh
+        .shade
+        .get_or_insert_with(|| {
+            let tex = mats.get(&net).and_then(|m| m.base_color_texture.clone());
+            mats.add(StandardMaterial { base_color: Color::linear_rgba(0.012, 0.011, 0.01, 0.6), base_color_texture: tex, alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, reflectance: 0.0, double_sided: true, cull_mode: None, ..default() })
+        })
+        .clone();
+    let white = sh.white.get_or_insert_with(|| models.worn("guardpost", Color::srgb(0.76, 0.76, 0.73), &mut props)).clone();
     let rope = models.mesh("net_pin").1;
     let t = sim.world.tick as f32 / 60.0;
     for (j, job) in mission.jobs.iter().enumerate().filter(|(_, j)| j.kind.cliff()) {
@@ -671,6 +685,8 @@ fn show(
             let (a, b) = net_mesh(q, q.net);
             let e = commands.spawn((Mesh3d(meshes.add(a)), MeshMaterial3d(net.clone()), Transform::default(), NotShadowCaster)).id();
             commands.spawn((Mesh3d(meshes.add(b)), MeshMaterial3d(rope.clone()), Transform::default(), ChildOf(e)));
+            // 岩の面に落ちる、網の細い影。影の画像には細かすぎるので、少しずらした暗い網を岩の上に重ねる
+            commands.spawn((Mesh3d(meshes.add(shade_mesh(q, q.net))), MeshMaterial3d(shade.clone()), Transform::default(), NotShadowCaster, ChildOf(e)));
             let n = q.pts.len() - 1;
             for k in 0..q.pins.min(PINS) as usize {
                 let p = q.pts[[n, n / 2, 0][k]];
@@ -740,9 +756,22 @@ fn show(
             sh.walls.insert(j, commands.spawn((Mesh3d(meshes.add(s.mesh())), MeshMaterial3d(ground.lining.clone()), Transform::default())).id());
         }
         // 開通してしばらくたった法面では、網の裏の低いところに落ち葉がたまっている
-        if job.did(Stage::Bus) && !sh.leaves.contains_key(&j) && c.cols.iter().any(Col::netted) {
+        if job.did(Stage::Bus)
+            && !sh.leaves.contains_key(&j)
+            && c.cols.iter().any(Col::netted)
+            && let Some(forest) = &forest
+        {
             let mat = sh.litter.get_or_insert_with(|| mats.add(StandardMaterial { perceptual_roughness: 0.95, double_sided: true, cull_mode: None, ..default() })).clone();
-            sh.leaves.insert(j, commands.spawn((Mesh3d(meshes.add(leaf_mesh(c))), MeshMaterial3d(mat), Transform::default(), NotShadowCaster)).id());
+            let root = commands.spawn((Mesh3d(meshes.add(leaf_mesh(c))), MeshMaterial3d(mat), Transform::default(), NotShadowCaster)).id();
+            // 割れ目に根を張った草が、網の目から顔を出す
+            for (i, part) in c.cols.chunks(6).enumerate() {
+                let at = weeds(part, i);
+                if !at.is_empty() {
+                    let (m, mat) = forest.weeds(at.into_iter());
+                    commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(mat), Transform::default(), NotShadowCaster, ChildOf(root)));
+                }
+            }
+            sh.leaves.insert(j, root);
         }
         // 立てる所の目印と、打つ道具
         if j == mission.now {
@@ -781,6 +810,34 @@ fn show(
 }
 
 /// 網の裏にたまった落ち葉。足元に近いほど多い。
+/// 網を張った列の、草の生える所。ところどころに寄り集まり、足元と上の縁に多い。
+fn weeds(cols: &[Col], part: usize) -> Vec<(usize, Transform)> {
+    let mut out = Vec::new();
+    for (i, q) in cols.iter().enumerate().filter(|(_, q)| q.netted()) {
+        let r = |k: usize, s: i32| crate::foliage::rnd((part * 97 + i) as i32 * 131 + k as i32, 57, s);
+        let rows = q.rows() as f32;
+        for k in 0..3 {
+            // 1つの割れ目に数株
+            let near_edge = r(k, 1) < 0.45;
+            if r(k, 2) > if near_edge { 0.85 } else { 0.5 } {
+                continue;
+            }
+            let t = if !near_edge { r(k, 3) * rows } else if k == 0 { rows - r(k, 3) * 1.2 } else { r(k, 3) * 1.4 };
+            let x = (r(k, 4) - 0.5) * COL;
+            for n in 0..2 + (r(k, 5) * 5.0) as usize {
+                let s = |c: i32| r(k * 16 + n + 40, c);
+                let t = (t + (s(1) - 0.5) * 0.7).clamp(0.0, rows - 0.01);
+                let p = q.pts[t as usize].lerp(q.pts[t as usize + 1], t.fract()) + q.along() * (x + (s(2) - 0.5) * 0.9) + q.out * 0.02;
+                // 岩から外へ伸び、上へ曲がる
+                let tilt = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + q.out * (0.5 + s(3) * 0.7)).normalize());
+                let kind = [0, 0, 1, 2, 2, 3][(r(k, 6) * 3.0 + s(4) * 2.99) as usize];
+                out.push((kind, Transform::from_translation(p).with_rotation(tilt * Quat::from_rotation_y(s(5) * std::f32::consts::TAU)).with_scale(Vec3::splat(0.55 + s(6) * 0.6))));
+            }
+        }
+    }
+    out
+}
+
 fn leaf_mesh(c: &Cliff) -> Mesh {
     let (mut pos, mut normal, mut color, mut index) = (vec![], vec![], vec![], vec![]);
     for (i, q) in c.cols.iter().enumerate().filter(|(_, q)| q.netted()) {
@@ -791,15 +848,16 @@ fn leaf_mesh(c: &Cliff) -> Mesh {
             let t = if k % 5 == 0 { (rows * 0.5 + r(k, 1) * r(k, 2) * 1.6).min(rows - 0.1) } else { (r(k, 1) * r(k, 2) * r(k, 3) * 3.4).min(rows - 0.1) };
             let p = q.pts[t as usize].lerp(q.pts[t as usize + 1], t.fract()) + q.along() * (r(k, 4) - 0.5) * COL + q.out * (0.03 + r(k, 5) * 0.05);
             let turn = Quat::from_rotation_arc(Vec3::Z, q.out) * Quat::from_euler(EulerRot::ZXY, r(k, 6) * 6.3, (r(k, 7) - 0.5) * 1.3, (r(k, 8) - 0.5) * 1.3);
-            let size = 0.022 + r(k, 9) * 0.024;
-            let tone = [[0.17, 0.085, 0.03], [0.25, 0.13, 0.04], [0.11, 0.062, 0.03], [0.20, 0.15, 0.05]][k % 4];
+            let size = 0.013 + r(k, 9) * 0.017;
+            let tone = [[0.105, 0.062, 0.03], [0.15, 0.09, 0.04], [0.07, 0.045, 0.026], [0.13, 0.105, 0.05]][k % 4];
             let base = pos.len() as u32;
-            for (x, y) in [(0.0, -1.5), (0.8, 0.0), (0.0, 1.5), (-0.8, 0.0)] {
-                pos.push((p + turn * Vec3::new(x, y, 0.0) * size).to_array());
+            // 先のとがった、反り返った葉
+            for (x, y, z) in [(0.0, -1.6, 0.3), (0.62, -0.6, 0.25), (0.55, 0.5, 0.2), (0.0, 1.7, 0.45), (-0.55, 0.5, 0.2), (-0.62, -0.6, 0.25), (0.0, 0.0, -0.1)] {
+                pos.push((p + turn * Vec3::new(x, y, z) * size).to_array());
                 normal.push((turn * Vec3::Z).to_array());
                 color.push([tone[0], tone[1], tone[2], 1.0]);
             }
-            index.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            index.extend((0..6).flat_map(|k| [base + 6, base + k, base + (k + 1) % 6]));
         }
     }
     Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)

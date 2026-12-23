@@ -30,6 +30,8 @@ mod ui;
 mod voxels;
 mod warm;
 mod trouble;
+mod rig;
+mod stones;
 mod water;
 mod works;
 mod yard;
@@ -138,7 +140,7 @@ fn main() {
         sky::SkyPlugin,
         foliage::FoliagePlugin,
         cavelight::CaveLightPlugin,
-        water::WaterPlugin,
+        (water::WaterPlugin, stones::StonesPlugin, rig::RigPlugin),
         props::PropsPlugin,
         machines::MachinesPlugin,
         player::PlayerPlugin,

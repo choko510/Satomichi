@@ -107,7 +107,7 @@ fn fit(
     }
     *last = (full, size, quality);
     info!("画面 {}×{} を {}×{} で描く", full.x, full.y, size.x, size.y);
-    let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None));
+    let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None));
     commands.insert_resource(DirectionalLightShadowMap { size: g.shadow });
     for (e, mut fog, mut ao) in &mut cams {
         // 素材は、拡大したあとの細かさに合わせて読む。何コマも重ねてならすので、さらに少し細かくできる

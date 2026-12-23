@@ -6,9 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UA = {"User-Agent": "texture-fetch/1.0"}
 # 並びは crates/game/src/textures.rs の LAYERS と同じ
-TEXTURES = ["rock_boulder_dry", "rock_face_03", "dark_rock", "river_small_rocks", "forest_leaves_03", "leafy_grass",
+TEXTURES = ["rock_face", "rock_face_03", "dark_rock", "river_small_rocks", "forest_leaves_03", "leafy_grass",
             "brown_mud_02", "gray_rocks", "gravel_floor_02", "brown_mud_03", "ganges_river_pebbles", "asphalt_02",
-            "rough_concrete", "forrest_ground_01", "japanese_cedar_bark", "wood_planks_grey", "white_plaster_rough_01", "japanese_stone_wall"]
+            "rough_concrete", "forrest_ground_01", "japanese_cedar_bark", "wood_planks_grey", "white_plaster_rough_01", "japanese_stone_wall",
+            "concrete_wall_007", "dry_decay_leaves"]
 MODELS = ["fir_tree_01", "fern_02", "grass_medium_01", "grass_medium_02", "shrub_04", "shrub_03", "rock_moss_set_01", "boulder_01", "tree_small_02", "weed_plant_02"]
 
 def get(url):

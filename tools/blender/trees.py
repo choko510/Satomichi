@@ -20,7 +20,7 @@ class Tree:
             for k in range(seg):
                 q = []; n = []
                 for (p, r, kk) in ((a, rad[i], k), (a, rad[i], k + 1), (b, rad[i + 1], k + 1), (b, rad[i + 1], k)):
-                    t = kk * math.tau / seg; o = Vector((math.cos(t), math.sin(t), 0)); q.append(p + o * r * wob(t)); n.append(o)
+                    t = kk * math.tau / seg; o = Vector((math.cos(t), math.sin(t), 0)); root = max(0.0, 1 - max(p.z, 0) / 0.9) ** 2 * (flute > 0); q.append(p + o * r * (wob(t) + root * (0.2 * math.sin(t * 5 + ph) + 0.12 * math.sin(t * 3 + ph * 1.7)))); n.append(o)
                 w0, w1 = (a.z / 20) ** 2, (b.z / 20) ** 2
                 s.quad(q, [(k / seg * 2, acc * vs), ((k + 1) / seg * 2, acc * vs), ((k + 1) / seg * 2, (acc + L) * vs), (k / seg * 2, (acc + L) * vs)], kind, [(0.8, w0, 0, 1)] * 2 + [(0.6, w1, 0, 1)] * 2, n, 1)
             acc += L
@@ -52,7 +52,13 @@ def cedar(seed, H, base, R, lod, leaf=("cedar_a", "cedar_b"), round_top=0.0, dea
     rnd.seed(seed); T = Tree(); r0 = H * 0.0125
     bend = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), 0)) * H * 0.008
     n = 7 if lod == 0 else 3; ax = lambda z: bend * math.sin(z / H * 3)
-    zs = [-0.6, 0.25] + [H * i / n for i in range(1, n + 1)]; T.trunk([ax(z) + Vector((0, 0, z)) for z in zs], [r0 * 1.75, r0 * 1.22] + [r0 * (1 - i / n * 0.93) for i in range(1, n + 1)], 14 if lod == 0 else 6, flute=0.07 if lod == 0 else 0)
+    # 根元は裾が広がり、根の張りが筋になって出る
+    foot = [(-0.6, 2.5), (0.0, 1.9), (0.22, 1.48), (0.55, 1.24), (1.1, 1.1)] if lod == 0 else [(-0.6, 1.75), (0.25, 1.22)]
+    zs = [z for z, _ in foot] + [H * i / n for i in range(1, n + 1)]; T.trunk([ax(z) + Vector((0, 0, z)) for z in zs], [r0 * k for _, k in foot] + [r0 * (1 - i / n * 0.93) for i in range(1, n + 1)], 20 if lod == 0 else 6, flute=0.07 if lod == 0 else 0)
+    if lod == 0:
+        # 枝打ちの跡のこぶと、折れ残った短い枝
+        for i in range(16):
+            z = H * base * rnd.uniform(0.12, 1.0); a = rnd.uniform(0, math.tau); r = r0 * (1.08 - z / H * 0.93); d = Vector((math.cos(a), math.sin(a), 0.1)); p = ax(z) + Vector((0, 0, z)) + d * r * 0.86; T.trunk([p, p + d * r * 0.2, p + d * r * rnd.uniform(0.28, 0.5)], [r * 0.2, r * 0.15, r * 0.06], 6)
     k = int((190 if lod == 0 else 104) * dens); p0, p1, p2 = (rnd.uniform(0, 6) for _ in range(3))
     lump = lambda a, z: 0.5 + 0.25 * math.sin(a * 2 + z * 7 / H * 2.2 + p0) + 0.25 * math.sin(a * 3 - z * 7 / H * 3.7 + p1) * math.cos(z * 7 / H * 5.1 + p2)
     for i in range(k):
@@ -103,7 +109,7 @@ def broad(seed, H, lod, leaf=("broad_a", "broad_b"), wide=0.36, low=0.3, tall=0.
     """広葉樹。丸い葉のかたまり（lobes 個）が集まって、もこもこした冠になる。wide と tall は冠の横と縦の半径、mid は中心の高さ（H の割合）。
     かたまりごとに面の向きと奥の暗さを付けるので、遠くから見ても丸みが分かる。lod -1 は遠景の絵を撮るための、葉の詰まったもの。"""
     rnd.seed(seed); T = Tree(); top = Vector((rnd.uniform(-0.4, 0.4), rnd.uniform(-0.4, 0.4), H * low)); r0 = H * 0.017; near = lod <= 0
-    T.trunk([(0, 0, -0.5), (0, 0, 0.2), (top.x * 0.3, top.y * 0.3, H * low * 0.5), top], [r0 * 1.9, r0 * 1.3, r0, r0 * 0.8], 12 if near else 6, kind=GREY, flute=0.06 if near else 0)
+    T.trunk([(0, 0, -0.5)] + ([(0, 0, 0.0), (0, 0, 0.2), (0, 0, 0.55)] if near else [(0, 0, 0.2)]) + [(top.x * 0.3, top.y * 0.3, H * low * 0.5), top], [r0 * 2.6] + ([r0 * 1.95, r0 * 1.5, r0 * 1.2] if near else [r0 * 1.3]) + [r0, r0 * 0.8], 18 if near else 6, kind=GREY, flute=0.06 if near else 0)
     C = Vector((0, 0, H * mid)); L = []
     for i in range(lobes):
         z = 1 - 1.5 * (i + 0.5) / lobes; a = i * 2.39996 + rnd.uniform(-0.35, 0.35); s = math.sqrt(1 - z * z); u = rnd.uniform(0.66, 1.0)

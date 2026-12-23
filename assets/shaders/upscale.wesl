@@ -8,10 +8,52 @@ import bevy_sprite_render::mesh2d::vertex_output::VertexOutput;
 
 struct Dir { d: vec2<f32>, len: f32 }
 
+// ---- 階調。写真のフィルムに合わせた曲線で、光の強さを画面の明るさへ移す ----
+
+// 内田の曲線（Gran Turismo Sport、CEDEC 2017）：足、まっすぐな中間、肩をなめらかにつなぐ
+fn film(x: vec3<f32>) -> vec3<f32> {
+    const P = 1.0;
+    const A = 1.0;
+    const M = 0.2;
+    const L = 0.32;
+    const C = 1.36;
+    const L0 = (P - M) * L / A;
+    const S0 = M + L0;
+    const S1 = M + A * L0;
+    const C2 = A * P / (P - S1);
+    let w0 = 1.0 - smoothstep(vec3(0.0), vec3(M), x);
+    let w2 = step(vec3(M + L0), x);
+    let toe = M * pow(max(x, vec3(0.0)) / M, vec3(C));
+    let shoulder = P - (P - S1) * exp(-C2 * (x - S0) / P);
+    return toe * w0 + (M + A * (x - M)) * (1.0 - w0 - w2) + shoulder * w2;
+}
+// 明暗の差を、中間の明るさを軸に広げてから曲線を掛ける。色ごとに掛けると鮮やかに、明るさだけに掛けると色が保たれるので、混ぜる
+fn grade(c: vec3<f32>) -> vec3<f32> {
+    const MID = 0.17;
+    const GAIN = 0.8;
+    const CONTRAST = 1.17;
+    const KEEP = 0.35;
+    const VIVID = 1.0;
+    let y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    // 日陰は、まっ黒な所を残したまま、中が見えるところまで起こす
+    let lift = 1.0 + 0.75 * smoothstep(0.002, 0.012, y) * (1.0 - smoothstep(0.03, 0.12, y));
+    let x = c * lift * (GAIN * pow(max(y, 0.034) / MID, CONTRAST - 1.0));
+    let l = max(dot(x, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    let whole = film(vec3(l)).x;
+    let o = mix(film(x), min(x * (whole / l), vec3(1.0)), KEEP * (1.0 - whole));
+    let g = dot(o, vec3(0.2126, 0.7152, 0.0722));
+    return saturate(mix(vec3(g), o, VIVID));
+}
+
 fn at(p: vec2<i32>) -> vec3<f32> {
     let m = vec2<i32>(textureDimensions(screen)) - 1;
-    // 目で見た明るさに近い尺度で混ぜる
-    return sqrt(max(textureLoad(screen, clamp(p, vec2(0), m), 0).rgb, vec3(0.0)));
+    // 目で見た明るさに近く、あとで元へ戻せる尺度で混ぜる。階調の曲線は重いので、混ぜたあとに1回だけ掛ける
+    let c = max(textureLoad(screen, clamp(p, vec2(0), m), 0).rgb, vec3(0.0));
+    return sqrt(c / (0.6 + max(c.r, max(c.g, c.b))));
+}
+fn back(v: vec3<f32>) -> vec3<f32> {
+    let c = v * v;
+    return c * 0.6 / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3);
 }
 fn luma(c: vec3<f32>) -> f32 { return c.g + 0.5 * (c.r + c.b); }
 
@@ -81,5 +123,5 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let lo4 = min(min(ff, g), min(j, k));
     let hi4 = max(max(ff, g), max(j, k));
     let v = clamp(sum.rgb / sum.w, lo4, hi4);
-    return vec4(v * v, 1.0);
+    return vec4(grade(back(v)), 1.0);
 }
