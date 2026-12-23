@@ -8,7 +8,7 @@ use bevy::{
         Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
     },
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 並びはシェーダー（`ground_common.wesl`）の番号と同じ。
 pub const LAYERS: [&str; 18] = [
@@ -40,13 +40,14 @@ const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
 const VERSION: u32 = 7;
 
+/// 素材のフォルダ。配布したものは実行ファイルの隣、開発中はその親をたどった先（リポジトリ）にある。
+pub fn find_assets() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().skip(1).map(|d| d.join("assets")).find(|d| d.join("models").is_dir())
+}
+
 pub fn asset_dir() -> PathBuf {
-    // 配布時は実行ファイルの隣、開発中はリポジトリの assets を使う
-    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("assets")));
-    match near {
-        Some(p) if p.exists() => p,
-        _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
-    }
+    find_assets().unwrap_or_else(|| PathBuf::from("assets"))
 }
 
 fn mips(size: usize) -> u32 {

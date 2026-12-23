@@ -24,6 +24,14 @@ cargo run --release -p game
 ```
 初回だけ、素材をGPU用に作り直すので数十秒かかる。目安の環境は RTX 4060 Ti（8GB）、Ryzen 7 7700X。
 
+2回目からは3秒ほどで始まる。
+
+### 他のPCへ渡す
+```
+python tools/pack.py
+```
+`dist/SATOMICHI.zip` ができる。Rust も Visual C++ ランタイムも要らない。`target/release/game.exe` だけを渡しても、素材がないので動かない。
+
 | 操作 | |
 |---|---|
 | W A S D / マウス | 歩く、走らせる / 見る、工具を向ける |

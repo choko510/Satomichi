@@ -536,6 +536,22 @@ fn mountains(seed: u32) -> Vec<i64> {
 
 /// 世界と、そこに置くものを作る。
 pub fn generate(cfg: Config) -> (World, Features) {
+    let m = make(cfg);
+    (m.world, m.feat)
+}
+
+/// 前に作ってとっておいた `kept` があれば、それを読む。中身は `generate` と完全に同じ。
+/// なければ作り、次のためにとっておくデータも返す。
+pub fn recall(cfg: Config, kept: Option<Vec<u8>>) -> (World, Features, Option<Vec<u8>>) {
+    if let Some((w, f)) = kept.and_then(|b| crate::cache::unpack(cfg, &b)) {
+        return (w, f, None);
+    }
+    let m = make(cfg);
+    let b = crate::cache::pack(&m);
+    (m.world, m.feat, Some(b))
+}
+
+fn make(cfg: Config) -> crate::cache::Made {
     let seed = cfg.seed;
     let size = cfg.size as usize;
     let meters = size as i64 / 4;
@@ -571,7 +587,7 @@ pub fn generate(cfg: Config) -> (World, Features) {
     let (mut fine, hard): (Vec<i64>, Vec<i64>) = cells.into_iter().unzip();
     erode(&mut fine, n, 1, 90_000, 60, seed ^ 0x42, &|i| hard[i] / 2);
 
-    let feat = features(cfg, mac.iter().map(|v| *v as i32).collect(), &fine, n, stream);
+    let feat = features(cfg, mac.iter().map(|v| *v as i32).collect(), &fine, n);
     let (t, feat) = build(cfg, &fine, n, feat);
     let mut w = World::from_terrain(cfg, t);
     for r in &feat.roads {
@@ -589,7 +605,7 @@ pub fn generate(cfg: Config) -> (World, Features) {
     w.terrain.touched.fill(false);
     w.terrain.dirty.fill(true);
     let feat = plant(&w, feat, seed);
-    (w, feat)
+    crate::cache::Made { world: w, feat, fine }
 }
 
 /// 峡谷と支流の岸：水ぎわからの距離、水ぎわの高さ、下の崖の高さ（g単位）、効き具合。
@@ -608,7 +624,8 @@ fn walls(x: i64, z: i64, stream: &[[i64; 3]], seed: u32) -> [(i64, i64, i64, i64
     [a, (s.max(0), lv - MH / 2, 9 * MG, k * west >> 16)]
 }
 
-fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize, stream: Vec<[i64; 3]>) -> Features {
+pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -> Features {
+    let stream = stream_line(cfg.seed);
     let mut f = Features { macro_h, river_half: 6 * MG, ..Default::default() };
     if cfg.size < 4096 {
         return f; // 小さい地形はテスト用。道も集落も置かない

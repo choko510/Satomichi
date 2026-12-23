@@ -29,15 +29,12 @@ mod tests;
 mod ui;
 mod voxels;
 mod warm;
+mod trouble;
 mod water;
 mod works;
 mod yard;
 
-use bevy::{
-    prelude::*,
-    tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
-    window::PresentMode,
-};
+use bevy::{prelude::*, window::PresentMode};
 use sim_core::{Config, worldgen};
 
 #[derive(Resource, Clone, Default)]
@@ -100,8 +97,19 @@ fn parse() -> Args {
 }
 
 fn main() {
+    warm::START.get_or_init(std::time::Instant::now);
     let args = parse();
     let auto = args.auto();
+    trouble::watch(!auto);
+    if textures::find_assets().is_none() {
+        trouble::tell("assets フォルダが見つかりません。\n\ngame.exe だけでは動きません。もらったフォルダを丸ごと置いて、その中の game.exe を開いてください。", !auto);
+        std::process::exit(1);
+    }
+    // 描画の準備に1秒ほどかかるので、その間に山と素材を用意しておく
+    let making = Making(Some(std::thread::spawn({
+        let a = args.clone();
+        move || make(&a)
+    })));
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -156,27 +164,32 @@ fn main() {
         app.add_plugins(replay::ReplayPlugin);
     }
     app.insert_resource(args)
+        .insert_resource(making)
         .add_systems(Startup, begin)
         .add_systems(Update, (ready.run_if(resource_exists::<Making>), open_save.run_if(resource_added::<sim::Sim>)).chain());
     app.run();
 }
 
-/// 山と素材を、画面を止めずに別のスレッドで用意する。
+/// 別のスレッドで用意している、山と素材。
 #[derive(Resource)]
-#[allow(clippy::type_complexity)]
-struct Making(Task<(sim::Sim, [Vec<u8>; 2], [Vec<u8>; 2])>);
+struct Making(Option<std::thread::JoinHandle<Made>>);
+struct Made {
+    sim: sim::Sim,
+    look: ground::Prepared,
+    ground: [Vec<u8>; 2],
+    leaf: [Vec<u8>; 2],
+    /// かかった時間の記録
+    note: String,
+}
 
-fn begin(mut commands: Commands, args: Res<Args>) {
-    commands.spawn((
-        sky::camera_bundle(),
-        Transform::from_xyz(150.0, 80.0, 732.0).looking_at(Vec3::new(240.0, 60.0, 767.0), Vec3::Y),
-    ));
-    let a = args.clone();
-    commands.insert_resource(Making(AsyncComputeTaskPool::get().spawn(async move {
-        let t = std::time::Instant::now();
-        let (world, feat) = worldgen::generate(Config::default());
-        info!("地形 {:.1}秒", t.elapsed().as_secs_f32());
-        let s = if a.staged() && a.world.is_none() {
+fn make(a: &Args) -> Made {
+    let t = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let ground = s.spawn(textures::load_or_bake);
+        let leaf = s.spawn(textures::load_foliage);
+        let (world, feat, how) = land();
+        let mut note = format!("{how} {:.2}秒", t.elapsed().as_secs_f32());
+        let sim = if a.staged() && a.world.is_none() {
             demo::finished(world, feat, a.fresh)
         } else {
             let first = world.save();
@@ -184,9 +197,39 @@ fn begin(mut commands: Commands, args: Res<Args>) {
             s.fresh = Some(first);
             s
         };
-        info!("準備 {:.1}秒 {}刻み", t.elapsed().as_secs_f32(), s.world.tick);
-        (s, textures::load_or_bake(), textures::load_foliage())
-    })));
+        let look = ground::Prepared::new(&sim);
+        note += &format!("、準備 {:.2}秒 {}刻み", t.elapsed().as_secs_f32(), sim.world.tick);
+        let done = |h: std::thread::ScopedJoinHandle<[Vec<u8>; 2]>| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let (ground, leaf) = (done(ground), done(leaf));
+        note += &format!("、素材 {:.2}秒", t.elapsed().as_secs_f32());
+        Made { sim, look, ground, leaf, note }
+    })
+}
+
+/// 工事を始める前の世界。作るのに数秒かかるので、初回にとっておき、次からはそれを読む。
+fn land() -> (sim_core::World, worldgen::Features, &'static str) {
+    let path = textures::asset_dir().join("baked/world.bin");
+    let (world, feat, fresh) = worldgen::recall(Config::default(), std::fs::read(&path).ok());
+    let how = if fresh.is_some() { "地形を作った" } else { "地形を読んだ" };
+    if let Some(b) = fresh {
+        std::thread::spawn(move || {
+            // 書いている途中で止まっても壊れたものが残らないよう、別の名前で書いてから置き換える
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            let r = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&tmp, b)).and_then(|_| std::fs::rename(&tmp, &path));
+            if let Err(e) = r {
+                warn!("地形をとっておけません：{e}");
+                let _ = std::fs::remove_file(&tmp);
+            }
+        });
+    }
+    (world, feat, how)
+}
+
+fn begin(mut commands: Commands) {
+    commands.spawn((
+        sky::camera_bundle(),
+        Transform::from_xyz(150.0, 80.0, 732.0).looking_at(Vec3::new(240.0, 60.0, 767.0), Vec3::Y),
+    ));
 }
 
 /// `--load`：前の保存から始める。
@@ -213,10 +256,12 @@ fn ready(
     mut local: ResMut<player::Local>,
     mut warm: ResMut<warm::Warm>,
 ) {
-    let Some((s, tex, leaf)) = block_on(poll_once(&mut making.0)) else { return };
+    let Some(h) = making.0.take_if(|h| h.is_finished()) else { return };
+    let Made { sim: s, look, ground: tex, leaf, note } = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    info!("{note}");
     commands.remove_resource::<Making>();
     commands.insert_resource(foliage::LeafTextures(leaf));
-    ground::setup(&mut commands, &s, tex, &mut images, &mut meshes, &mut mats);
+    ground::setup(&mut commands, &s, look, tex, &mut images, &mut meshes, &mut mats);
     let (at, yaw) = save::spawn_point(&s, 0);
     let mut players = vec![player::Player::new(0, at, yaw)];
     let mut fleet = machines::park(&s, 0);

@@ -503,3 +503,49 @@ fn 川に落ちた土は流れ去り総量は守られる() {
         assert!(w.terrain.height(i as usize) <= top, "川が埋まらない");
     }
 }
+
+/// とっておいた地形を読んでも、作り直したものと完全に同じで、その後の計算も一致する。
+#[test]
+fn とっておいた地形は作り直したものと同じ() {
+    use sim_core::worldgen::{Features, recall};
+    let cfg = Config::default();
+    let (mut a, fa, kept) = recall(cfg, None);
+    let kept = kept.expect("作ったときは、とっておくデータを返す");
+    let (mut b, fb, none) = recall(cfg, Some(kept));
+    assert!(none.is_none(), "とっておいた地形を使わなかった");
+    assert_eq!(a.save(), b.save());
+    let (t, u) = (&a.terrain, &b.terrain);
+    assert!(t.bedrock == u.bedrock && t.soil == u.soil && t.meta == u.meta && t.bed == u.bed);
+    assert!(t.active == u.active && t.touched == u.touched && t.dirty == u.dirty);
+    let show = |f: &Features| {
+        let Features { macro_h, roads, river, river_half, trees, houses, paddies, places, stream, stream_half } = f;
+        format!("{macro_h:?} {roads:?} {river:?} {river_half} {trees:?} {houses:?} {paddies:?} {places:?} {stream:?} {stream_half}")
+    };
+    assert!(show(&fa) == show(&fb), "置くものが違う");
+    let at = fa.places[1].line[2];
+    for tick in 0..90 {
+        let e = edit(tick, 0, EditKind::Dig { shape: Shape::sphere([at[0] as i32, (at[2] / 1000 * METER_G as i64 / 100) as i32, at[1] as i32], 700), power: 5000, sink: Sink::Ground });
+        a.step(&[e]);
+        b.step(&[e]);
+    }
+    assert!(a.terrain.touched.iter().any(|t| *t), "何も変わらない確かめになっている");
+    assert_eq!(a.checksum(), b.checksum());
+}
+
+/// 壊れたり、設定が違ったりしたら、使わずに作り直す。
+#[test]
+fn 合わない地形は使わない() {
+    use sim_core::worldgen::recall;
+    let cfg = Config { size: 256, ..Config::default() };
+    let (a, _, kept) = recall(cfg, None);
+    let kept = kept.unwrap();
+    assert!(recall(cfg, Some(kept.clone())).2.is_none());
+    let mut bad = kept.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    for (cfg, b) in [(cfg, bad), (cfg, kept[..kept.len() - 9].to_vec()), (cfg, vec![]), (Config { seed: cfg.seed + 1, ..cfg }, kept)] {
+        let (w, _, again) = recall(cfg, Some(b));
+        assert!(again.is_some(), "合わないデータを使った");
+        assert_eq!(w.checksum() == a.checksum(), w.cfg.seed == a.cfg.seed);
+    }
+}

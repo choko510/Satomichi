@@ -1,0 +1,62 @@
+"""他のPCへそのまま渡せる形にまとめる。使い方: python tools/pack.py  →  dist/SATOMICHI.zip
+
+ふだんの target/release/game.exe は、素材のフォルダと Visual C++ ランタイムがないPCでは動かない。
+ここでは、ランタイムを実行ファイルに含め、変換済みの素材だけを添える。"""
+import json, os, re, shutil, subprocess, sys, zipfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+os.chdir(root)
+out = root / "dist" / "SATOMICHI"
+
+# 開発PCのフォルダ名が実行ファイルに残らないよう、置き換える
+home = Path.home()
+flags = ["-Ctarget-feature=+crt-static", f"--remap-path-prefix={home}=~", f"--remap-path-prefix={root}=."]
+env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+subprocess.run(["cargo", "build", "--profile", "dist", "-p", "game", "--target-dir", "target/pack"], env=env, check=True)
+
+version = re.search(r"const VERSION: u32 = (\d+)", (root / "crates/game/src/textures.rs").read_text("utf-8"))[1]
+baked = [f"{s}_{k}_v{version}.bc7" for s in ("ground", "foliage") for k in (0, 1)]
+for b in baked:
+    if not (root / "assets/baked" / b).exists():
+        sys.exit(f"{b} がありません。先にゲームを1回起動して、素材を作ってください")
+
+if out.exists():
+    # 試しに遊んだ保存が入っていることがある。勝手には消さない
+    if (out / "saves").exists():
+        sys.exit(f"{out / 'saves'} に保存があります。要るものを移して、フォルダを消してからやり直してください")
+    shutil.rmtree(out)
+(out / "assets/baked").mkdir(parents=True)
+shutil.copy2(root / "target/pack/dist/game.exe", out)
+for d in ("models", "shaders", "fonts"):
+    shutil.copytree(root / "assets" / d, out / "assets" / d)
+shutil.copy2(root / "assets/LICENSES.md", out / "assets")
+for b in baked:
+    shutil.copy2(root / "assets/baked" / b, out / "assets/baked")
+# 地形は、今の計算で作ったものでないと使われない。毎回作る
+subprocess.run(["cargo", "run", "--release", "-p", "sim_core", "--example", "gen", "--", str(out / "assets/baked/world.bin")], check=True)
+
+# 使っているライブラリの規約。配るときに添える必要がある
+meta = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--filter-platform", "x86_64-pc-windows-msvc"], capture_output=True, check=True).stdout)
+with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
+    for p in sorted((p for p in meta["packages"] if p["source"]), key=lambda p: p["name"]):
+        f.write(f"\n{'=' * 70}\n{p['name']} {p['version']}  {p['license'] or ''}  {p['repository'] or ''}\n")
+        for t in sorted(Path(p["manifest_path"]).parent.iterdir()):
+            if t.is_file() and re.match(r"(?i)(licen[sc]e|copying|notice)", t.name):
+                f.write(f"\n--- {t.name}\n{t.read_text('utf-8', 'replace')}\n")
+
+(out / "はじめに.txt").write_text(
+    "里道 -SATOMICHI-\n\n"
+    "1. zip を右クリックして「すべて展開」を選ぶ（zip の中から直接は開けません）\n"
+    "2. 展開したフォルダの game.exe を開く\n\n"
+    "game.exe と assets フォルダは、いつも同じ場所に置いてください。\n"
+    "保存は、同じ場所の saves フォルダに入ります。\n"
+    "落ちたときは、同じ場所の error.txt に理由が残ります。\n\n"
+    "目安の環境：Windows 10 / 11（64bit）、RTX 4060 Ti（8GB）くらいのGPU。GPUのドライバーは新しいものにしてください。\n",
+    encoding="utf-8-sig")
+
+files = [p for p in out.rglob("*") if p.is_file()]
+with zipfile.ZipFile(out.with_suffix(".zip"), "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    for p in files:
+        z.write(p, p.relative_to(out.parent))
+print(f"{out.with_suffix('.zip')} {out.with_suffix('.zip').stat().st_size >> 20}MB（展開後 {sum(p.stat().st_size for p in files) >> 20}MB）")

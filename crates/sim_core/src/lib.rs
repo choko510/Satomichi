@@ -3,6 +3,7 @@
 //! この箱は「正解の基準」。Bevy にも GPU にも依存せず、結果に関わる計算は整数だけで行う。
 //! 地形を変える入口は [`World::step`] に渡す [`TerrainEdit`] だけ。
 
+mod cache;
 pub mod collapse;
 pub mod edit;
 pub mod flow;

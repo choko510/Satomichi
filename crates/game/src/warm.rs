@@ -10,6 +10,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
+/// 起動した時刻。
+pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// 準備を待っている数。描画側の世界と共有する。
 #[derive(Resource, Clone, Default)]
 struct Left(Arc<AtomicUsize>);
@@ -45,7 +48,7 @@ fn watch(left: Res<Left>, forest: Option<Res<crate::foliage::Forest>>, mut w: Re
     if (w.ready || w.waited > 60.0)
         && let Some(p) = w.next.take()
     {
-        info!("描く準備 {:.1}秒", w.waited);
+        info!("描く準備 {:.2}秒 起動から {:.2}秒", w.waited, START.get().map_or(0.0, |t| t.elapsed().as_secs_f32()));
         ui.page = p;
     }
 }

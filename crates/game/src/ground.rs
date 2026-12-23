@@ -284,10 +284,38 @@ fn height_m(t: &sim_core::Terrain, i: usize) -> f32 {
     t.height(i) as f32 / METER as f32
 }
 
+/// 地面を描くための表。時間がかかるので、画面とは別のスレッドで作る。
+pub struct Prepared {
+    heights: Vec<u8>,
+    cells: Vec<u8>,
+    lines: Vec<u8>,
+    faced: Vec<bool>,
+    range: Vec<[f32; 2]>,
+    distant: Mesh,
+}
+impl Prepared {
+    pub fn new(sim: &Sim) -> Self {
+        let t = &sim.world.terrain;
+        let (n, tiles) = (t.size, t.tiles());
+        let faced = crate::works::facing(sim);
+        let (heights, cells, lines, distant) = std::thread::scope(|s| {
+            let heights = s.spawn(|| (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect());
+            let cells = s.spawn(|| (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect());
+            let lines = s.spawn(|| crate::works::LineMap::whole(sim));
+            let distant = macro_mesh(sim);
+            let why = "地面の表";
+            (heights.join().expect(why), cells.join().expect(why), lines.join().expect(why), distant)
+        });
+        let range = (0..tiles * tiles).map(|i| tile_range(t, i % tiles, i / tiles)).collect();
+        Self { heights, cells, lines, faced, range, distant }
+    }
+}
+
 /// 地面の素材とテクスチャを用意する。
 pub fn setup(
     commands: &mut Commands,
     sim: &Sim,
+    look: Prepared,
     baked: [Vec<u8>; 2],
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
@@ -295,9 +323,7 @@ pub fn setup(
 ) {
     let t = &sim.world.terrain;
     let n = t.size;
-    let heights: Vec<u8> = (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect();
-    let faced = crate::works::facing(sim);
-    let cells: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect();
+    let Prepared { heights, cells, lines, faced, range, distant } = look;
     let g = &sim.world.geology;
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
@@ -335,7 +361,7 @@ pub fn setup(
         layers: images.add(data_image(geology::LAYERS, 1, TextureFormat::R8Uint, g.layers.to_vec())),
         light: images.add(light),
         holes: images.add(data_image(blocks, blocks, TextureFormat::R8Uint, vec![0; blocks * blocks])),
-        lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, crate::works::LineMap::whole(sim))),
+        lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, lines)),
         tracks: images.add(data_image(n, n, TextureFormat::Rgba8Unorm, vec![0; n * n * 4])),
         mode: Mode::Height,
     };
@@ -368,20 +394,13 @@ pub fn setup(
     };
     commands.spawn((
         Name::new("遠くの山"),
-        Mesh3d(meshes.add(macro_mesh(sim))),
+        Mesh3d(meshes.add(distant)),
         MeshMaterial3d(m.distant.clone()),
         Transform::default(),
         NotShadowCaster,
     ));
     commands.insert_resource(m);
-    let tiles = t.tiles();
-    let mut view = Patches { tiles, range: vec![[0.0, 0.0]; tiles * tiles], faced, ..default() };
-    for z in 0..tiles {
-        for x in 0..tiles {
-            view.range[z * tiles + x] = tile_range(t, x, z);
-        }
-    }
-    commands.insert_resource(view);
+    commands.insert_resource(Patches { tiles: t.tiles(), range, faced, ..default() });
 }
 
 pub fn half(v: f32) -> u16 {

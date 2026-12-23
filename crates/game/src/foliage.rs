@@ -17,6 +17,7 @@ use bevy::{
     prelude::*,
     render::render_resource::*,
     shader::ShaderRef,
+    tasks::ComputeTaskPool,
 };
 use sim_core::noise::{fbm, hash3};
 use sim_core::worldgen::{Site, macro_at, stand, tree};
@@ -125,6 +126,20 @@ struct Chunk {
     /// 近くの木の影だけを落とす、軽い形（木の番号と）
     shade: Vec<(usize, Entity)>,
     dirty: bool,
+}
+
+impl Chunk {
+    /// 板の木と、その影の形。立っている木がなければ `None`。
+    fn far_shapes(&self) -> Option<(Stand, Mesh)> {
+        let mut m = Stand::default();
+        let mut hulls = Hulls::default();
+        for t in self.trees.iter().filter(|t| t.alive) {
+            let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
+            m.add(t.look, t.pos, t.yaw, t.scale, 1.0);
+            hulls.add(t.look, q);
+        }
+        (!m.is_empty()).then(|| (m, hulls.mesh()))
+    }
 }
 
 #[derive(Resource)]
@@ -652,9 +667,26 @@ fn stream_trees(
     let eye = eye.translation;
     let mut budget = 6;
     f.ready = true;
+    // 始めるときと読み込んだときは、森を丸ごと作る。少しずつでは何秒もかかるので、並列にまとめて済ませる
+    let stale = |c: &Chunk| c.dirty && !c.trees.is_empty();
+    let mut whole_forest = BTreeMap::new();
+    if f.chunks.iter().filter(|c| stale(c)).count() > 48 {
+        budget = usize::MAX;
+        let jobs: Vec<(usize, &Chunk)> = f.chunks.iter().enumerate().filter(|(_, c)| stale(c)).collect();
+        whole_forest = ComputeTaskPool::get()
+            .scope(|s| {
+                for part in jobs.chunks(16) {
+                    s.spawn(async move { part.iter().map(|(i, c)| (*i, c.far_shapes())).collect::<Vec<_>>() });
+                }
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+    }
     for cz in 0..f.n {
         for cx in 0..f.n {
-            let c = &mut f.chunks[(cz * f.n + cx) as usize];
+            let at = (cz * f.n + cx) as usize;
+            let c = &mut f.chunks[at];
             if c.trees.is_empty() {
                 continue;
             }
@@ -674,17 +706,10 @@ fn stream_trees(
                 for e in c.far.take().into_iter().flatten() {
                     commands.entity(e).despawn();
                 }
-                let mut m = Stand::default();
-                let mut hulls = Hulls::default();
-                for t in c.trees.iter().filter(|t| t.alive) {
-                    let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
-                    m.add(t.look, t.pos, t.yaw, t.scale, 1.0);
-                    hulls.add(t.look, q);
-                }
-                if !m.is_empty() {
+                if let Some((m, hull)) = whole_forest.remove(&at).unwrap_or_else(|| c.far_shapes()) {
                     c.far = Some([
                         commands.spawn((m.bundle(&f.mat, &mut meshes), Visibility::Hidden)).id(),
-                        commands.spawn((Mesh3d(meshes.add(hulls.mesh())), MeshMaterial3d(f.plain.clone()), Transform::default(), Visibility::Hidden, RenderLayers::layer(SHADOW_LAYER))).id(),
+                        commands.spawn((Mesh3d(meshes.add(hull)), MeshMaterial3d(f.plain.clone()), Transform::default(), Visibility::Hidden, RenderLayers::layer(SHADOW_LAYER))).id(),
                     ]);
                 }
             }
