@@ -185,6 +185,36 @@ fn 前の版の保存でも同じ木が倒れる() {
     assert_eq!(now.len(), first.len() + old.iter().filter(|q| !first.contains(&q.1)).count());
 }
 
+/// 最初の車が着いて開通するのは、画面や模型がなくても、刻みの中だけで決まる。
+#[test]
+fn 車が着くと開通する() {
+    use crate::mission::{Mission, Stage, arrive};
+    let sim = start();
+    let mut m = Mission::new(&sim);
+    m.jobs[1].bus = 1.0;
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_message::<crate::player::Notice>().insert_resource(m).insert_resource(sim).add_systems(Update, arrive);
+    app.update();
+    assert!(!app.world().resource::<Mission>().jobs[1].did(Stage::Bus));
+    app.world_mut().resource_mut::<Mission>().jobs[1].bus = 5000.0;
+    app.update();
+    let m = app.world().resource::<Mission>();
+    assert!(m.jobs[1].did(Stage::Bus) && !m.jobs[0].did(Stage::Bus) && !m.jobs[2].did(Stage::Bus));
+}
+
+/// 世界を入れ替えたら、つかんでいたものや押していたものは残らない。
+#[test]
+fn 読み込むと手の中のものを放す() {
+    let mut p = Player::new(3, Vec3::ZERO, 0.0);
+    p.push = Some(crate::finish::Cart::Form);
+    p.hand.held = Some(7);
+    p.lamp_on = true;
+    p.on = Some(1);
+    p.reset(Vec3::X, 1.0);
+    assert!(p.push.is_none() && p.hand.held.is_none() && !p.lamp_on && p.on.is_none());
+    assert_eq!((p.id, p.pos, p.yaw), (3, Vec3::X, 1.0));
+}
+
 /// 新しい舗装と元の道の間に、砂利が残らない。
 #[test]
 fn 終点で元の道につながる() {

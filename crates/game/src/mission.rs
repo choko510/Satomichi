@@ -119,6 +119,9 @@ pub struct Job {
     opened: Option<u32>,
     /// バスが走った距離
     pub bus: f32,
+    /// 最初の車が着いたとみなす距離
+    #[serde(skip)]
+    arrive: Option<f32>,
     /// この依頼にかかった刻み
     pub ticks: u32,
 }
@@ -467,7 +470,7 @@ pub fn join(sim: &mut Sim, plan: &[crate::works::Sta]) {
     let Some(end) = plan.last().map(|q| q.s) else { return };
     let bare = |s: &f32| {
         let t = &sim.world.terrain;
-        crate::finish::at(plan, *s).is_some_and(|q| t.kind(t.idx((q.p.x * 4.0) as i32, (q.p.z * 4.0) as i32)) != sim_core::Kind::Asphalt)
+        crate::finish::at(plan, *s).map(|q| ((q.p.x * 4.0) as i32, (q.p.z * 4.0) as i32)).is_some_and(|(x, z)| t.inside(x, z) && t.kind(t.idx(x, z)) != sim_core::Kind::Asphalt)
     };
     // 終点の前後で、舗装されていない区間。両側の舗装に少し重ねる
     let gap: Vec<f32> = (-16..32).map(|k| end + k as f32 / 4.0).filter(bare).collect();
@@ -503,7 +506,7 @@ impl Plugin for MissionPlugin {
             .init_resource::<VillageLight>()
             .init_resource::<crate::finish::Shown>()
             .add_message::<Cue>()
-            .add_systems(FixedPostUpdate, (nearest, progress).chain().run_if(resource_exists::<Sim>))
+            .add_systems(FixedPostUpdate, (nearest, progress, arrive).chain().run_if(resource_exists::<Sim>))
             .add_systems(
                 Update,
                 (flags, bus, traffic, village_life).run_if(resource_exists::<Sim>).run_if(resource_exists::<Models>),
@@ -512,12 +515,15 @@ impl Plugin for MissionPlugin {
 }
 
 /// ほかの場所へ歩いたり走ったりして行ったら、その場所の依頼に切り替える。
-fn nearest(sim: Res<Sim>, mut m: ResMut<Mission>, players: Res<Players>, local: Res<crate::player::Local>) {
+/// 進み具合は全員で一致させるので、どのPCでも同じ答えになるよう、全員が今の場所を離れたときだけ替える。
+fn nearest(sim: Res<Sim>, mut m: ResMut<Mission>, players: Res<Players>) {
     if !sim.world.tick.is_multiple_of(40) {
         return;
     }
-    let Some(p) = players.0.iter().find(|p| p.id == local.id).filter(|p| p.push.is_none()) else { return };
-    let far = |j: &Job| j.cliff.plan.iter().map(|s| s.p.distance(p.pos)).fold(f32::MAX, f32::min);
+    if players.0.is_empty() || players.0.iter().any(|p| p.push.is_some()) {
+        return;
+    }
+    let far = |j: &Job| players.0.iter().flat_map(|p| j.cliff.plan.iter().map(|s| s.p.distance(p.pos))).fold(f32::MAX, f32::min);
     let here = far(&m.jobs[m.now]);
     if here > 70.0
         && let Some((k, _)) = m.jobs.iter().enumerate().map(|(k, j)| (k, far(j))).filter(|(k, d)| *k != m.now && *d < 35.0).min_by(|a, b| a.1.total_cmp(&b.1))
@@ -626,6 +632,32 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
         let busy = players.0.iter().any(|p| p.push == Some(Cart::Marker));
         if was == Stage::Bus && (m.bus > 0.0 || lit && !busy) {
             m.bus += bus_speed(m.bus) * time.delta_secs();
+        }
+    }
+}
+
+/// 最初の車が道の先に着いたら、開通とする。
+pub fn arrive(sim: Res<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter<Notice>) {
+    for k in 0..m.jobs.len() {
+        if m.jobs[k].did(Stage::Bus) {
+            continue;
+        }
+        if m.jobs[k].bus <= 0.0 {
+            if m.jobs[k].arrive.is_some() {
+                m.jobs[k].arrive = None;
+            }
+            continue;
+        }
+        let end = match m.jobs[k].arrive {
+            Some(s) => s,
+            None => bus_line(&sim, &m, k).len() as f32 - 3.0,
+        };
+        let j = &mut m.jobs[k];
+        j.arrive = Some(end);
+        if j.bus >= end {
+            j.done.insert(Stage::Bus);
+            j.refresh();
+            say.write(Notice(["開通。集落に、明かりがともりました", "開通。川沿いの道がつながりました", "開通。奥の集落に、車が来るようになりました"][k.min(2)].into()));
         }
     }
 }
@@ -750,10 +782,12 @@ struct Car {
     /// 終点の側から戻っているか
     back: bool,
     wait: f32,
+    /// 開通のときの、初めての走りの途中か
+    first: bool,
 }
 
 /// 開通のときの、最初の車。
-fn bus(mut commands: Commands, mut m: ResMut<Mission>, sim: Res<Sim>, models: Res<Models>, mut cars: Query<(Entity, &mut Car)>, mut local: ResMut<crate::player::Local>, players: Res<Players>, machines: Res<crate::machines::Machines>, time: Res<Time>, mut say: MessageWriter<Notice>, mut epoch: Local<(u32, f32)>) {
+fn bus(mut commands: Commands, m: Res<Mission>, sim: Res<Sim>, models: Res<Models>, mut cars: Query<(Entity, &mut Car)>, mut local: ResMut<crate::player::Local>, players: Res<Players>, machines: Res<crate::machines::Machines>, time: Res<Time>, mut say: MessageWriter<Notice>, mut epoch: Local<(u32, f32)>) {
     if epoch.0 != sim.epoch {
         *epoch = (sim.epoch, 0.0);
         for (e, _) in &cars {
@@ -780,17 +814,14 @@ fn bus(mut commands: Commands, mut m: ResMut<Mission>, sim: Res<Sim>, models: Re
             continue;
         }
         if let Some((_, c)) = &mut have {
-            if first {
+            if c.first {
                 c.s = m.jobs[k].bus;
                 c.v = bus_speed(c.s);
-                if c.s >= c.line.len() as f32 - 3.0 {
-                    c.wait = 14.0;
-                    m.jobs[k].done.insert(Stage::Bus);
-                    m.jobs[k].refresh();
+                if !first {
+                    (c.first, c.wait) = (false, 14.0);
                     if m.jobs[k].kind == SiteKind::Cliff {
                         epoch.1 = 3.0;
                     }
-                    say.write(Notice(["開通。集落に、明かりがともりました", "開通。川沿いの道がつながりました", "開通。奥の集落に、車が来るようになりました"][k.min(2)].into()));
                 }
             }
             continue;
@@ -812,7 +843,7 @@ fn bus(mut commands: Commands, mut m: ResMut<Mission>, sim: Res<Sim>, models: Re
         let axle = if small { [0.985, 0.985, 0.272] } else { [2.3, 2.1, 0.42] };
         // 読み込んだときは、道の先で待っているところから始める
         let s = if first { 0.0 } else { line.len() as f32 - 3.0 };
-        commands.entity(e).insert(Car { job: k, line, axle, s, v: 0.0, back: false, wait: 8.0 + k as f32 * 9.0 });
+        commands.entity(e).insert(Car { job: k, line, axle, s, v: 0.0, back: false, wait: 8.0 + k as f32 * 9.0, first });
         // 崖の道は、対岸から見渡す
         if first && small && k == m.now {
             let (at, to) = crate::cliff::across(&sim, &m.jobs[k].cliff.plan);

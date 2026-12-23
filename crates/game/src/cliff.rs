@@ -494,6 +494,8 @@ pub struct Shown {
     falling: Vec<(Entity, Vec3, Vec3, f32, f32)>,
     nets: BTreeMap<(usize, usize), (Entity, u16, u8)>,
     rolls: BTreeMap<(usize, usize), Entity>,
+    /// 吹き付けに差した、水抜きの管
+    weeps: Vec<Entity>,
     sprayed: BTreeMap<(usize, usize), u16>,
     posts: BTreeMap<(usize, u32), (Entity, Option<Entity>)>,
     marks: BTreeMap<u32, Entity>,
@@ -630,7 +632,7 @@ fn show(
     let sh = &mut *shown;
     if sh.epoch != sim.epoch {
         let old = std::mem::take(sh);
-        let all = old.rocks.into_values().chain(old.falling.into_iter().map(|f| f.0)).chain(old.nets.into_values().map(|n| n.0)).chain(old.rolls.into_values());
+        let all = old.rocks.into_values().chain(old.falling.into_iter().map(|f| f.0)).chain(old.nets.into_values().map(|n| n.0)).chain(old.rolls.into_values()).chain(old.weeps);
         for e in all.chain(old.posts.into_values().flat_map(|p| [Some(p.0), p.1]).flatten()).chain(old.marks.into_values()).chain(old.walls.into_values()).chain(old.leaves.into_values()).chain(old.hammer) {
             commands.entity(e).despawn();
         }
@@ -924,7 +926,6 @@ fn coat(mut commands: Commands, mut shown: ResMut<Shown>, sim: Res<Sim>, mission
     if out.epoch != sim.epoch {
         *out = Sprayed::new(sim.epoch);
     }
-    let n = sim.world.terrain.size;
     for (j, job) in mission.jobs.iter().enumerate() {
         for (i, q) in job.cliff.cols.iter().enumerate() {
             let was = shown.sprayed.get(&(j, i)).copied().unwrap_or(0);
@@ -940,16 +941,15 @@ fn coat(mut commands: Commands, mut shown: ResMut<Shown>, sim: Res<Sim>, mission
                     let m = a.lerp(b, s as f32 / steps as f32);
                     for x in -14..=14 {
                         let p = m + q.along() * x as f32 * 0.115;
-                        let (x, z) = ((p.x * 4.0).round() as usize, (p.z * 4.0).round() as usize);
-                        if x < n && z < n {
-                            out.add(z * n + x, &sim.world.terrain);
+                        let (x, z) = ((p.x * 4.0).round() as i32, (p.z * 4.0).round() as i32);
+                        if sim.world.terrain.inside(x, z) {
+                            out.add(sim.world.terrain.idx(x, z), &sim.world.terrain);
                         }
                     }
                 }
                 if k == 1 && i % 2 == 0 {
                     let e = models.spawn(&mut commands, "weep", Transform::from_translation(a).looking_to(Vec3::NEG_Y, q.out));
-                    let key = (j, 10_000 + i);
-                    shown.rolls.insert(key, e);
+                    shown.weeps.push(e);
                 }
             }
         }

@@ -193,6 +193,7 @@ pub(crate) fn pack(m: &Made) -> Vec<u8> {
     for v in [MAGIC, source(), 0, w.cfg.seed as u64, w.cfg.size as u64] {
         o.num(v);
     }
+    // 32bit に収まらない値は切り詰まる。実際の広さで収まることは「とっておいた地形は作り直したものと同じ」のテストで確かめる
     let int = |v: &[i64]| v.iter().map(|v| *v as i32).collect::<Vec<_>>();
     let same = |v: &[u32]| v.iter().map(|v| *v as i32).collect::<Vec<_>>();
     o.plane(&f.macro_h, MACRO_N);

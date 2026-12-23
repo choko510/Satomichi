@@ -28,6 +28,8 @@ pub enum EditKind {
     Shotcrete { at: [i32; 3], radius: u16 },
     /// コンベアの出口
     Outlet { at: [i32; 3] },
+    /// ベルトに残った土を、今の出口へ一度に落とす（ほかの現場へ移るとき）
+    Flush,
     /// 舗装。`at` は仕上がり面の中央、`grade` は前方への勾配（1024 = 45°）
     Pave { at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16 },
 }
@@ -58,6 +60,7 @@ impl TerrainEdit {
             }
             EditKind::Dump { at: p, radius, .. } | EditKind::Shotcrete { at: p, radius } => at(p) && size(&[*radius]),
             EditKind::Outlet { at: p } => at(p),
+            EditKind::Flush => true,
             EditKind::Blade { at: p, dir: d, half_width, grade, .. } => {
                 at(p) && dir(d) && size(&[*half_width]) && grade.unsigned_abs() <= 4096
             }

@@ -40,6 +40,8 @@ pub struct Ui {
     back: Page,
     shown: Option<Page>,
     pub hidden: bool,
+    /// 保存や読み込みができなかった理由。メニューに出す
+    trouble: Option<String>,
 }
 
 impl Ui {
@@ -169,7 +171,7 @@ struct Fonts {
 pub struct UiPlugin;
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Ui { page: Page::Loading, back: Page::Title, shown: None, hidden: false })
+        app.insert_resource(Ui { page: Page::Loading, back: Page::Title, shown: None, hidden: false, trouble: None })
             .insert_resource(Settings::load())
             .add_systems(Startup, |mut c: Commands, a: Res<AssetServer>| {
                 c.insert_resource(Fonts {
@@ -221,10 +223,12 @@ fn keys(
     }
     if keys.just_pressed(KeyCode::F11) {
         set.fullscreen = !set.fullscreen;
+        set.save();
     }
     if ui.page == Page::Play {
         if keys.just_pressed(KeyCode::KeyH) {
             set.hints = !set.hints;
+            set.save();
         }
         if keys.just_pressed(KeyCode::F10) {
             ui.hidden = !ui.hidden;
@@ -246,12 +250,23 @@ fn pressed(
     mut ui: ResMut<Ui>,
     mut set: ResMut<Settings>,
     mut all: Everything,
+    local: Res<Local>,
     sound: Res<Sound>,
     mut say: MessageWriter<Notice>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Ok(act) = acts.get(ev.entity) else { return };
     sound.click();
+    let was = ui.trouble.take();
+    // 保存できなかったら、一度は止まって知らせる。もう一度選べば、保存せずに進む
+    let keep = |ui: &mut Ui, all: &Everything| match all.save() {
+        Err(e) if was.as_deref().is_none_or(|s| !s.starts_with("保存")) => {
+            ui.trouble = Some(format!("保存できませんでした：{e}\nもう一度選ぶと、保存せずに進みます"));
+            ui.shown = None;
+            false
+        }
+        _ => true,
+    };
     match *act {
         Act::Resume => ui.page = Page::Play,
         Act::Start => {
@@ -266,7 +281,8 @@ fn pressed(
         Act::Continue | Act::Load => match all.load() {
             Ok(()) => ui.page = Page::Play,
             Err(e) => {
-                say.write(Notice(format!("読み込めません：{e}")));
+                ui.trouble = Some(format!("読み込めませんでした：{e}"));
+                ui.shown = None;
             }
         },
         Act::Save => {
@@ -279,8 +295,9 @@ fn pressed(
         Act::Recall => {
             // 埋まったり落ちたりした重機を、置き場へ戻す
             let park = crate::machines::park(&all.sim, all.mission.now);
+            // 自分が乗っているものも戻す。ほかの人が運転しているものは、そのまま
             for (m, p) in all.machines.0.iter_mut().zip(park.0) {
-                if m.driver.is_none() {
+                if m.driver.is_none_or(|d| d == local.id) {
                     m.place(p.pose.pos, p.pose.yaw);
                 }
             }
@@ -293,14 +310,14 @@ fn pressed(
         }
         Act::Back => ui.page = ui.back,
         Act::Title => {
-            let _ = all.save();
-            ui.page = Page::Title;
+            if keep(&mut ui, &all) {
+                ui.page = Page::Title;
+            }
         }
         Act::Quit => {
-            if ui.page == Page::Pause {
-                let _ = all.save();
+            if ui.page != Page::Pause || keep(&mut ui, &all) {
+                exit.write(AppExit::Success);
             }
-            exit.write(AppExit::Success);
         }
         Act::Set(item, d) => {
             let step = |v: f32, s: f32, lo: f32, hi: f32| ((v + s * d as f32).clamp(lo, hi) * 100.0).round() / 100.0;
@@ -422,6 +439,15 @@ fn pages(
                 children![text(&b, 24.0, PAPER, s)],
             ));
         };
+        if let Some(s) = &ui.trouble {
+            // どんな背景でも読めるよう、暗い地に明るい字で
+            p.spawn((
+                Node { margin: UiRect::bottom(px(18)), padding: UiRect::axes(px(16), px(12)), border: UiRect::left(px(4)), ..default() },
+                BorderColor::all(SHU),
+                BackgroundColor(INK),
+                children![text(&b, 20.0, PAPER, s.clone())],
+            ));
+        }
         match ui.page {
             Page::Loading => {
                 p.spawn(text(&h, 84.0, PAPER, "里道"));
@@ -787,8 +813,7 @@ fn marker(
         let at = goal.and_then(|(g, _)| cam.world_to_viewport(t, g).ok()).map(|p| p * k / scale.0);
         match at {
             Some(p) => {
-                n.left = px(p.x - 60.0);
-                n.top = px(p.y - 9.0);
+                move_to(&mut n, p - Vec2::new(60.0, 9.0));
                 v.set_if_neq(Visibility::Inherited);
             }
             None => {
@@ -805,6 +830,14 @@ fn marker(
                 }
             }
         }
+    }
+}
+
+/// 同じ所なら触らない。触ると、画面全体の並びを計算し直すことになる
+fn move_to(n: &mut Mut<Node>, p: Vec2) {
+    let (x, y) = (px(p.x), px(p.y));
+    if n.left != x || n.top != y {
+        (n.left, n.top) = (x, y);
     }
 }
 
@@ -869,8 +902,7 @@ fn flags(
         let p = spots.get(f.0).copied().flatten();
         v.set_if_neq(if p.is_some() { Visibility::Inherited } else { Visibility::Hidden });
         let Some(p) = p else { continue };
-        n.left = px(p.x - 130.0);
-        n.top = px(p.y - 26.0);
+        move_to(&mut n, p - Vec2::new(130.0, 26.0));
         c.set_if_neq(BackgroundColor(if pick == Some(f.0) { SHU } else { INK }));
         let job = &m.jobs[f.0];
         let list = job.list();
@@ -922,7 +954,7 @@ fn hud(
                     format!("床の勾配　{}\n{belt}", slope(m.grade))
                 }
                 Kind::Shovel => {
-                    let have = sim.world.buckets.get(&(p.id, p.on.unwrap_or(0) as u8)).copied().unwrap_or(0);
+                    let have = sim.world.buckets.get(&(p.on.unwrap_or(0) as u8)).copied().unwrap_or(0);
                     format!("バケット　{:.0}%", have as f32 / BUCKET_CAP as f32 * 100.0)
                 }
                 Kind::Dozer => format!(
@@ -1041,7 +1073,7 @@ fn hud(
             let digger = machines.0.iter().find(|m| m.kind == Kind::Digger);
             digger.map_or(0.0, |d| {
                 let tip = d.pose.pos + d.forward() * 5.0;
-                ((tip - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0)
+                ((tip - a).dot(b - a) / (b - a).length_squared().max(1.0)).clamp(0.0, 1.0)
             })
         }
         Stage::Done => 1.0,
@@ -1061,7 +1093,10 @@ fn hud(
             Label::StageDetail => m.stage.detail().into(),
             Label::Task(k) => {
                 let row = list.get(*k as usize).filter(|_| set.hints);
-                n.display = if row.is_some() { Display::Flex } else { Display::None };
+                let want = if row.is_some() { Display::Flex } else { Display::None };
+                if n.display != want {
+                    n.display = want;
+                }
                 let Some(s) = row.copied() else { continue };
                 let (mark, tail, tint) = if m.did(s) {
                     ("済", String::new(), Color::srgba(0.93, 0.915, 0.875, 0.42))

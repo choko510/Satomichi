@@ -257,7 +257,9 @@ impl Sim {
     pub fn swap(&mut self, w: World) {
         self.world = w;
         self.world.terrain.dirty.fill(true);
-        self.world.voxels.dirty = self.world.voxels.blocks.keys().copied().collect();
+        // となりのブロックの分も入っているので、置き換えずに足す
+        let all: Vec<_> = self.world.voxels.blocks.keys().copied().collect();
+        self.world.voxels.dirty.extend(all);
         self.queue.clear();
         self.events.clear();
         self.dirty_tiles_for_voxels.clear();

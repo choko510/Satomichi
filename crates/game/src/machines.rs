@@ -6,7 +6,7 @@
 use crate::player::{Input, Players};
 use crate::props::{Models, Parts};
 use crate::sim::{Sim, dir_g, dir2_g, len_g, to_g};
-use bevy::{camera::visibility::NoFrustumCulling, light::VolumetricLight, prelude::*};
+use bevy::{light::VolumetricLight, prelude::*};
 use sim_core::world::BUCKET_CAP;
 use sim_core::{METER, EditKind, Shape, Sink};
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pose {
     pub pos: Vec3,
     pub yaw: f32,
@@ -89,7 +89,7 @@ fn approach(v: f32, to: f32, step: f32) -> f32 {
 }
 
 /// 関節など、1刻みごとに変わる値。前の刻みの分も持って補間する。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Joints {
     /// 旋回、ブーム、アーム、バケット（機種ごとに使うものだけ）
     pub a: [f32; 4],
@@ -212,9 +212,20 @@ impl Machine {
     pub fn place(&mut self, pos: Vec3, yaw: f32) {
         self.pose = Pose { pos, yaw, ..default() };
         self.prev = self.pose;
-        self.speed = 0.0;
-        self.fall = 0.0;
+        (self.speed, self.turn, self.fall) = (0.0, 0.0, 0.0);
+        // 横転の途中や、すくう途中を引きずらない
+        self.stroke = 0.0;
         self.cut_y = pos.y;
+    }
+    /// 保存したときの場所と関節に戻す。
+    pub fn restore(&mut self, pos: Vec3, yaw: f32, a: [f32; 4]) {
+        self.place(pos, yaw);
+        self.j.a = a;
+        self.prev_j = self.j;
+        if self.kind == Kind::Lift {
+            // 腕は、ホイールで決めた高さへ動く。合わせておかないと、乗ったとたんに下がる
+            self.stroke_at.y = ((a[1] + 0.2) / 1.28).clamp(0.0, 1.0);
+        }
     }
     /// 記録に残す姿勢。位置はcm、角度は1/1000ラジアン。
     pub fn snap(&self) -> ([i32; 6], [i16; 4]) {
@@ -636,12 +647,15 @@ fn truck(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)],
         others.iter().enumerate().any(|(k, (q, kind))| k != me && (p.pos.y - q.pos.y).abs() < 3.0 && apart(p, m.kind, q, *kind) < apart(&m.pose, m.kind, q, *kind).min(0.0))
             || sim.trees.near(p.pos, 0.95).any(|(_, t)| (Vec2::new(p.pos.x, p.pos.z) - t.at).length() < (m.pose.pos.xz() - t.at).length())
     };
-    let ahead = next.pos + f * (BASE / 2.0 + 0.6) * m.speed.signum();
-    let step = m.speed != 0.0 && sim.ground(ahead + Vec3::Y * 0.9) > next.pos.y + 0.75 + (m.pose.pitch * m.speed.signum()).max(0.0) * 1.8;
-    if (m.blocked(sim, &next) || bump(&next) || step) && !m.blocked(sim, &m.pose) {
+    // すぐ先が急に高ければ、乗り越えられない段
+    let step = |p: &Pose| {
+        let ahead = p.pos + f * (BASE / 2.0 + 0.6) * m.speed.signum();
+        m.speed != 0.0 && sim.ground(ahead + Vec3::Y * 0.9) > p.pos.y + 0.75 + (m.pose.pitch * m.speed.signum()).max(0.0) * 1.8
+    };
+    if (m.blocked(sim, &next) || bump(&next) || step(&next)) && !m.blocked(sim, &m.pose) {
         // こすれるだけなら、壁に沿ってすべる
         let r = f.cross(Vec3::Y);
-        let slide = [r, -r].into_iter().map(|d| Pose { pos: next.pos + d * 0.05, ..next }).find(|q| !m.blocked(sim, q) && !bump(q) && !step);
+        let slide = [r, -r].into_iter().map(|d| Pose { pos: next.pos + d * 0.05, ..next }).find(|q| !m.blocked(sim, q) && !bump(q) && !step(q));
         match slide {
             Some(q) => {
                 next = q;
@@ -783,7 +797,7 @@ fn reach(at: Vec2, psi: f32) -> [f32; 3] {
 }
 
 fn shovel(sim: &mut Sim, m: &mut Machine, input: &Input, who: u8, id: u8) {
-    let have = sim.world.buckets.get(&(who, id)).copied().unwrap_or(0);
+    let have = sim.world.buckets.get(&id).copied().unwrap_or(0);
     let full = have as f32 / BUCKET_CAP as f32;
     // 掘る動作：刃を入れて、手前へ引きながら巻き込む
     let mut aim = input.aim;
@@ -957,6 +971,8 @@ pub fn ray(sim: &Sim, from: Vec3, dir: Vec3, max: f32) -> Option<Vec3> {
 struct Body {
     index: usize,
     shoes: [Vec<Entity>; 2],
+    /// 最後に描いた姿勢。同じなら触らない
+    seen: Option<(Pose, Joints)>,
 }
 /// 重機の灯り。
 #[derive(Component)]
@@ -1015,13 +1031,12 @@ fn build_bodies(mut commands: Commands, models: Option<Res<Models>>, machines: R
                             MeshMaterial3d(shoe_mat.clone()),
                             Transform::from_scale(Vec3::new(width, 1.0, 1.0)),
                             ChildOf(e),
-                            NoFrustumCulling,
                         ))
                         .id()
                 })
                 .collect()
         });
-        commands.entity(e).insert(Body { index: i, shoes });
+        commands.entity(e).insert(Body { index: i, shoes, seen: None });
         for name in models.names(m.kind.model()).filter(|n| n.starts_with("lamp_")).map(str::to_string).collect::<Vec<_>>() {
             let aim = models.aim(m.kind.model(), &name);
             commands.queue(move |w: &mut World| {
@@ -1064,14 +1079,17 @@ fn pose_bodies(
     machines: Res<Machines>,
     models: Option<Res<Models>>,
     fixed: Res<Time<Fixed>>,
-    bodies: Query<(Entity, &Body, &Parts)>,
+    mut bodies: Query<(Entity, &mut Body, &Parts)>,
     mut at: Query<&mut Transform>,
 ) {
     let Some(models) = models else { return };
     let t = fixed.overstep_fraction();
-    for (root, b, parts) in &bodies {
+    for (root, mut b, parts) in &mut bodies {
         let Some(m) = machines.0.get(b.index) else { continue };
         let (pose, j) = m.seen(t);
+        if b.seen.replace((pose, j)) == Some((pose, j)) {
+            continue;
+        }
         if let Ok(mut r) = at.get_mut(root) {
             r.set_if_neq(pose.at());
         }

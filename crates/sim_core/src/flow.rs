@@ -41,7 +41,8 @@ pub fn outflow(h: i32, soil: u32, meta: u32, nh: [i32; 8]) -> [u32; 8] {
     }
     if sum > soil {
         // 土が足りないときは、全方向を同じ割合で減らす
-        let q = (soil << 8) / sum;
+        // `soil << 8` は、厚さ 168m であふれる。その手前で、割る側を小さくする式に替える
+        let q = if soil < 1 << 24 { (soil << 8) / sum } else { soil / ((sum >> 8) + 1) };
         for v in &mut f {
             *v = (*v * q) >> 8;
         }

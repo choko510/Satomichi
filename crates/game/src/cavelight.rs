@@ -11,7 +11,7 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
 use sim_core::{BLOCK, CELL};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 pub struct CaveLightPlugin;
 impl Plugin for CaveLightPlugin {
@@ -32,9 +32,11 @@ struct Input {
     /// 格子の始まり（マス）
     origin: [i32; 3],
     heights: Vec<i32>,
-    blocks: Vec<([i32; 3], Box<[i8]>)>,
+    /// 灯りだけが動いたときは、前の写しをそのまま使い回す
+    blocks: Arc<Vec<([i32; 3], Box<[i8]>)>>,
     lamps: Vec<Lamp>,
 }
+#[derive(PartialEq)]
 struct Lamp {
     pos: Vec3,
     dir: Vec3,
@@ -51,7 +53,10 @@ pub struct Volume {
 
 #[derive(Resource, Default)]
 pub struct CaveLight {
-    task: Option<Task<Volume>>,
+    task: Option<Task<(Volume, Vec<u8>)>>,
+    /// 最後に計算したときの写し。同じなら計算し直さない
+    done: Option<Arc<Input>>,
+    epoch: u32,
     pub now: Option<Volume>,
     last: f32,
     /// 今の明るさ（EV）
@@ -79,7 +84,7 @@ fn at(x: usize, y: usize, z: usize) -> usize {
     (z * NY + y) * NX + x
 }
 
-fn compute(i: Input) -> Volume {
+fn compute(i: &Input) -> Volume {
     let n = NX * NY * NZ;
     let o = i.origin;
     // 0 = 岩、1 = 坑内、2 = 外
@@ -94,7 +99,7 @@ fn compute(i: Input) -> Volume {
             }
         }
     }
-    for (b, c) in &i.blocks {
+    for (b, c) in i.blocks.iter() {
         let lo = [0, 1, 2].map(|k| ((b[k] - o[k]).max(0) + STEP - 1) / STEP);
         let hi = [0, 1, 2].map(|k| (b[k] + BLOCK - o[k] + STEP - 1).div_euclid(STEP).min([NX, NY, NZ][k] as i32));
         for z in lo[2]..hi[2] {
@@ -257,9 +262,8 @@ fn run(
 ) {
     let (Some(sim), Some(mats), Some(cam)) = (sim, mats, cams.iter().next()) else { return };
     if let Some(t) = &mut cave.task {
-        let Some(v) = block_on(poll_once(t)) else { return };
+        let Some((v, bytes)) = block_on(poll_once(t)) else { return };
         cave.task = None;
-        let bytes: Vec<u8> = v.data.iter().flat_map(|p| p.map(|c| half(c.min(60_000.0)).to_le_bytes())).flatten().collect();
         up.push(&mats.light, [0; 3], VOL, VOL[0] * 8, bytes);
         look.vol_origin = Vec3::new(v.origin[0] as f32, v.origin[1] as f32, v.origin[2] as f32) / 4.0 - VOL_STEP / 2.0;
         cave.now = Some(v);
@@ -273,18 +277,10 @@ fn run(
     let o = [snap(ahead.x, NX), snap(cam.translation().y + 3.0, NY), snap(ahead.z, NZ)];
     let end = [o[0] + NX as i32 * STEP, o[1] + NY as i32 * STEP, o[2] + NZ as i32 * STEP];
     let w = &sim.world;
-    let blocks: Vec<_> = w
-        .voxels
-        .blocks
-        .iter()
-        .map(|(k, b)| (k.map(|v| v as i32 * BLOCK), b))
-        .filter(|(b, _)| (0..3).all(|k| b[k] < end[k] && b[k] + BLOCK > o[k]))
-        .map(|(b, d)| (b, d.c.clone()))
-        .collect();
     let heights = (0..NZ as i32)
         .flat_map(|z| (0..NX as i32).map(move |x| (x, z)))
         .map(|(x, z)| w.terrain.height_clamped(o[0] + x * STEP, o[2] + z * STEP))
-        .collect();
+        .collect::<Vec<_>>();
     let rgb = |c: Color| {
         let l = c.to_linear();
         Vec3::new(l.red, l.green, l.blue)
@@ -305,8 +301,25 @@ fn run(
     lamps.retain(|l| l.pos.distance(eye) < 60.0 && l.candela.max_element() > 1.0);
     lamps.sort_by(|a, b| a.pos.distance_squared(eye).total_cmp(&b.pos.distance_squared(eye)));
     lamps.truncate(16);
-    let input = Input { origin: o, heights, blocks, lamps };
-    cave.task = Some(AsyncComputeTaskPool::get().spawn(async move { compute(input) }));
+    // 岩の写しは数MBあり、毎回作ると画面が引っかかる。前と同じ所は、比べるだけで済ませる
+    let old = cave.done.take().filter(|_| cave.epoch == sim.epoch);
+    cave.epoch = sim.epoch;
+    let near = || {
+        w.voxels.blocks.iter().map(|(k, b)| (k.map(|v| v as i32 * BLOCK), &b.c)).filter(|(b, _)| (0..3).all(|k| b[k] < end[k] && b[k] + BLOCK > o[k]))
+    };
+    let same = old.filter(|i| near().map(|(b, c)| (b, &c[..])).eq(i.blocks.iter().map(|(b, c)| (*b, &c[..]))));
+    if let Some(i) = same.as_ref().filter(|i| i.origin == o && i.heights == heights && i.lamps == lamps) {
+        cave.done = Some(i.clone());
+        return;
+    }
+    let blocks = same.map_or_else(|| Arc::new(near().map(|(b, c)| (b, c.clone())).collect()), |i| i.blocks.clone());
+    let input = Arc::new(Input { origin: o, heights, blocks, lamps });
+    cave.done = Some(input.clone());
+    cave.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+        let v = compute(&input);
+        let bytes = v.data.iter().flat_map(|p| p.map(|c| half(c.min(60_000.0)).to_le_bytes())).flatten().collect();
+        (v, bytes)
+    }));
 }
 
 /// 目がいちばん暗さに慣れたときの露出。満月の夜道が、暗いなりに見分けられる明るさ。
@@ -393,7 +406,9 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
         cave.ev = Some(ev);
     }
     for (t, mut e, mut a) in &mut cams {
-        e.ev100 = ev;
+        if e.ev100 != ev {
+            e.ev100 = ev;
+        }
         // 坑内にいるときは、出口までの距離を空気のかすみの計算へ渡す
         let mut mouth = 0.0;
         if cave.sample(t.translation()).w < 0.6 {
@@ -403,7 +418,10 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             mouth = if mouth >= 60.0 { 4000.0 } else { mouth.max(0.5) };
         }
         // 下の19桁が出口までの距離（cm）、上の13桁が雲の流れ（0.25秒ごと）
-        a.sky_max_samples = (mouth * 100.0) as u32 | ((time.elapsed_secs() * 4.0) as u32 & 0x1FFF) << 19;
+        let pack = (mouth * 100.0) as u32 | ((time.elapsed_secs() * 4.0) as u32 & 0x1FFF) << 19;
+        if a.sky_max_samples != pack {
+            a.sky_max_samples = pack;
+        }
     }
 }
 

@@ -52,7 +52,8 @@ fn compute_flow(@builtin(global_invocation_id) id: vec3<u32>) {
             sum += f[k];
         }
         if (sum > s) {
-            let q = (s << 8u) / sum;
+            var q = 0u;
+            if (s < 16777216u) { q = (s << 8u) / sum; } else { q = s / ((sum >> 8u) + 1u); }
             for (var k = 0; k < 8; k++) { f[k] = (f[k] * q) >> 8u; }
         }
     }

@@ -488,6 +488,10 @@ fn recipe(kind: u32, p: vec3<f32>, st: Strata, loose: f32) -> Recipe {
     return r;
 }
 
+// `blend` は高さの模様（0〜1）で勝ち負けを決めるので、割合が片寄ると、負けたほうは1画素も見えない。
+// その境目の割合。`gap` は、2枚の高さの差のいちばん大きい値
+fn unseen(sharp: f32, gap: f32) -> f32 { return (0.5 - sharp * 0.5) / (1.0 + gap) - 0.002; }
+
 // 画像を混ぜたあとの、種類ごとの仕上げ
 fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     var s = s0;
@@ -648,11 +652,10 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
     let d = textureLoad(lines, clamp(i + vec2(1, 1), vec2(0), m), 0);
     let how = floor(a.b / 16.0);
     let away = max(length(dx.xz), length(dy.xz));
-    // 道の座標が分からないところ（交差点など）にも、ひびと補修のあとを付ける
-    let wide = fbm2(p.xz * 0.35);
-    let near = 1.0 - smoothstep(0.012, 0.05, away);
     // 線の種類や道が変わる境目では引かない
     if (how < 0.5 || min(b.b, min(c.b, d.b)) < 16.0 || max(max(abs(a.g - b.g), abs(a.g - c.g)), abs(a.g - d.g)) > 1.5) { return s; }
+    let wide = fbm2(p.xz * 0.35);
+    let near = 1.0 - smoothstep(0.012, 0.05, away);
     let v = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
     let edge = v.b - how * 16.0;
     // 塗ったかどうかは、いちばん近いマスで決める
@@ -903,6 +906,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         geo = normalize(mix(geo, g, smoothstep(0.5, 0.9, is_top)));
     }
     t.n = geo;
+    // 格子の外では、地表からの深さで空の見え方を見積もる
+    let outside = select(1.0 - smoothstep(0.3, 4.0, height_lerp(p.xz) - p.y), 1.0, is_top > 0.5);
+    let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size, outside);
+    // 空がまったく見えない坑内では、粒どうしの影を調べない（向きを 0 にすると、影の長さも 0 になる）
+    if (light.a < 0.004) { t.l = vec3(0.0); }
     // 絵を貼る向きは、急なところでは三角形そのものの向きで決める。なめらかにした向きのままだと、絵が縦に伸びる
     var face = cross(dpdx(p), dpdy(p));
     face = select(geo, normalize(face + vec3(0.0, 1e-9, 0.0)), dot(face, face) > 1e-16);
@@ -992,20 +1000,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 }
     }
     let loose = select(0.0, smoothstep(0.3, 0.7, fresh), is_top > 0.5);
+    // 上の層にすっかり隠れる層と、下の層に負けて見えない層は、絵を読まない（轍の深さ 0.2 の分、高さの差は 1.2 まである）
+    let least = max(unseen(sharp, 1.2), select(0.0, 0.3, t.dist > 150.0));
+    var first = 0;
+    for (var j = 1; j < 4; j++) { if (part[j] >= 1.0 - unseen(sharp, 1.2)) { first = j; } }
     var st: Strata;
-    if (kinds[0] == 8u || kinds[1] == 8u) { st = strata(p); }
+    if ((kinds[0] == 8u && first == 0) || (kinds[1] == 8u && first <= 1 && part[1] >= least)) { st = strata(p); }
     var s: Surface;
-    for (var j = 0; j < 4; j++) {
-        if (part[j] < select(0.02, 0.3, j > 0 && t.dist > 150.0)) { continue; }
+    for (var j = first; j < 4; j++) {
+        if (j > 0 && part[j] < least) { continue; }
         let r = recipe(kinds[j], p, st, loose);
         // 遠くでは2枚を混ぜても見分けがつかないので、多いほうだけを貼る
         // 草地と林の地面だけは混ぜる。片方だけにすると、上から見たとき、縁のくっきりしたしみになる
         let single = t.dist > 90.0 && kinds[j] > 1u;
         var one: Surface;
+        let lost = unseen(r.sharp, 1.0);
+        let only_b = (single && r.k > 0.5) || r.k > 1.0 - lost;
         for (var i = 0; i < 2; i++) {
-            if (i == 1 && (r.k < 0.02 || single)) { break; }
+            if (i == 1 && (r.k < lost || only_b || single)) { break; }
             var lay = r.a;
-            if (i == 1 || (single && r.k > 0.5)) { lay = r.b; }
+            if (i == 1 || only_b) { lay = r.b; }
             var q = sample_layer(lay.id, t, lay.scale);
             q.color = mix(vec3(dot(q.color, vec3(0.2126, 0.7152, 0.0722))), q.color, lay.sat) * lay.tint;
             if (i == 0) { one = q; } else { one = blend(one, q, r.k, r.sharp); }
@@ -1021,7 +1035,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             one.color *= mix(1.0, 0.95 + groove * 0.07, near);
         }
 }
-        if (j == 0) { s = one; } else { s = blend(s, one, part[j], sharp); }
+        if (j == first) { s = one; } else { s = blend(s, one, part[j], sharp); }
     }
     if (is_top > 0.5) {
         // 踏み固めた土は平らで、わずかに明るい
@@ -1053,7 +1067,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             // 丈の高い草は葉先が枯れて明るい。太陽と反対の側には、やわらかい影が落ちる
             let tall = tall_grass(p.xz);
             c *= mix(vec3(1.0), vec3(1.22, 1.08, 0.88), tall * 0.7);
-            shade = 1.0 - 0.45 * saturate(tall_grass(p.xz + normalize(t.l.xz + vec2(1e-5)) * 1.6) - tall);
+            if (tall < 1.0) { shade = 1.0 - 0.45 * saturate(tall_grass(p.xz + normalize(t.l.xz + vec2(1e-5)) * 1.6) - tall); }
         } else {
             // 林の地面には、下草と低い木が茂る。土の色がそのまま見えると、山に茶色い穴があいて見える
             c = mix(c, vec3(0.032, 0.05, 0.016) * mix(0.45, 1.6, k), 0.75 * smoothstep(0.35, 0.6, mottle));
@@ -1108,9 +1122,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.reflectance = vec3(mix(0.4, 0.5, wet));
     pbr.world_normal = geo;
     pbr.N = n;
-    // 格子の外では、地表からの深さで空の見え方を見積もる
-    let outside = select(1.0 - smoothstep(0.3, 4.0, height_lerp(p.xz) - p.y), 1.0, is_top > 0.5);
-    let light = cave_light(light_vol, vol_samp, p, geo, P.vol_origin, P.vol_size, outside);
     let ao = mix(min(s.ao, mix(0.45, 1.0, s.height)), 1.0, pool);
     // 日光は粒の影でさえぎられる。まわりの空の光は残るので、真っ暗にはしない
     let sunny = (1.0 - 0.62 * (1.0 - s.sun) * light.a * t.deep) * mix(1.0, shade, away);
@@ -1168,8 +1179,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let near = (1.0 - smoothstep(450.0, 1300.0, dist)) * (1.0 - floor_k);
     let c = canopy(p.xz);
     let e = 0.6;
-    let gx = canopy(p.xz + vec2(e, 0.0)).x - c.x;
-    let gz = canopy(p.xz + vec2(0.0, e)).x - c.x;
+    var gx = 0.0;
+    var gz = 0.0;
+    if (near > 0.0) {
+        gx = canopy(p.xz + vec2(e, 0.0)).x - c.x;
+        gz = canopy(p.xz + vec2(0.0, e)).x - c.x;
+    }
     let bump = vec3(-gx, 0.0, -gz) / e * 2.0 * near;
     let big = fbm2(p.xz * 0.011);
     let broad = smoothstep(0.5, 0.62, fbm2(p.xz * 0.006 + 50.0));
@@ -1180,20 +1195,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var forest = mix(cedar, leaf, broad * smoothstep(0.35, 0.6, stand)) * mix(0.7, 1.25, big) * mix(0.82, 1.15, stand);
     forest *= mix(0.72, mix(0.3, 1.2, c.x), near);
     forest = mix(forest, vec3(0.028, 0.032, 0.014) * mix(0.6, 1.4, fbm2(p.xz * 0.4)), floor_k);
-    // 田畑：四角い区切り
-    let f = p.xz / vec2(34.0, 22.0);
-    let id = floor(f);
-    let q = abs(fract(f) - 0.5);
-    let ridge = smoothstep(0.455, 0.485, max(q.x, q.y));
-    // 穂の実り具合は、田ごとにちがう。植えた条の向きに、細い筋が通る
-    let ripe = hash21(id);
-    var field = mix(vec3(0.05, 0.082, 0.018), vec3(0.135, 0.108, 0.032), smoothstep(0.25, 0.8, ripe));
-    let px = max(length(dpdx(p)), length(dpdy(p))) * exp2(view.mip_bias);
-    let row = tufts(p.xz * vec2(0.3, 1.0), px);
-    field *= mix(0.62, 1.32, smoothstep(0.2, 0.8, row)) * mix(0.8, 1.15, fbm2(p.xz * 0.09 + ripe * 50.0));
-    // 畔には青い草が茂る
-    field = mix(field, vec3(0.05, 0.068, 0.02) * mix(0.6, 1.4, tufts(p.xz, px)), ridge);
     let k = smoothstep(0.35, 0.65, in.color.r + (big - 0.5) * 0.5);
+    let px = max(length(dpdx(p)), length(dpdy(p))) * exp2(view.mip_bias);
+    var field = vec3(0.0);
+    if (k < 1.0) {
+        // 田畑：四角い区切り
+        let f = p.xz / vec2(34.0, 22.0);
+        let id = floor(f);
+        let q = abs(fract(f) - 0.5);
+        let ridge = smoothstep(0.455, 0.485, max(q.x, q.y));
+        // 穂の実り具合は、田ごとにちがう。植えた条の向きに、細い筋が通る
+        let ripe = hash21(id);
+        field = mix(vec3(0.05, 0.082, 0.018), vec3(0.135, 0.108, 0.032), smoothstep(0.25, 0.8, ripe));
+        let row = tufts(p.xz * vec2(0.3, 1.0), px);
+        field *= mix(0.62, 1.32, smoothstep(0.2, 0.8, row)) * mix(0.8, 1.15, fbm2(p.xz * 0.09 + ripe * 50.0));
+        // 畔には青い草が茂る
+        field = mix(field, vec3(0.05, 0.068, 0.02) * mix(0.6, 1.4, tufts(p.xz, px)), ridge);
+    }
 
     var pbr = pbr_input_from_standard_material(in, is_front);
     pbr.material.base_color = vec4(mix(field, forest, k), 1.0);

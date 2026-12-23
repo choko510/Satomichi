@@ -122,7 +122,8 @@ pub struct World {
     pub voxels: Voxels,
     pub geology: Geology,
     pub ledger: Ledger,
-    pub buckets: BTreeMap<Who, u64>,
+    /// バケットの中の土（重機ごと）。乗る人が替わっても、土は重機に残る
+    pub buckets: BTreeMap<u8, u64>,
     pub conveyor: Conveyor,
     pub roads: Vec<RoadSample>,
     /// 舗装したマス → 仕上がりの高さ
@@ -218,8 +219,8 @@ impl World {
         for (k, v) in &self.paved {
             add((*k as u64) << 32 | *v as u32 as u64);
         }
-        for ((p, m), v) in &self.buckets {
-            add((*p as u64) << 56 | (*m as u64) << 48 | *v);
+        for (m, v) in &self.buckets {
+            add((*m as u64) << 48 | *v);
         }
         if let Some(o) = self.conveyor.outlet {
             add(two(o[0], o[1]));
@@ -245,10 +246,10 @@ impl World {
         match e.kind {
             EditKind::Dig { shape, power, sink } => self.dig(who, &shape, power, sink),
             EditKind::Dump { at, radius, amount } => {
-                let have = self.buckets.get(&who).copied().unwrap_or(0);
+                let have = self.buckets.get(&who.1).copied().unwrap_or(0);
                 let n = have.min(amount as u64);
                 if n > 0 {
-                    self.buckets.insert(who, have - n);
+                    self.buckets.insert(who.1, have - n);
                     self.deposit(at, radius as i32, n, Kind::Muck);
                 }
             }
@@ -256,6 +257,13 @@ impl World {
             EditKind::Compact { at, dir, half, amount } => self.compact(at, dir, half, amount),
             EditKind::Shotcrete { at, radius } => self.shotcrete(at, radius as i32),
             EditKind::Outlet { at } => self.conveyor.outlet = Some(at),
+            EditKind::Flush => {
+                let n = std::mem::take(&mut self.conveyor.queue);
+                match self.conveyor.outlet {
+                    Some(at) if n > 0 => self.deposit(self.above(at), METER_G * 4, n, Kind::Muck),
+                    _ => self.conveyor.queue = n,
+                }
+            }
             EditKind::Pave { at, dir, half, grade } => self.pave_rect(who, at, dir, half, grade, FRESH_ROAD),
         }
     }
@@ -275,7 +283,7 @@ impl World {
             return;
         }
         match sink {
-            Sink::Bucket => *self.buckets.entry(who).or_default() += loose as u64,
+            Sink::Bucket => *self.buckets.entry(who.1).or_default() += loose as u64,
             Sink::Conveyor => self.conveyor.queue += loose as u64,
             Sink::Ground => self.deposit(at, METER_G * 9 / 10, loose as u64, Kind::Muck),
         }
@@ -289,7 +297,7 @@ impl World {
     }
 
     fn dig(&mut self, who: Who, shape: &Shape, power: u16, sink: Sink) {
-        if sink == Sink::Bucket && self.buckets.get(&who).copied().unwrap_or(0) >= BUCKET_CAP {
+        if sink == Sink::Bucket && self.buckets.get(&who.1).copied().unwrap_or(0) >= BUCKET_CAP {
             return;
         }
         let ay = shape.ay();
@@ -480,8 +488,23 @@ impl World {
         let crust = (h - roof.max(floor)).max(0);
         let rock = (crust - self.terrain.soil[i] as i32).max(0);
         let add = self.swell(rock as i64);
-        self.terrain.bedrock[i] = floor.min(self.terrain.bedrock[i]);
-        self.terrain.soil[i] += add as u32;
+        // 床に積もっていた崩れた土は、地表の土として数え直す。岩のまま残すと、次に掘ったときに、もう一度ほぐれて増える
+        let mut rubble = 0;
+        if floor < self.terrain.bedrock[i] {
+            let top = floor.div_euclid(CELL) + 1;
+            for y in (top - 160..=top).rev() {
+                if self.voxels.get_surf(x, y, z) == surf::RUBBLE {
+                    rubble += CELL - air(self.voxels.get(x, y, z) as i32);
+                    self.voxels.set(x, y, z, FAR, 0);
+                } else if y < top {
+                    break;
+                }
+            }
+            rubble = rubble.min(self.ledger.rubble.clamp(0, i32::MAX as i64) as i32);
+            self.ledger.rubble -= rubble as i64;
+            self.terrain.bedrock[i] = floor - rubble;
+        }
+        self.terrain.soil[i] += add as u32 + rubble as u32;
         let m = self.terrain.meta[i];
         self.terrain.meta[i] =
             pack(if self.terrain.soil[i] > 0 { Kind::Muck as u8 } else { kind_of(m) }, moisture_of(m), 0, 255);
@@ -536,6 +559,13 @@ impl World {
         self.terrain.mark(x, z);
     }
 
+    /// `at` の真下の地表の、すぐ上。
+    fn above(&self, at: [i32; 3]) -> [i32; 3] {
+        let m = self.terrain.size as i32 - 1;
+        let (x, z) = (at[0].div_euclid(G).clamp(0, m), at[2].div_euclid(G).clamp(0, m));
+        [at[0], h_to_g(self.terrain.height_clamped(x, z)) + G, at[2]]
+    }
+
     fn run_conveyor(&mut self) {
         let c = &mut self.conveyor;
         c.flowing = 0;
@@ -547,9 +577,7 @@ impl World {
         let n = (c.queue / 40 + 200).min(c.queue).min(M3 as u64);
         c.queue -= n;
         c.flowing = n;
-        let m = self.terrain.size as i32 - 1;
-        let (x, z) = (at[0].div_euclid(G).clamp(0, m), at[2].div_euclid(G).clamp(0, m));
-        let top = [at[0], h_to_g(self.terrain.height_clamped(x, z)) + G, at[2]];
+        let top = self.above(at);
         // 多いときは、広い範囲へばらまく
         let wide = (n * METER_G as u64 / M3 as u64) as i32;
         self.deposit(top, METER_G * 3 / 4 + wide, n, Kind::Muck);

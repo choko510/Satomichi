@@ -19,9 +19,9 @@ impl W {
         self.0.extend(v.to_le_bytes());
     }
     /// 同じ値の続きをまとめて書く。
-    fn rle(&mut self, data: &[u8]) {
+    fn rle(&mut self, data: impl Iterator<Item = u8>) {
         let mut runs: Vec<(u8, u16)> = Vec::new();
-        for &b in data {
+        for b in data {
             match runs.last_mut() {
                 Some((v, n)) if *v == b && *n < u16::MAX => *n += 1,
                 _ => runs.push((b, 1)),
@@ -104,8 +104,8 @@ impl World {
             w.i32(v);
         }
         w.u32(self.buckets.len() as u32);
-        for ((p, m), v) in &self.buckets {
-            w.u32((*p as u32) << 8 | *m as u32);
+        for (m, v) in &self.buckets {
+            w.u32(*m as u32);
             w.u64(*v);
         }
 
@@ -134,8 +134,8 @@ impl World {
             for v in k {
                 w.i32(*v as i32);
             }
-            w.rle(&b.c.iter().map(|c| *c as u8).collect::<Vec<_>>());
-            w.rle(&b.surf);
+            w.rle(b.c.iter().map(|c| *c as u8));
+            w.rle(b.surf.iter().copied());
         }
         w.u32(self.roads.len() as u32);
         for r in &self.roads {
@@ -190,7 +190,8 @@ impl World {
         w.conveyor.outlet = has.then_some(at);
         for _ in 0..r.u32()? {
             let k = r.u32()?;
-            w.buckets.insert(((k >> 8) as u8, k as u8), r.u64()?);
+            // 前の版では、上の桁に乗っていた人の番号がある
+            *w.buckets.entry(k as u8).or_default() += r.u64()?;
         }
         let t = &mut w.terrain;
         t.active.fill(false);

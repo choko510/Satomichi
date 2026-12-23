@@ -6,7 +6,7 @@
 use crate::cavelight::CaveLight;
 use crate::finish::{Cart, Cue, Phase, Sfx};
 use crate::machines::{Kind, Machines};
-use crate::player::{Local, Notice, Players, Site};
+use crate::player::{Local, Players, Site};
 use crate::sim::Sim;
 use crate::sky::{MainCamera, Sky};
 use bevy::{
@@ -66,11 +66,9 @@ impl Desk {
     fn set(&self, k: K, v: f32) {
         self.0[k as usize].store(v.to_bits(), Relaxed);
     }
-    fn get(&self, k: K) -> f32 {
-        f32::from_bits(self.0[k as usize].load(Relaxed))
-    }
+    /// 1回鳴らす。
     fn hit(&self, k: K) {
-        self.set(k, self.get(k) + 1.0);
+        self.0[k as usize].fetch_add(1, Relaxed);
     }
 }
 
@@ -109,25 +107,28 @@ impl Svf {
 }
 
 /// はじいた弦の音（箏に近い）。
+/// 音を作る途中でメモリを確保すると、音が途切れることがあるので、入れ物の大きさは決めておく。
 struct Pluck {
-    buf: Vec<f32>,
+    buf: [f32; Pluck::MAX],
+    n: usize,
     i: usize,
     left: u32,
 }
 impl Pluck {
+    /// いちばん低い音（約110Hz）の、波1つ分
+    const MAX: usize = 400;
     fn new(hz: f32, gain: f32, rng: &mut u32) -> Self {
-        let n = (RATE / hz) as usize;
+        let n = ((RATE / hz) as usize).clamp(2, Self::MAX);
         let mut last = 0.0;
-        let buf = (0..n)
-            .map(|_| {
-                last = last * 0.4 + noise(rng) * 0.6;
-                last * gain
-            })
-            .collect();
-        Self { buf, i: 0, left: (RATE * 4.0) as u32 }
+        let mut buf = [0.0; Self::MAX];
+        for v in &mut buf[..n] {
+            last = last * 0.4 + noise(rng) * 0.6;
+            *v = last * gain;
+        }
+        Self { buf, n, i: 0, left: (RATE * 4.0) as u32 }
     }
     fn next(&mut self) -> f32 {
-        let j = (self.i + 1) % self.buf.len();
+        let j = (self.i + 1) % self.n;
         let v = self.buf[self.i];
         self.buf[self.i] = (v * 0.52 + self.buf[j] * 0.48) * 0.9968;
         self.i = j;
@@ -147,7 +148,8 @@ pub struct Synth {
     desk: Desk,
     /// なめらかに追わせた、つまみの値
     k: [f32; K::Count as usize],
-    seen: [f32; K::Count as usize],
+    /// 最後に見た「回数」
+    seen: [Option<u32>; K::Count as usize],
     n: u64,
     rng: u32,
     phase: f32,
@@ -171,19 +173,21 @@ pub struct Synth {
 }
 
 impl Synth {
+    /// 一度に鳴らす弦の数
+    const STRINGS: usize = 24;
     fn new(desk: Desk) -> Self {
         Self {
             desk,
             k: [0.0; K::Count as usize],
-            seen: [f32::NAN; K::Count as usize],
+            seen: [None; K::Count as usize],
             n: 0,
             rng: 0x1234_5677,
             phase: 0.0,
             f: [Svf::default(); 20],
             env: [0.0; 9],
             stone: 900.0,
-            plucks: vec![],
-            queue: vec![],
+            plucks: Vec::with_capacity(Self::STRINGS),
+            queue: Vec::with_capacity(64),
             comb: [1687, 2053, 2617, 3121].map(|n| (vec![0.0; n], 0, 0.0)),
             right: 0.0,
             side: false,
@@ -197,23 +201,20 @@ impl Synth {
     }
     fn control(&mut self) {
         for i in 0..K::Count as usize {
-            let v = f32::from_bits(self.desk.0[i].load(Relaxed));
+            let v = self.desk.0[i].load(Relaxed);
             if i < K::Step as usize {
-                self.k[i] += (v - self.k[i]) * 0.02;
-            } else if self.seen[i].is_nan() {
-                self.seen[i] = v;
-            } else if v != self.seen[i] {
-                self.seen[i] = v;
+                self.k[i] += (f32::from_bits(v) - self.k[i]) * 0.02;
+            } else if self.seen[i].replace(v).is_some_and(|o| o != v) {
                 self.fire(i);
             }
         }
         let n = self.n;
-        let due: Vec<_> = self.queue.extract_if(.., |q| q.0 <= n).collect();
-        for (_, hz, g) in due {
-            let p = Pluck::new(hz, g, &mut self.rng);
-            self.plucks.push(p);
-        }
         self.plucks.retain(|p| p.left > 0);
+        for (_, hz, g) in self.queue.extract_if(.., |q| q.0 <= n) {
+            if self.plucks.len() < Self::STRINGS {
+                self.plucks.push(Pluck::new(hz, g, &mut self.rng));
+            }
+        }
         let dt = 64.0 / RATE;
         if self.bird >= 0.0 {
             self.bird += dt;
@@ -243,6 +244,8 @@ impl Synth {
                 self.env[6] = 0.5;
             }
             i if i == K::Relay as usize => self.env[8] = 1.0,
+            // 前の合図が鳴り終わっていなければ、重ねない
+            i if (i == K::Chime as usize || i == K::Win as usize) && self.queue.len() > 24 => {}
             i if i == K::Chime as usize => {
                 let q = [(later(0.0), 587.3, 0.3), (later(0.13), 880.0, 0.3)];
                 self.queue.extend(q);
@@ -250,9 +253,10 @@ impl Synth {
             i if i == K::Win as usize => {
                 // 陽音階（レ、ミ、ソ、ラ、シ）をゆっくり上がって戻る
                 let notes = [293.7, 392.0, 440.0, 587.3, 659.3, 880.0, 784.0, 587.3, 440.0, 493.9, 587.3, 293.7];
-                let q: Vec<_> = notes.iter().enumerate().map(|(k, hz)| (later(k as f32 * 0.34), *hz, 0.42)).collect();
+                let q = std::array::from_fn::<_, 12, _>(|k| (later(k as f32 * 0.34), notes[k], 0.42));
+                let low = [(later(0.0), 146.8, 0.4), (later(2.72), 196.0, 0.4), (later(3.74), 146.8, 0.5)];
                 self.queue.extend(q);
-                self.queue.extend([(later(0.0), 146.8, 0.4), (later(2.72), 196.0, 0.4), (later(3.74), 146.8, 0.5)]);
+                self.queue.extend(low);
             }
             _ => {}
         }
@@ -507,7 +511,7 @@ fn listen(
     sky: Res<Sky>,
     mission: Res<crate::mission::Mission>,
     cams: Query<&Transform, With<MainCamera>>,
-    (mut events, mut notes, mut cues): (MessageReader<Site>, MessageReader<Notice>, MessageReader<Cue>),
+    (mut events, mut cues): (MessageReader<Site>, MessageReader<Cue>),
     time: Res<Time>,
     mut gust: bevy::prelude::Local<f32>,
     mut walked: Local2,
@@ -519,6 +523,7 @@ fn listen(
     };
     let quiet = if sim.paused { 0.35 } else { 1.0 };
     d.set(K::Master, s.volume * quiet);
+    let fresh = walked.2.replace(sim.epoch) != Some(sim.epoch);
     let me = players.0.iter().find(|p| p.id == local.id);
     let on = me.and_then(|p| p.on);
     let inside = on.and_then(|i| machines.0.get(i)).is_some_and(|m| me.is_some_and(|p| !p.outside[m.kind as usize]));
@@ -559,6 +564,9 @@ fn listen(
         d.set(K::Drill, if p.tool == crate::player::Tool::Drill { p.working } else { 0.0 });
         if p.spraying.is_some() {
             d.set(K::Spray, 0.7);
+        }
+        if fresh {
+            walked.0 = p.walked;
         }
         if (p.walked / 0.78).floor() != (walked.0 / 0.78).floor() {
             d.hit(K::Step);
@@ -628,7 +636,7 @@ fn listen(
     // 作業を1つ終えるたびに鳴る。バスが動き出すときは警笛も
     let n = mission.done.len() * 2 + usize::from(mission.bus > 0.0) + mission.now * 1000;
     if n != walked.1 {
-        if n > walked.1 && n / 1000 == walked.1 / 1000 {
+        if !fresh && n > walked.1 && n / 1000 == walked.1 / 1000 {
             d.hit(if mission.stage == crate::mission::Stage::Done { K::Win } else { K::Chime });
             if mission.bus > 0.0 && mission.stage == crate::mission::Stage::Bus {
                 d.hit(K::Horn);
@@ -636,6 +644,6 @@ fn listen(
         }
         walked.1 = n;
     }
-    notes.clear();
 }
-type Local2<'s> = bevy::prelude::Local<'s, (f32, usize)>;
+/// 鳴らし終えた足音の距離と、作業の進み。読み込みで世界が替わったら、鳴らさずに合わせ直す
+type Local2<'s> = bevy::prelude::Local<'s, (f32, usize, Option<u32>)>;

@@ -1,6 +1,6 @@
 """岩の立体スキャン（tools/fetch_scans.py で取得、CC0）を、近・中・遠の3段階に軽くして assets/models/scans.glb にまとめる。
 面（崖の一部を切り取ったもの）は、表が手前（-Y）を向き、裏の中心が原点。石は中心が原点。UV1.x に絵の番号を入れる。"""
-import bpy, os, sys, math
+import bpy, bmesh, os, sys, math
 from mathutils import Vector, Matrix
 from mathutils.kdtree import KDTree
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); SRC = os.path.join(ROOT, "assets_src", "scans")
@@ -39,6 +39,9 @@ for layer, (name, face) in enumerate(SCANS):
                 v.co.y += w * 0.42 * t * t
             # 縁のほかは、ほとんどが斜面の前に出る深さを原点にする
             inner.sort(); me.transform(Matrix.Translation((0, -inner[len(inner) * 88 // 100], 0))); print("縁", len(rim), "内側", len(inner), "/", len(me.vertices))
+        # 三角形ごとに点が切り離された模型は、面を減らせない。同じ位置の点を1つにまとめてから減らす（貼り方の座標は面が持つので変わらない）
+        if len({tuple(round(c, 5) for c in v.co) for v in me.vertices}) < 0.6 * len(me.vertices):
+            b = bmesh.new(); b.from_mesh(me); n = len(b.verts); bmesh.ops.remove_doubles(b, verts=b.verts, dist=1e-5); print(name, "点をまとめた", n, "→", len(b.verts)); b.to_mesh(me); b.free()
         for lod, want in enumerate(LODS[face]):
             c = o.copy(); c.data = me.copy(); bpy.context.scene.collection.objects.link(c); c.name = c.data.name = f"{'face' if face else 'rock'}_{layer}_{k}_{lod}"
             tris = sum(len(p.vertices) - 2 for p in c.data.polygons)

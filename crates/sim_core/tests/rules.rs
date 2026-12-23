@@ -346,6 +346,85 @@ fn 崩れた土を舗装しても総量が合う() {
     assert_eq!(w.loose_total(), start + rubble, "総量");
 }
 
+/// 崩れた土が積もった坑道の天井が地表まで抜けたら、その土は地表の土になる。
+#[test]
+fn 崩れた土は天井が抜けると地表の土になる() {
+    let mut w = cliff();
+    for t in 0..600u32 {
+        let c = [m(23.0) + t as i32 * 14, m(12.0), m(30.0)];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1400), power: 1500, sink: Sink::Conveyor })]);
+    }
+    let (x, z) = (4 * 28, 4 * 30);
+    let f = w.ground(x, z, 12 * METER);
+    let top = f + METER;
+    for y in f.div_euclid(CELL)..=top.div_euclid(CELL) + 2 {
+        let c = w.voxels.get(x, y, z) as i32;
+        let v = ((top - y * CELL) / (CELL / voxel::C_CELL)).clamp(-127, 127);
+        let n = (voxel::air(c) - voxel::air(v)) as i64;
+        if v > c && n > 0 {
+            w.ledger.rubble += n;
+            w.voxels.set(x, y, z, v as i8, voxel::surf::RUBBLE);
+        }
+    }
+    let (start, l) = (w.loose_total(), w.ledger);
+    // その列の上の岩を、地表から掘り下げる
+    for t in 600..2600u32 {
+        let c = [m(28.0), m(30.0) - (t as i32 - 600) * 10, m(30.0)];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 900), power: 4000, sink: Sink::Conveyor })]);
+        if w.ledger.rubble < l.rubble {
+            break;
+        }
+    }
+    let i = w.terrain.idx(x, z);
+    assert!(w.terrain.height(i) < 20 * METER, "地表まで抜けた");
+    assert!((w.terrain.bedrock[i] - f).abs() < CELL, "もとの床が岩の上面になる: {} {f}", w.terrain.bedrock[i]);
+    assert!(w.ledger.rubble < METER as i64 / 10, "坑内の崩れた土は残らない: {}", w.ledger.rubble);
+    assert_eq!(w.loose_total(), start + w.ledger.loosened - l.loosened, "総量");
+}
+
+/// バケットの土は重機に付いている。別の人が乗り換えても、続きを下ろせる。
+#[test]
+fn バケットの土は乗り換えても残る() {
+    let mut w = flat(64, 5, 20);
+    let at = [m(8.0), m(7.0), m(8.0)];
+    let mut e = edit(0, 0, EditKind::Dig { shape: Shape::sphere(at, 700), power: 4000, sink: Sink::Bucket });
+    (e.player, e.machine) = (1, 3);
+    w.step(&[e]);
+    let have = w.buckets[&3];
+    assert!(have > 0);
+    let mut e = edit(1, 0, EditKind::Dump { at, radius: 900, amount: 100 });
+    (e.player, e.machine) = (2, 3);
+    w.step(&[e]);
+    assert_eq!(w.buckets[&3], have - 100);
+}
+
+/// 現場を移るとき、ベルトに残った土は前の現場に落ち、新しい出口からは出てこない。
+#[test]
+fn 残った土は前の現場に落ちる() {
+    let mut w = flat(256, 5, 20);
+    let (old, new) = ([m(8.0), m(12.0), m(8.0)], [m(50.0), m(12.0), m(50.0)]);
+    w.step(&[edit(0, 0, EditKind::Outlet { at: old })]);
+    w.conveyor.queue = 60_000_000;
+    let start = w.loose_total();
+    w.step(&[edit(1, 0, EditKind::Flush), edit(1, 1, EditKind::Outlet { at: new })]);
+    assert_eq!(w.conveyor.queue, 0);
+    for _ in 0..300 {
+        w.step(&[]);
+    }
+    assert_eq!(w.loose_total(), start);
+    assert!(w.terrain.height_clamped(32, 32) > 7 * METER + METER / 10);
+    assert_eq!(w.terrain.height_clamped(200, 200), 7 * METER);
+}
+
+/// とても厚い土でも、流れの計算があふれず、総量が合う。
+#[test]
+fn 厚さ200mの土でも総量が変わらない() {
+    let soil = 200 * METER as u32;
+    let f = flow::outflow(900 * METER, soil, 0, [0; 8]);
+    let sum: u32 = f.iter().sum();
+    assert!(sum <= soil && sum > soil / 10 * 9, "{sum} / {soil}");
+}
+
 /// 薄い天井が抜けて積もった土の中に、見えない空洞が残らない。
 #[test]
 fn 天井が抜けたあとの土に空洞が残らない() {
@@ -388,7 +467,7 @@ fn 天井が抜けたあとの土に空洞が残らない() {
 #[test]
 fn 大きすぎる命令は無視する() {
     let mut w = cliff();
-    w.buckets.insert((0, 0), 1000);
+    w.buckets.insert(0, 1000);
     let before = w.terrain.checksum();
     let big = Shape { center: [i32::MAX; 3], half: [u16::MAX; 3], round: u16::MAX, ax: [1024, 0, 0], az: [0, 0, 1024] };
     let at = [m(20.0), m(10.0), m(20.0)];
@@ -402,7 +481,7 @@ fn 大きすぎる命令は無視する() {
         edit(0, 6, EditKind::Blade { at, dir: [i16::MIN; 2], half_width: u16::MAX, grade: i16::MIN, cut: 1 }),
     ]);
     assert_eq!(before, w.terrain.checksum());
-    assert_eq!(w.buckets[&(0, 0)], 1000);
+    assert_eq!(w.buckets[&0], 1000);
 }
 
 /// 重機が、締まっていない土を通ると轍ができる。締まった土と舗装では沈まない。

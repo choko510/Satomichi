@@ -33,7 +33,9 @@ fn ripples(q: vec2<f32>, run: f32, t: f32, fine: f32) -> f32 {
         let f = fract(c);
         let o = q - vec2(f * run * 2.2, 0.0) + vec2(floor(c) * 7.31, f32(k) * 3.7);
         let w = 1.0 - abs(f * 2.0 - 1.0);
-        h += (vnoise2(o * vec2(0.8, 1.7)) * 0.52 + vnoise2(o * vec2(2.1, 3.9) + 9.0) * 0.27 + vnoise2(o * vec2(5.3, 8.1) + 3.0) * 0.14 * fine + vnoise2(o * vec2(12.0, 17.0)) * 0.05 * fine) * w;
+        var n = vnoise2(o * vec2(0.8, 1.7)) * 0.52 + vnoise2(o * vec2(2.1, 3.9) + 9.0) * 0.27;
+        if (fine > 0.0) { n += (vnoise2(o * vec2(5.3, 8.1) + 3.0) * 0.14 + vnoise2(o * vec2(12.0, 17.0)) * 0.05) * fine; }
+        h += n * w;
     }
     return h;
 }
@@ -66,8 +68,11 @@ fn mirror(p: vec3<f32>, r: vec3<f32>, dist: f32, jit: f32) -> vec4<f32> {
     var step = 0.25 + dist * 0.035;
     var at = step * (0.4 + jit * 0.6);
     var last = 0.0;
+    // まっすぐ進むので、画面の座標も同じ割合で進む。行列を掛けるのは1回だけ
+    let c0 = position_world_to_clip(p);
+    let cr = position_world_to_clip(p + r) - c0;
     for (var k = 0; k < 30; k++) {
-        let c = position_world_to_clip(p + r * at);
+        let c = c0 + cr * at;
         if (c.w < 0.05) { break; }
         let ndc = c.xyz / c.w;
         if (any(abs(ndc.xy) > vec2(1.0))) { break; }
@@ -80,11 +85,11 @@ fn mirror(p: vec3<f32>, r: vec3<f32>, dist: f32, jit: f32) -> vec4<f32> {
                 var hi = at;
                 for (var j = 0; j < 5; j++) {
                     let m = (lo + hi) * 0.5;
-                    let q = position_world_to_clip(p + r * m);
+                    let q = c0 + cr * m;
                     let e = q.xyz / q.w;
                     if (deep_at(ndc_to_uv(e.xy)) > e.z) { hi = m; } else { lo = m; }
                 }
-                let q = position_world_to_clip(p + r * hi);
+                let q = c0 + cr * hi;
                 let uv = ndc_to_uv(q.xy / q.w);
                 let edge = min(uv, 1.0 - uv);
                 return vec4(min(scene(uv), vec3(20.0)), smoothstep(0.0, 0.06, min(edge.x, edge.y)));

@@ -122,16 +122,15 @@ impl Everything<'_> {
         self.sky.hour = meta.hour;
         self.sky.mist = meta.mist;
         self.belt.path = meta.belt;
+        *self.machines = crate::machines::park(&self.sim, self.mission.now);
         for (m, (pos, yaw, a, lights)) in self.machines.0.iter_mut().zip(meta.machines) {
-            m.place(pos, yaw);
-            m.j.a = a;
+            m.restore(pos, yaw, a);
             m.lights = lights;
-            m.driver = None;
         }
         for w in meta.players {
             if let Some(p) = self.players.0.iter_mut().find(|p| p.id == w.id) {
-                p.teleport(w.pos);
-                (p.yaw, p.pitch, p.tool) = (w.yaw, w.pitch, w.tool);
+                p.reset(w.pos, w.yaw);
+                (p.pitch, p.tool) = (w.pitch, w.tool);
                 p.on = w.on.filter(|i| *i < self.machines.0.len());
                 if let Some(i) = p.on {
                     self.machines.0[i].driver = Some(p.id);
@@ -161,9 +160,7 @@ impl Everything<'_> {
         *self.machines = crate::machines::park(&self.sim, 0);
         let (at, yaw) = spawn_point(&self.sim, 0);
         for p in &mut self.players.0 {
-            p.on = None;
-            p.teleport(at);
-            (p.yaw, p.pitch) = (yaw, 0.0);
+            p.reset(at, yaw);
         }
     }
 }

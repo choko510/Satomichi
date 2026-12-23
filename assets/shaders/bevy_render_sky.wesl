@@ -45,11 +45,13 @@ fn layers(p0: vec2<f32>, n: i32) -> f32 {
 }
 // すじ雲の濃さ（0〜1）。上空の風に流されて、一方向へ長く伸びる
 fn cirrus(d: vec3<f32>, drift: f32) -> f32 {
+    if (d.y <= 0.03) { return 0.0; }
     let q = d.xz / (d.y + 0.12) * 1.6 + vec2(drift * 0.0011, drift * 0.0004);
+    let veil = smoothstep(0.42, 0.78, layers(q * 0.42 + 9.0, 3) + 0.02);
+    if (veil <= 0.0) { return 0.0; }
     let w = vec2(layers(q * 0.55 + 3.1, 3), layers(q * 0.55 + 41.7, 3)) - 0.45;
     // 風の向きにそって伸ばす
     let s = vec2(q.x * 0.82 + q.y * 0.57, -q.x * 0.57 + q.y * 0.82) + w * 1.5;
-    let veil = smoothstep(0.42, 0.78, layers(q * 0.42 + 9.0, 3) + 0.02);
     let fiber = layers(s * vec2(0.9, 4.2), 5);
     let puff = layers(s * vec2(1.7, 2.6) + 77.0, 5);
     let k = smoothstep(0.4, 0.86, fiber * 0.62 + puff * 0.44) * veil;
@@ -80,8 +82,6 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
     var transmittance: vec3<f32>;
     var inscattering: vec3<f32>;
 
-    let sun_radiance = sample_sun_radiance(ray_dir_ws);
-
     if depth == 0.0 {
         let ray_dir_as = direction_world_to_atmosphere(ray_dir_ws);
         transmittance = sample_transmittance_lut(r, mu);
@@ -104,7 +104,7 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
             }
             inscattering = mix(inscattering, inscattering * 0.8 + lit * transmittance, thick);
         }
-        inscattering += sun_radiance * transmittance * (1.0 - thick * 0.6);
+        inscattering += sample_sun_radiance(ray_dir_ws) * transmittance * (1.0 - thick * 0.6);
     } else {
         let t = ndc_to_camera_dist(vec3(uv_to_ndc(in.uv), depth));
         let mouth = f32(settings.sky_max_samples & 0x7FFFFu) * 0.01;

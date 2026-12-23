@@ -51,13 +51,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var color = a.rgb * mix(vec3(0.72, 0.72, 0.74), vec3(1.25, 1.2, 1.1), tint);
     var rough = clamp(b.b, 0.45, 1.0);
     // 足元は、はねた土と細かい砂で汚れている
-    let foot = smoothstep(0.55, 0.0, above + (vnoise3(p * 3.0) - 0.5) * 0.6);
-    color = mix(color, vec3(0.085, 0.07, 0.052) * (0.7 + b.a * 0.5), foot * 0.6);
+    if (above < 0.85) {
+        let foot = smoothstep(0.55, 0.0, above + (vnoise3(p * 3.0) - 0.5) * 0.6);
+        color = mix(color, vec3(0.085, 0.07, 0.052) * (0.7 + b.a * 0.5), foot * 0.6);
+    }
     // 苔：上を向いた面と、くぼみに沿って広がる
     let spread = fbm3(p * 0.55 + 7.0) * 0.62 + vnoise3(p * 5.0) * 0.2;
     let moss = smoothstep(0.62, 0.8, spread + saturate(n.y) * 0.34 - b.a * 0.06) * (1.0 - soaked);
-    let green = mix(vec3(0.045, 0.062, 0.018), vec3(0.1, 0.1, 0.028), vnoise3(p * 1.7 + 3.0));
-    color = mix(color, green * (0.55 + 0.9 * vnoise3(p * 38.0)), moss * 0.85);
+    if (moss > 0.0) {
+        let green = mix(vec3(0.045, 0.062, 0.018), vec3(0.1, 0.1, 0.028), vnoise3(p * 1.7 + 3.0));
+        color = mix(color, green * (0.55 + 0.9 * vnoise3(p * 38.0)), moss * 0.85);
+    }
     rough = mix(rough, 0.96, moss);
     // 水ぎわは濡れて黒い
     color *= mix(1.0, 0.38, soaked);

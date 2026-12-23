@@ -132,6 +132,10 @@ impl Player {
         self.prev = pos;
         self.vel = Vec3::ZERO;
     }
+    /// 世界を入れ替えたとき。押しているもの、つかんでいるもの、していることを残さない。
+    pub fn reset(&mut self, pos: Vec3, yaw: f32) {
+        *self = Self { outside: self.outside, ..Self::new(self.id, pos, yaw) };
+    }
     /// 押しているものに合わせて動く。
     pub fn shift_to(&mut self, pos: Vec3) {
         self.walked += (pos - self.pos).with_y(0.0).length();
@@ -403,18 +407,24 @@ impl Fly {
 
 /// 選んだ場所へ移る。重機も、その場所の置き場にそろう。
 #[allow(clippy::too_many_arguments)]
-fn travel(sim: Res<Sim>, mut local: ResMut<Local>, mut mission: ResMut<crate::mission::Mission>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut belt: ResMut<crate::site::Belt>, mut say: MessageWriter<Notice>) {
+fn travel(mut sim: ResMut<Sim>, mut local: ResMut<Local>, mut mission: ResMut<crate::mission::Mission>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut belt: ResMut<crate::site::Belt>, mut say: MessageWriter<Notice>) {
     let Some(k) = local.go.take().filter(|k| *k < mission.jobs.len()) else { return };
     let now = local.fly.map(|f| f.view());
     local.fly = None;
     mission.now = k;
+    // ベルトに残っている土は、前の現場に落としていく
+    if sim.world.conveyor.queue > 0 {
+        sim.push(placed.by, 200, EditKind::Flush);
+    }
+    let by = placed.by;
     *machines = crate::machines::park(&sim, k);
     let lamps = std::mem::take(&mut placed.lamps);
-    *placed = Placed { lamps, ..Placed::new(&sim, k) };
+    *placed = Placed { lamps, by, ..Placed::new(&sim, k) };
     belt.path.clear();
     let (at, yaw) = crate::save::spawn_point(&sim, k);
     for (i, p) in players.0.iter_mut().enumerate() {
         (p.on, p.push) = (None, None);
+        p.hand = crate::yard::Hand { pick: p.hand.pick, ..default() };
         p.teleport(at + Vec3::X * i as f32 * 1.2);
         (p.yaw, p.pitch) = (yaw, 0.0);
     }

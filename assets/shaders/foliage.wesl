@@ -51,6 +51,7 @@ fn height_lerp(xz: vec2<f32>) -> f32 {
 
 // 風。大きなうねりと、枝ごとの細かなふるえ
 fn sway(p: vec3<f32>, amount: f32, phase: f32, t: f32) -> vec3<f32> {
+    if (amount == 0.0) { return vec3(0.0); }
     let gust = vnoise2(p.xz * 0.035 - wind.xy * t * 0.35) * 0.8 + vnoise2(p.xz * 0.15 - wind.xy * t * 0.9) * 0.35;
     let s = sin(t * (1.6 + phase * 1.4) + phase * 6.28 + p.x * 0.4) * 0.35 + sin(t * 4.3 + phase * 17.0 + p.z) * 0.12;
     let a = amount * wind.z;
@@ -183,6 +184,10 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
     if (cell.r != 9u) { grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0); }
     if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
     o.grow = grow;
+    if (grow <= 0.0) {
+        o.p = base;
+        return o;
+    }
     let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
     o.p = base + off;
     // 斜面に沿って根元をずらす

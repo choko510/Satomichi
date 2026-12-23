@@ -95,7 +95,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let steep = 1.0 - up;
     // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う
     let own = select(m[3].xz, vec2(0.0), fixed_);
-    let drips = fbm2(vec2(run * 3.1, u.y * 0.28) + own) * 0.6 + vnoise2(vec2(run * 17.0, u.y * 0.7) + own.yx) * 0.4;
+    var drips = 0.0;
+    if (steep > 0.0 && class_ != 3u && class_ != 4u && (class_ < 7u || class_ == 10u)) {
+        drips = fbm2(vec2(run * 3.1, u.y * 0.28) + own) * 0.6 + vnoise2(vec2(run * 17.0, u.y * 0.7) + own.yx) * 0.4;
+    }
     var bump = vec3(0.0);
     if (prop.skin.x >= 0.0) {
         let s = skin(u32(prop.skin.x + 0.5), q / prop.skin.y, ln);
@@ -163,9 +166,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if (class_ == 2u || class_ == 0u) {
             // 角の塗装がはげて、まず下塗りの暗い色、次に磨かれた鉄が出る。平らな面には、石にこすれた引っかき傷
             let hit = c.g * (0.45 + n) * prop.kind.z + (fine - 0.5) * 0.3 * c.g + (grain - 0.5) * 0.12;
-            let s1 = vnoise3(q * vec3(5.0, 90.0, 9.0) + n * 3.0);
-            let s2 = vnoise3(q * vec3(80.0, 6.0, 11.0) + n * 5.0);
-            let scrape = smoothstep(0.86, 0.94, max(s1, s2)) * smoothstep(0.5, 0.66, fbm3(q * 1.9 + 31.0)) * prop.kind.z * close;
+            var scrape = 0.0;
+            if (prop.kind.z * close > 0.0) {
+                let s1 = vnoise3(q * vec3(5.0, 90.0, 9.0) + n * 3.0);
+                let s2 = vnoise3(q * vec3(80.0, 6.0, 11.0) + n * 5.0);
+                scrape = smoothstep(0.86, 0.94, max(s1, s2)) * smoothstep(0.5, 0.66, fbm3(q * 1.9 + 31.0)) * prop.kind.z * close;
+            }
             let bare = max(smoothstep(0.5, 0.62, hit), scrape * 0.8);
             let steel_ = smoothstep(0.62, 0.78, hit);
             base = vec4(mix(base.rgb, vec3(0.075, 0.05, 0.036), bare * 0.9), 1.0);
@@ -195,8 +201,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         base = vec4(mix(base.rgb, vec3(0.2, 0.165, 0.12) * mix(0.75, 1.15, fine), dust * 0.8), 1.0);
         pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness * mix(0.8, 1.2, fine), 0.95, dust);
         // はねた泥。足まわりに厚く、上へいくほどまばら
-        let clod = fbm3(q * 7.0 + 3.0) * 0.6 + vnoise3(q * 31.0) * 0.4;
-        let mud = smoothstep(0.6, 0.7, clod + low * 0.3 - 0.13 - c.g * 0.12) * prop.kind.y * smoothstep(0.02, 0.35, low);
+        var mud = prop.kind.y * smoothstep(0.02, 0.35, low);
+        if (mud > 0.0) {
+            let clod = fbm3(q * 7.0 + 3.0) * 0.6 + vnoise3(q * 31.0) * 0.4;
+            mud *= smoothstep(0.6, 0.7, clod + low * 0.3 - 0.13 - c.g * 0.12);
+        }
         base = vec4(mix(base.rgb, vec3(0.095, 0.068, 0.045) * mix(0.7, 1.25, grain), mud * 0.92), 1.0);
         pbr.material.metallic *= 1.0 - max(mud, dust * 0.8);
         pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.97, mud);

@@ -440,7 +440,8 @@ fn patch_mesh() -> Mesh {
     }
     for k in 0..rim.len() - 1 {
         let (a, b, c, d) = (rim[k] as u32, rim[k + 1] as u32, base + k as u32, base + k as u32 + 1);
-        idx.extend([a, b, c, b, d, c, a, c, b, b, c, d]);
+        // 外から見える側だけ。内側は、となりの区画に隠れて見えない
+        idx.extend([a, b, c, b, d, c]);
     }
     let count = pos.len();
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
@@ -511,6 +512,32 @@ struct Patches {
     holes: BTreeSet<[i16; 2]>,
     /// コンクリートを吹き付けたマス
     faced: Vec<bool>,
+    /// 高さの範囲か穴が変わるたびに増える
+    rev: u32,
+    /// `range` を、区画の段ごと（1辺 16m、32m…）にまとめたもの。`rev` が変わったら作り直す
+    wide: Vec<Vec<[f32; 2]>>,
+    wide_rev: Option<u32>,
+}
+impl Patches {
+    fn gather(&mut self) {
+        if self.wide_rev.replace(self.rev) == Some(self.rev) {
+            return;
+        }
+        self.wide.clear();
+        let mut n = self.tiles;
+        while n > 1 {
+            let from = self.wide.last().unwrap_or(&self.range);
+            let half = n / 2;
+            let up = (0..half * half)
+                .map(|i| {
+                    let k = (i / half * n + i % half) * 2;
+                    [k, k + 1, k + n, k + n + 1].into_iter().map(|k| from[k]).fold([f32::MAX, f32::MIN], |a, b| [a[0].min(b[0]), a[1].max(b[1])])
+                })
+                .collect();
+            self.wide.push(up);
+            n = half;
+        }
+    }
 }
 
 fn tile_range(t: &sim_core::Terrain, x: usize, z: usize) -> [f32; 2] {
@@ -542,6 +569,7 @@ fn upload_dirty(
         // 世界が入れ替わった。前の坑口の穴をふさぐ
         *epoch = sim.epoch;
         patches.holes.clear();
+        patches.rev += 1;
         mask.0.clear();
         let n = tiles as u32;
         up.push(&mats.holes, [0; 3], [n, n, 1], n, vec![0; tiles * tiles]);
@@ -570,12 +598,17 @@ fn upload_dirty(
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
                 up.push(&mats.heights, o, s, TILE as u32 * 4, h);
                 up.push(&mats.cells, o, s, TILE as u32 * 4, c);
-                patches.range[tz * tiles + tx] = tile_range(t, tx, tz);
+                let r = tile_range(t, tx, tz);
+                if patches.range[tz * tiles + tx] != r {
+                    patches.range[tz * tiles + tx] = r;
+                    patches.rev += 1;
+                }
             }
         }
     }
     for c in mask.0.drain(..) {
         if patches.holes.insert(c) && c[0] >= 0 && c[1] >= 0 {
+            patches.rev += 1;
             up.push(&mats.holes, [c[0] as u32, c[1] as u32, 0], [1, 1, 1], 1, vec![1]);
         }
     }
@@ -588,10 +621,16 @@ fn select_patches(
     patches: Option<ResMut<Patches>>,
     cameras: Query<&Transform, With<crate::sky::MainCamera>>,
     mut boxes: Query<&mut Aabb>,
+    mut last: Local<Option<(Vec3, u32)>>,
 ) {
     let (Some(mats), Some(mut p)) = (mats, patches) else { return };
     let Some(eye) = cameras.iter().next().map(|t| t.translation) else { return };
+    // 目も地形も動いていなければ、答えは前と同じ
+    if last.replace((eye, p.rev)) == Some((eye, p.rev)) {
+        return;
+    }
     let p = &mut *p;
+    p.gather();
     let top = (p.tiles as f32 * 8.0 / LOD0).log2() as u8;
     let mut want: BTreeMap<(u8, u16, u16), (bool, [f32; 2])> = BTreeMap::new();
     let mut stack = vec![(top, 0u16, 0u16)];
@@ -599,13 +638,7 @@ fn select_patches(
         let size = LOD0 * (1 << lod) as f32;
         let n = (size / 8.0) as usize;
         let (tx, tz) = (x as usize * n, z as usize * n);
-        let mut r = [f32::MAX, f32::MIN];
-        for j in tz..(tz + n).min(p.tiles) {
-            for i in tx..(tx + n).min(p.tiles) {
-                let q = p.range[j * p.tiles + i];
-                r = [r[0].min(q[0]), r[1].max(q[1])];
-            }
-        }
+        let r = p.wide[lod as usize][z as usize * (p.tiles / n) + x as usize];
         let lo = Vec3::new(x as f32 * size, r[0], z as f32 * size);
         let hi = lo + Vec3::new(size, r[1] - r[0], size);
         let d = (lo - eye).max(eye - hi).max(Vec3::ZERO).length();

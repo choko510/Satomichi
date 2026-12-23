@@ -14,7 +14,10 @@ use bevy::{
     pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceTransmission, ScreenSpaceTransmissionQuality, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     post_process::bloom::Bloom,
     prelude::*,
-    render::view::{Msaa, NoIndirectDrawing},
+    render::{
+        extract_resource::{ExtractResource, ExtractResourcePlugin},
+        view::{Msaa, NoIndirectDrawing},
+    },
 };
 
 /// 画面に映すカメラ。画面分割や観戦で増えることがある。
@@ -64,6 +67,8 @@ impl Plugin for SkyPlugin {
             include_bytes!("../../../assets/shaders/bevy_environment.wesl").as_slice(),
         );
         app.init_resource::<Sky>()
+            .init_resource::<ProbeKey>()
+            .add_plugins(ExtractResourcePlugin::<ProbeKey>::default())
             .insert_resource(GlobalAmbientLight::NONE)
             .insert_resource(DirectionalLightShadowMap { size: 2048 })
             .insert_resource(ClearColor(Color::BLACK))
@@ -76,13 +81,39 @@ impl Plugin for SkyPlugin {
     }
 }
 
-/// 空の映り込みの画像は、4コマに1回だけ作り直す。空はゆっくりしか変わらないのに、毎コマ作ると約0.7msかかる。
-fn rest_probe(mut commands: Commands, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>) {
+/// 空の映り込みの画像のもとになるもの：太陽の向き、日光、月明かり、目の高さ。
+#[derive(Resource, ExtractResource, Clone, Copy, Default)]
+#[extract_app(bevy::render::RenderApp)]
+struct ProbeKey {
+    sun: Vec3,
+    light: f32,
+    moon: f32,
+    eye: f32,
+}
+impl ProbeKey {
+    /// 作り直しても見分けがつかないほど近いか。
+    fn near(&self, o: &Self) -> bool {
+        let same = |a: f32, b: f32| (a - b).abs() <= a.abs().max(b.abs()) * 0.004;
+        self.sun.distance(o.sun) < 0.0008 && same(self.light, o.light) && same(self.moon, o.moon) && (self.eye - o.eye).abs() < 0.4
+    }
+}
+
+/// 空の映り込みの画像は、もとが変わったときだけ、多くても4コマに1回作り直す。作ると1コマで約0.7msかかる。
+fn rest_probe(mut commands: Commands, key: Res<ProbeKey>, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>, mut made: Local<(u32, ProbeKey, u8)>) {
     *n = n.wrapping_add(1);
-    if *n > 300 && !n.is_multiple_of(4) {
-        for e in &probes {
-            commands.entity(e).remove::<bevy::pbr::generate::GeneratorBindGroups>();
-        }
+    let since = n.wrapping_sub(made.0);
+    if !key.near(&made.1) {
+        // もとになる空の表は遅れて新しくなるので、変わったあとも何回か作り直す
+        (made.1, made.2) = (*key, 4);
+    }
+    // 始めのうちは、絵の準備を待って毎回作る。その後も、念のため時々作り直す
+    if *n <= 300 || since >= 240 || since >= 4 && made.2 > 0 {
+        made.0 = *n;
+        made.2 = made.2.saturating_sub(1);
+        return;
+    }
+    for e in &probes {
+        commands.entity(e).remove::<bevy::pbr::generate::GeneratorBindGroups>();
     }
 }
 
@@ -192,7 +223,7 @@ fn setup(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
         Transform::default(),
         Visibility::Hidden,
     ));
-    commands.spawn((ValleyFog, FogVolume { density_factor: 0.0, ..default() }, Transform::default()));
+    commands.spawn((ValleyFog, FogVolume { density_factor: 0.0, scattering: 0.6, absorption: 0.02, scattering_asymmetry: 0.55, ..default() }, Transform::default()));
 }
 
 impl Sky {
@@ -226,23 +257,31 @@ fn advance(
     mut sky: ResMut<Sky>,
     mut suns: Query<(&mut Transform, &mut DirectionalLight, &mut Visibility), (With<Sun>, Without<Moon>)>,
     mut moons: Query<(&mut Transform, &mut DirectionalLight, &mut Visibility), With<Moon>>,
+    cams: Query<&GlobalTransform, With<MainCamera>>,
+    mut key: ResMut<ProbeKey>,
 ) {
     if sky.speed != 0.0 {
         sky.hour = (sky.hour + sky.speed * time.delta_secs()).rem_euclid(24.0);
     }
     let d = sun_direction(sky.hour);
+    let light = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
+    let moon = moonlight(d.y) * (1.0 - sky.rain * 0.9);
+    *key = ProbeKey { sun: d, light, moon, eye: cams.iter().next().map_or(0.0, |c| c.translation().y) };
     for (mut t, mut l, mut v) in &mut suns {
-        *t = Transform::default().looking_to(-d, Vec3::Y);
-        l.illuminance = lux::RAW_SUNLIGHT * (1.0 - sky.rain * 0.85);
-        l.shadow_maps_enabled = d.y > SUN_GONE;
+        t.set_if_neq(Transform::default().looking_to(-d, Vec3::Y));
+        if l.illuminance != light || l.shadow_maps_enabled != (d.y > SUN_GONE) {
+            l.illuminance = light;
+            l.shadow_maps_enabled = d.y > SUN_GONE;
+        }
         // 空の残照も消えたら、計算から外す
         v.set_if_neq(if d.y > -0.3 { Visibility::Inherited } else { Visibility::Hidden });
     }
-    let up = moonlight(d.y);
     for (mut t, mut l, mut v) in &mut moons {
-        *t = Transform::default().looking_to(-sun_direction(sky.hour + 12.0), Vec3::Y);
-        l.illuminance = up * (1.0 - sky.rain * 0.9);
-        v.set_if_neq(if up > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
+        t.set_if_neq(Transform::default().looking_to(-sun_direction(sky.hour + 12.0), Vec3::Y));
+        if l.illuminance != moon {
+            l.illuminance = moon;
+        }
+        v.set_if_neq(if moon > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
     }
 }
 
@@ -254,12 +293,11 @@ fn fog_follow(
 ) {
     let Some(eye) = cams.iter().next() else { return };
     for (mut t, mut f) in &mut fogs {
-        t.translation = Vec3::new(eye.translation.x, 60.0, eye.translation.z);
-        t.scale = Vec3::new(260.0, 130.0, 260.0);
+        t.set_if_neq(Transform::from_xyz(eye.translation.x, 60.0, eye.translation.z).with_scale(Vec3::new(260.0, 130.0, 260.0)));
         // 薄いところは控えめに。昼の山がかすまず、近くの林の葉の陰がはっきり見える
-        f.density_factor = 0.00002 + sky.mist.powi(4) * 0.006;
-        f.scattering = 0.6;
-        f.absorption = 0.02;
-        f.scattering_asymmetry = 0.55;
+        let thick = 0.00002 + sky.mist.powi(4) * 0.006;
+        if f.density_factor != thick {
+            f.density_factor = thick;
+        }
     }
 }

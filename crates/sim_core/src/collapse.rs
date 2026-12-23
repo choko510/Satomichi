@@ -82,18 +82,13 @@ impl World {
                 continue;
             };
             let base = k.map(|v| v as i32 * BLOCK);
-            for y in 0..BLOCK {
-                for z in 0..BLOCK {
-                    for x in 0..BLOCK {
-                        if b.c[((y * BLOCK + z) * BLOCK + x) as usize] >= 0 {
-                            continue;
-                        }
-                        let p = [base[0] + x, base[1] + y + 1, base[2] + z];
-                        if self.voxels.get(p[0], p[1], p[2]) >= 0
-                            && p[1] * CELL < self.terrain.height_clamped(p[0], p[2])
-                        {
-                            pts.push([p[2], p[0], p[1]]); // z, x, y の順に並べて探しやすくする
-                        }
+            // 調べる範囲のほとんどは、空間のない岩。1行ずつまとめて飛ばす
+            for (k, row) in b.c.as_chunks::<{ BLOCK as usize }>().0.iter().enumerate().filter(|(_, r)| r.iter().fold(0, |m, c| m | *c) < 0) {
+                let (y, z) = (k as i32 / BLOCK, k as i32 % BLOCK);
+                for x in (0..BLOCK).filter(|x| row[*x as usize] < 0) {
+                    let p = [base[0] + x, base[1] + y + 1, base[2] + z];
+                    if self.voxels.get(p[0], p[1], p[2]) >= 0 && p[1] * CELL < self.terrain.height_clamped(p[0], p[2]) {
+                        pts.push([p[2], p[0], p[1]]); // z, x, y の順に並べて探しやすくする
                     }
                 }
             }
@@ -220,7 +215,9 @@ impl World {
                     let n = (air(c) - air(v)) as i64;
                     self.ledger.rubble += n;
                     self.ledger.pending -= n;
-                    self.voxels.set(x, y, z, v as i8, surf::RUBBLE);
+                    // もとから岩で埋まっていたマスは、岩のまま
+                    let sf = if n > 0 { surf::RUBBLE } else { self.voxels.get_surf(x, y, z) };
+                    self.voxels.set(x, y, z, v as i8, sf);
                     self.ceiling.touch(x, y, z);
                 }
             }

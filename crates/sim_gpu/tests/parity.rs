@@ -20,6 +20,11 @@ fn rough(size: usize, seed: u32) -> Terrain {
             t.meta[i] = pack((h % 8) as u8, (h >> 4) as u8, (h >> 12) as u8, (h >> 20) as u8);
         }
     }
+    // 32bit の掛け算があふれる厚さ（約168m）をこえた土の柱
+    for k in 0..24 {
+        let i = t.idx(20 + k % 6 * 25, 20 + k / 6 * 40);
+        (t.bedrock[i], t.soil[i]) = (900 * METER, (150 + 6 * k as u32) * METER as u32);
+    }
     t.active.fill(true);
     t
 }
