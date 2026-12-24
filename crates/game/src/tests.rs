@@ -617,3 +617,23 @@ fn 坑内で壁にぶつかっても山の上へ飛ばない() {
     assert!(n > 400, "試せた置き方が少なすぎる：{n}");
     assert!(bad.is_empty(), "{n} 通りのうち {} 通り\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
 }
+
+/// 大岩には、人も重機も当たって止まる。はじめから重なっていても、離れる向きには動ける。
+#[test]
+fn 大岩に当たって止まる() {
+    let mut sim = start();
+    let yard = feature_point(sim.feat.places[0].yard);
+    for kind in Kind::ALL {
+        for (from, free) in [(6.0, false), (0.5, true)] {
+            sim.rocks = vec![(yard.with_y(sim.surface(yard.x, yard.z) + 0.4), 0.9)];
+            let at = yard + Vec3::Z * from;
+            let at = at.with_y(sim.surface(at.x, at.z));
+            let (moved, gap) = crate::machines::roll(&mut sim, kind, at, if free { -1.0 } else { 1.0 });
+            if free {
+                assert!(moved > 2.0, "{}：重なった所から {moved:.1}m しか離れられない", kind.name());
+            } else {
+                assert!(gap > -0.02, "{}：岩に {:.2}m めり込んだ", kind.name(), -gap);
+            }
+        }
+    }
+}

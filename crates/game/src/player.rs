@@ -537,6 +537,7 @@ fn stuck(sim: &Sim, p: Vec3) -> bool {
     [0.75, 1.25, 1.75].iter().any(|y| dirs.iter().any(|d| sim.world.solid(to_g(p + Vec3::new(d.x * R, *y, d.y * R)))))
         || sim.solids.iter().any(|s| s.hits(p + Vec3::Y, R))
         || sim.trees.near(p, R).next().is_some()
+        || sim.rocks.iter().any(|(c, r)| c.xz().distance(p.xz()) < r + R * 0.5 && p.y < c.y + r * 0.7 && p.y + 1.8 > c.y - r)
 }
 
 /// 目の位置と、見ている先を求める。

@@ -479,6 +479,22 @@ fn apart(a: &Pose, ka: Kind, b: &Pose, kb: Kind) -> f32 {
     rounds(a, ka).iter().flat_map(|(p, r)| other.iter().map(move |(q, s)| (*p - *q).with_y(0.0).length() - r - s)).fold(f32::MAX, f32::min)
 }
 
+/// 車体の四角から、大岩までのすき間。重なると負になる。
+fn rock_gap(kind: Kind, p: &Pose, c: Vec3, r: f32) -> f32 {
+    let b = kind.body();
+    let q = (Quat::from_rotation_y(-p.yaw) * (c - p.pos)).abs() - Vec3::new(b.x, 0.0, b.y);
+    // 中心が車体の中にあるときも、深いほど小さくなるようにする
+    q.with_y(0.0).max(Vec3::ZERO).length() + q.x.max(q.z).min(0.0) - r
+}
+
+/// 大岩に、今より深く当たるか。
+fn into_rock(sim: &Sim, kind: Kind, to: &Pose, now: &Pose) -> bool {
+    sim.rocks.iter().any(|(c, r)| (c.y - to.pos.y).abs() < r + 1.0 && {
+        let d = rock_gap(kind, to, *c, *r);
+        d < 0.0 && d < rock_gap(kind, now, *c, *r)
+    })
+}
+
 fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)], me: usize) {
     let busy = 1.0 - m.load * if m.kind == Kind::Dozer { 0.55 } else { 0.3 };
     let slow = if m.kind == Kind::Digger && input.primary { 0.42 } else if m.kind == Kind::Paver && input.primary { 0.6 } else { 1.0 };
@@ -498,8 +514,9 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)]
     let edge = sim.world.terrain.size as f32 / 4.0 - 6.0;
     next.pos.x = next.pos.x.clamp(6.0, edge);
     next.pos.z = next.pos.z.clamp(6.0, edge);
+    let rocks = &*sim;
     let bump = |p: &Pose, now: &Pose| {
-        others.iter().enumerate().any(|(k, (q, kind))| {
+        into_rock(rocks, m.kind, p, now) || others.iter().enumerate().any(|(k, (q, kind))| {
             k != me && (p.pos.y - q.pos.y).abs() < 4.0 && {
                 let d = apart(p, m.kind, q, *kind);
                 d < 0.0 && d < apart(now, m.kind, q, *kind)
@@ -692,8 +709,9 @@ fn truck(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)],
     let edge = sim.world.terrain.size as f32 / 4.0 - 5.0;
     next.pos.x = next.pos.x.clamp(5.0, edge);
     next.pos.z = next.pos.z.clamp(5.0, edge);
+    let rocks = &*sim;
     let bump = |p: &Pose| {
-        others.iter().enumerate().any(|(k, (q, kind))| k != me && (p.pos.y - q.pos.y).abs() < 3.0 && apart(p, m.kind, q, *kind) < apart(&m.pose, m.kind, q, *kind).min(0.0))
+        into_rock(rocks, m.kind, p, &m.pose) || others.iter().enumerate().any(|(k, (q, kind))| k != me && (p.pos.y - q.pos.y).abs() < 3.0 && apart(p, m.kind, q, *kind) < apart(&m.pose, m.kind, q, *kind).min(0.0))
             || sim.trees.near(p.pos, 0.95).any(|(_, t)| (Vec2::new(p.pos.x, p.pos.z) - t.at).length() < (m.pose.pos.xz() - t.at).length())
     };
     // すぐ先が急に高ければ、乗り越えられない段
@@ -1371,4 +1389,18 @@ pub fn rampage(sim: &mut Sim, kind: Kind, at: Vec3, yaw: f32, seed: u32) -> Resu
         }
     }
     Ok(())
+}
+
+/// 北（-Z）を向いて置き、4秒まっすぐ走らせる。動いた距離と、大岩とのいちばん狭いすき間（重なると負）を返す。
+#[cfg(test)]
+pub fn roll(sim: &mut Sim, kind: Kind, at: Vec3, go: f32) -> (f32, f32) {
+    let mut m = Machine::new(kind, at, 0.0);
+    m.driver = Some(0);
+    let input = Input { go: Vec2::Y * go, ..default() };
+    let mut gap = f32::MAX;
+    for _ in 0..240 {
+        if kind == Kind::Truck { truck(sim, &mut m, &input, &[], 9) } else { travel(sim, &mut m, &input, &[], 9) }
+        gap = sim.rocks.iter().map(|(c, r)| rock_gap(kind, &m.pose, *c, *r)).fold(gap, f32::min);
+    }
+    (m.pose.pos.distance(at), gap)
 }

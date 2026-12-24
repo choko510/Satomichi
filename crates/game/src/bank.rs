@@ -4,6 +4,7 @@
 
 use crate::foliage::{Forest, LeafMat, SHADOW_LAYER, rnd};
 use crate::ground::GroundMaterials;
+use crate::machines::Machines;
 use crate::mission::Mission;
 use crate::player::Players;
 use crate::sim::{Sim, feature_point};
@@ -20,7 +21,7 @@ use bevy::{
     shader::ShaderRef,
 };
 use sim_core::soil::kind_of;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type ScanMat = ExtendedMaterial<StandardMaterial, ScanExt>;
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -106,6 +107,29 @@ struct Item {
     foot: Vec3,
     tint: f32,
     small: bool,
+    /// 横の広がり（半径 m）と、まわりの地面。大きな岩は、端の下だけを掘られることもある
+    r: f32,
+    around: [Vec3; 4],
+}
+impl Item {
+    fn new(sim: &Sim, shape: usize, at: Transform, foot: Vec3, tint: f32, small: bool, r: f32) -> Self {
+        // 崖の面は斜面に沿って、石は水平に広がる
+        let (u, v) = if shape < 1000 { (at.rotation * Vec3::X, at.rotation * Vec3::Y) } else { (Vec3::X, Vec3::Z) };
+        let around = [u, -u, v, -v].map(|d| { let q = foot + d * r * 0.8; q.with_y(sim.surface(q.x, q.z)) });
+        Self { shape, at, foot, tint, small, r, around }
+    }
+    /// 道や網を通す所にかかるか
+    fn near(&self, line: &[Vec3]) -> bool {
+        line.iter().any(|n| n.distance(self.foot) < (1.8 + self.r).max(3.0))
+    }
+    /// 立っている地面が、掘られたり埋まったりしていないか
+    fn rests(&self, sim: &Sim) -> bool {
+        self.around.iter().all(|q| { let d = sim.surface(q.x, q.z) - q.y; d > -0.35 && d < 1.0 })
+    }
+    /// ぶつかる相手になる、まとまった大きさの石か
+    fn hard(&self) -> bool {
+        !self.small && (1000..2000).contains(&self.shape)
+    }
 }
 #[derive(Default)]
 struct Patch {
@@ -142,6 +166,8 @@ struct Bank {
     epoch: u32,
     /// 次に地形を見直す区画
     turn: usize,
+    /// 工具で砕いた石の場所（10cm単位）
+    broken: BTreeSet<(i32, i32)>,
 }
 
 fn prepare(
@@ -208,7 +234,7 @@ fn prepare(
             patches.entry((x, z)).or_default();
         }
     }
-    commands.insert_resource(Bank { mat, shapes, scree, weeds: Vec::new(), patches, faced: crate::works::facing(&sim), epoch: sim.epoch, turn: 0 });
+    commands.insert_resource(Bank { mat, shapes, scree, weeds: Vec::new(), patches, faced: crate::works::facing(&sim), epoch: sim.epoch, turn: 0, broken: BTreeSet::new() });
 }
 
 /// 区画の中の置き場所を、今の地形から決める。同じ地形なら、いつも同じ答えになる。
@@ -233,7 +259,7 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
         (h(i, j) * (1.0 - a) + h(i + 1, j) * a) * (1.0 - b) + (h(i, j + 1) * (1.0 - a) + h(i + 1, j + 1) * a) * b
     };
     let mid = Vec2::new((cx as f32 + 0.5) * SIDE, (cz as f32 + 0.5) * SIDE);
-    let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE).copied().collect();
+    let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE + 4.0).copied().collect();
     const N: i32 = 16;
     let step = SIDE / N as f32;
     let mut big: Vec<(Vec3, f32)> = Vec::new();
@@ -281,8 +307,11 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
                     let up = (Vec3::Y - n * n.y).normalize_or(Vec3::X);
                     let turn = Quat::from_mat3(&Mat3::from_cols(up.cross(n), up, n)) * Quat::from_rotation_z((u(5) - 0.5) * 0.7);
                     let at = Transform::from_translation(p).with_rotation(turn).with_scale(Vec3::new(scale, scale, scale * 0.95));
-                    big.push((p, wide * 0.5));
-                    items.push(Item { shape: k, at, foot: p, tint: u(6), small: false });
+                    let item = Item::new(sim, k, at, p, u(6), false, wide * 0.5);
+                    if !item.near(&nets) {
+                        big.push((p, wide * 0.5));
+                        items.push(item);
+                    }
                 }
                 // 大岩：半分ほど土に埋まる。水ぎわと、崖の足元に多い
                 1 => {
@@ -301,7 +330,7 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
                     let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + n * 0.8).normalize());
                     let turn = lean * Quat::from_euler(EulerRot::YXZ, u(7) * 6.3, (u(8) - 0.5) * 0.9, (u(9) - 0.5) * 0.9);
                     big.push((p, size * 0.5));
-                    items.push(Item { shape: 1000 + k, at: Transform::from_translation(p + Vec3::Y * s.size.y * scale * 0.12).with_rotation(turn).with_scale(Vec3::splat(scale)), foot: p, tint: u(10), small: size < 0.9 });
+                    items.push(Item::new(sim, 1000 + k, Transform::from_translation(p + Vec3::Y * s.size.y * scale * 0.12).with_rotation(turn).with_scale(Vec3::splat(scale)), p, u(10), size < 0.9, size * 0.5));
                 }
                 // 崩れてたまった石と、割れ目の草
                 _ => {
@@ -309,7 +338,8 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
                     if (out < 3.0 || n.y < 0.86) && u(2) < 0.55 && scree + 0.25 * (1.0 - rel / 6.0).clamp(0.0, 1.0) > 0.42 {
                         let k = (u(3) * SCREE as f32) as usize % SCREE;
                         let turn = Quat::from_rotation_arc(Vec3::Y, n) * Quat::from_rotation_y(u(4) * 6.3);
-                        items.push(Item { shape: 2000 + k, at: Transform::from_translation(p).with_rotation(turn).with_scale(Vec3::splat(0.7 + 0.6 * u(5))), foot: p, tint: u(7), small: true });
+                        let size = 0.7 + 0.6 * u(5);
+                        items.push(Item::new(sim, 2000 + k, Transform::from_translation(p).with_rotation(turn).with_scale(Vec3::splat(size)), p, u(7), true, size));
                     }
                     // 草は、岩の上の縁や土のたまった所に寄り集まる
                     let green = cloud(x, z, 4.5, 73);
@@ -362,7 +392,7 @@ fn merge(shapes: &Shapes, seed: i32, least: f32) -> Mesh {
 }
 
 /// 区画を作り、地形が変わった所の岩を消す。
-fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest: Res<Forest>, players: Res<Players>, mission: Res<Mission>, cams: Query<&Transform, With<MainCamera>>, mut meshes: ResMut<Assets<Mesh>>) {
+fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, machines: Res<Machines>, forest: Res<Forest>, players: Res<Players>, mission: Res<Mission>, cams: Query<&Transform, With<MainCamera>>, mut meshes: ResMut<Assets<Mesh>>) {
     let b = &mut *bank;
     if b.weeds.is_empty() {
         b.weeds = (0..4).map(|k| { let (m, mat) = forest.weed(k); (m.map(|m| meshes.add(m)), mat) }).collect();
@@ -370,6 +400,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
     if b.epoch != sim.epoch {
         b.epoch = sim.epoch;
         b.patches.values_mut().for_each(|p| p.state = State::New);
+        b.broken.clear();
     }
     let Some(eye) = cams.iter().next().map(|t| t.translation) else { return };
     // 1コマに少しずつ見直す
@@ -380,6 +411,9 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
     // 網を張った所には、岩を出さない
     let nets: Vec<Vec3> = mission.jobs.iter().flat_map(|j| j.cliff.cols.iter().flat_map(|q| q.pts.iter().copied()).chain(j.cliff.plan.iter().flat_map(|s| [-2.5, 2.5].map(|k| s.p + s.right() * k)))).collect();
     let nets = &nets;
+    // 動いている工具の先。大岩に触れたら砕ける
+    let tools: Vec<Vec3> = machines.0.iter().filter(|m| m.working > 0.2 || m.moved > 0.0).filter_map(|m| m.contact).collect();
+    let spot = |p: Vec3| ((p.x * 10.0) as i32, (p.z * 10.0) as i32);
     for (i, (key, p)) in b.patches.iter_mut().enumerate() {
         let mid = Vec2::new((key.0 as f32 + 0.5) * SIDE, (key.1 as f32 + 0.5) * SIDE);
         let away = mid.distance(eye.xz());
@@ -400,12 +434,18 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
             }
         } else if away < FINE + 25.0 && p.fine.is_empty() && !(p.weeds.is_empty() && p.items.iter().all(|i| !i.small)) {
             redo.push(*key);
-        } else if i == look || i == look + 1 {
+        } else if i == look || i == look + 1 || (i + look) % 8 == 0 && players.0.iter().any(|q| q.pos.xz().distance(mid) < 40.0) || tools.iter().any(|q| q.xz().distance(mid) < SIDE) {
             let at = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(sim.world.terrain.size - 1);
-            let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE).copied().collect();
+            let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE + 4.0).copied().collect();
             let same = |q: Vec3, y: f32| (sim.surface(q.x, q.z) - y).abs() < 0.3 && !matches!(kind_of(sim.world.terrain.meta[at(q.z) * sim.world.terrain.size + at(q.x)]), 4 | 5 | 7..) && !nets.iter().any(|n| n.distance(q) < 3.0);
             let (a, w) = (p.items.len(), p.weeds.len());
-            p.items.retain(|i| same(i.foot, i.foot.y));
+            p.items.retain(|i| {
+                let hit = i.shape < 2000 && tools.iter().any(|q| q.distance(i.foot) < i.r.min(1.6) + 0.5);
+                if hit {
+                    b.broken.insert(spot(i.foot));
+                }
+                !hit && same(i.foot, i.foot.y) && i.rests(&sim) && !i.near(&nets)
+            });
             p.weeds.retain(|(_, t)| same(t.translation, t.translation.y));
             if (a, w) != (p.items.len(), p.weeds.len()) {
                 p.state = State::Changed;
@@ -417,7 +457,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
             }
         }
     }
-    let (shapes, faced) = (&b.shapes, &b.faced);
+    let (shapes, faced, broken) = (&b.shapes, &b.faced, &b.broken);
     let todo: Vec<_> = redo.iter().map(|k| (*k, &b.patches[k])).collect();
     // 置き場所と形は、まとめて並列に作る
     let sim_ = &*sim;
@@ -425,7 +465,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
         for (key, p) in todo {
             s.spawn(async move {
                 let fresh = p.state != State::Shown;
-                let (items, weeds) = if p.state == State::New { plan(sim_, shapes, key, &p.line, nets, faced) } else { (p.items.clone(), p.weeds.clone()) };
+                let (items, weeds) = if p.state == State::New { let (mut a, w) = plan(sim_, shapes, key, &p.line, nets, faced); a.retain(|i| !broken.contains(&spot(i.foot))); (a, w) } else { (p.items.clone(), p.weeds.clone()) };
                 let near = Vec2::new((key.0 as f32 + 0.5) * SIDE, (key.1 as f32 + 0.5) * SIDE).distance(eye.xz()) < FINE + 25.0;
                 (key, items, weeds, near, fresh)
             });
@@ -483,5 +523,11 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, sim: Res<Sim>, forest:
         if p.state == State::New {
             p.state = State::Shown;
         }
+    }
+    // 人のまわりの大岩を、ぶつかる相手として渡す
+    if look % 16 < 2 {
+        let by = |c: Vec2, d: f32| players.0.iter().any(|q| q.pos.xz().distance(c) < d);
+        let rocks = b.patches.iter().filter(|(k, _)| by(Vec2::new((k.0 as f32 + 0.5) * SIDE, (k.1 as f32 + 0.5) * SIDE), 50.0));
+        sim.bypass_change_detection().rocks = rocks.flat_map(|(_, p)| p.items.iter().filter(|i| i.hard()).map(|i| (i.at.translation, i.r * 0.85))).collect();
     }
 }

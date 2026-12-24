@@ -32,6 +32,8 @@ pub struct Sim {
     pub trees: Trees,
     /// 建物など、通り抜けられない箱
     pub solids: Vec<Solid>,
+    /// 人のまわりに転がっている大岩（中心と半径）。見た目の側（bank.rs）が知らせる。地形の計算には関わらない
+    pub rocks: Vec<(Vec3, f32)>,
     /// `solids` のうち、はじめの何個が動かせない家か
     pub houses: usize,
 }
@@ -229,6 +231,7 @@ impl Sim {
             epoch: 0,
             trees: Trees::default(),
             solids: Vec::new(),
+            rocks: Vec::new(),
             houses: 0,
         };
         s.solids = s
