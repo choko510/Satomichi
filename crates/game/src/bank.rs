@@ -13,10 +13,10 @@ use bevy::{
     camera::visibility::{RenderLayers, VisibilityRange},
     gltf::{Gltf, GltfMesh},
     light::NotShadowCaster,
-    mesh::{Indices, MeshTag, PrimitiveTopology, VertexAttributeValues},
-    pbr::{ExtendedMaterial, MaterialExtension},
+    mesh::{Indices, MeshTag, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey},
     prelude::*,
-    render::render_resource::AsBindGroup,
+    render::render_resource::*,
     shader::ShaderRef,
 };
 use sim_core::soil::kind_of;
@@ -37,6 +37,23 @@ pub struct ScanExt {
 impl MaterialExtension for ScanExt {
     fn fragment_shader() -> ShaderRef {
         "shaders/scan.wesl".into()
+    }
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        d: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let prepass = d.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into());
+        if !prepass
+            && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
+            && let Some(ds) = &mut d.depth_stencil
+            && ds.depth_write_enabled == Some(true)
+        {
+            ds.depth_compare = Some(CompareFunction::Equal);
+            ds.depth_write_enabled = Some(false);
+        }
+        Ok(())
     }
 }
 

@@ -67,6 +67,11 @@ impl Plugin for SkyPlugin {
             std::path::Path::new("bevy_pbr/atmosphere/environment.wesl"),
             include_bytes!("../../../assets/shaders/bevy_environment.wesl").as_slice(),
         );
+        app.world().resource::<EmbeddedAssetRegistry>().insert_asset(
+            "volumetric_fog.wesl".into(),
+            std::path::Path::new("bevy_pbr/volumetric_fog/volumetric_fog.wesl"),
+            include_bytes!("../../../assets/shaders/bevy_volumetric_fog.wesl").as_slice(),
+        );
         app.init_resource::<Sky>()
             .init_resource::<ProbeKey>()
             .add_plugins(ExtractResourcePlugin::<ProbeKey>::default())
@@ -75,9 +80,17 @@ impl Plugin for SkyPlugin {
             .insert_resource(ClearColor(Color::BLACK))
             .add_systems(Startup, setup)
             .add_systems(Update, (advance, fog_follow));
+    }
+    fn finish(&self, app: &mut App) {
         if let Some(r) = app.get_sub_app_mut(bevy::render::RenderApp) {
             use bevy::render::{Render, RenderSystems};
-            r.add_systems(Render, rest_probe.after(RenderSystems::PrepareBindGroups).before(RenderSystems::Render));
+            r.add_systems(
+                Render,
+                rest_probe
+                    .after(RenderSystems::PrepareBindGroups)
+                    .before(bevy::pbr::generate::downsampling_system)
+                    .before(RenderSystems::Render),
+            );
         }
     }
 }
@@ -99,17 +112,45 @@ impl ProbeKey {
     }
 }
 
-/// 空の映り込みの画像は、もとが変わったときだけ、多くても4コマに1回作り直す。作ると1コマで約0.7msかかる。
-fn rest_probe(mut commands: Commands, key: Res<ProbeKey>, pipes: Res<PipelineCache>, probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>, mut n: Local<u32>, mut made: Local<(u32, ProbeKey, u8)>) {
+/// 空の映り込みの画像と大気のLUTは、もとが変わったときだけ作り直す。
+/// 毎回作ると映り込みだけで約0.6ms、大気LUTで約0.28msかかる。
+#[allow(clippy::too_many_arguments)]
+fn rest_probe(
+    mut commands: Commands,
+    key: Res<ProbeKey>,
+    pipes: Res<PipelineCache>,
+    probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>,
+    mut atmo_luts: Query<&mut bevy::pbr::GpuAtmosphereSettings>,
+    mut n: Local<u32>,
+    mut made: Local<(u32, ProbeKey, u8)>,
+    mut lut_ready: Local<u8>,
+) {
     *n = n.wrapping_add(1);
-    let since = n.wrapping_sub(made.0);
-    if !key.near(&made.1) || pipes.waiting_pipelines().next().is_some() {
+    let waiting = pipes.waiting_pipelines().next().is_some();
+    let changed = !key.near(&made.1);
+    if changed || waiting {
         // もとになる空の表は遅れて新しくなるので、変わったあとも何回か作り直す。
         // シェーダーの準備が終わる前に作ると真っ黒になるので、待ちがあるあいだも続ける
         (made.1, made.2) = (*key, 4);
     }
-    // 始めのうちは、絵の準備を待って毎回作る。その後も、念のため時々作り直す
-    if *n <= 300 || since >= 60 || since >= 4 && made.2 > 0 {
+    // 大気の透過率・多重散乱LUTは大気組成が固定なので、準備完了後に数コマ焼いたら不変
+    if !waiting && !atmo_luts.is_empty() {
+        *lut_ready = lut_ready.saturating_add(1);
+    }
+    let static_done = *lut_ready > 8;
+    let need_sky = !static_done || changed || made.2 > 0;
+    if static_done {
+        for mut s in &mut atmo_luts {
+            s.transmittance_lut_size = UVec2::ZERO;
+            s.multiscattering_lut_size = UVec2::ZERO;
+            if !need_sky {
+                s.sky_view_lut_size = UVec2::ZERO;
+            }
+        }
+    }
+    let since = n.wrapping_sub(made.0);
+    // 始めのうちと、もとが変わった直後だけ作り直す（変化がないのに定期再焼きしない）
+    if *n <= 30 || waiting || (since >= 4 && made.2 > 0) {
         made.0 = *n;
         made.2 = made.2.saturating_sub(1);
         return;

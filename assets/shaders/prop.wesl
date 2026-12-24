@@ -113,7 +113,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う
     let own = select(m[3].xz, vec2(0.0), fixed_);
     var drips = 0.0;
-    if (steep > 0.0 && class_ != 3u && class_ != 4u && (class_ < 7u || class_ >= 10u)) {
+    if (kind == 0u && steep > 0.0 && class_ != 3u && class_ != 4u && class_ != 12u && (class_ < 7u || class_ >= 10u)) {
         drips = fbm2(vec2(run * 3.1, u.y * 0.28) + own) * 0.6 + vnoise2(vec2(run * 17.0, u.y * 0.7) + own.yx) * 0.4;
     }
     var bump = vec3(0.0);
@@ -154,11 +154,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let clay = prop.base.rgb;
         // 1. セメントの肌が洗われて、砂と砂利が出ている。上を向いた面と角ほど進む
         let worn = smoothstep(0.44, 0.6, mid * 0.62 + big * 0.38 + up * 0.09 + c.g * 0.12);
-        let r = skin(12u, q / 0.62, ln);
-        let rg = dot(r.color, vec3(0.2126, 0.7152, 0.0722));
-        base = vec4(mix(base.rgb, clay * mix(vec3(1.0), r.color / max(rg, 0.02), 0.45) * clamp(rg / 0.33, 0.3, 1.7), worn * 0.85), 1.0);
-        bump = mix(bump, r.normal * 1.5, worn);
-        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(mix(1.0, r.ao, worn)));
+        if (worn > 0.0) {
+            let r = skin(12u, q / 0.62, ln);
+            let rg = dot(r.color, vec3(0.2126, 0.7152, 0.0722));
+            base = vec4(mix(base.rgb, clay * mix(vec3(1.0), r.color / max(rg, 0.02), 0.45) * clamp(rg / 0.33, 0.3, 1.7), worn * 0.85), 1.0);
+            bump = mix(bump, r.normal * 1.5, worn);
+            pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(mix(1.0, r.ao, worn)));
+        }
         // 面の上の2つの向き（世界の座標）
         let flat_ = up > 0.7;
         let tx = select(normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)), vec3(1.0, 0.0, 0.0), flat_);
@@ -195,10 +197,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // 7. 水ぎわ：ぬれて黒く、藻で緑がかる。いちばん上には、水が乾いた白い筋が残る
         let wetline = c.b + (mid - 0.5) * 0.42 + (fine - 0.5) * 0.12;
         let soaked = smoothstep(0.42, 0.6, wetline);
-        let scale_ = smoothstep(0.26, 0.38, wetline) * (1.0 - smoothstep(0.4, 0.5, wetline)) * steep * smoothstep(0.35, 0.6, fbm2(vec2(side * 2.3, 3.0)));
-        base = vec4(mix(base.rgb, vec3(0.42, 0.4, 0.34), scale_ * 0.45), 1.0);
-        let algae = mix(vec3(0.03, 0.027, 0.017), vec3(0.036, 0.052, 0.014), smoothstep(0.35, 0.65, fbm2(vec2(side * 1.7, u.y * 6.0) + 21.0)));
-        base = vec4(mix(base.rgb, mix(base.rgb * 0.34, algae, 0.72), soaked), 1.0);
+        let scale_band = smoothstep(0.26, 0.38, wetline) * (1.0 - smoothstep(0.4, 0.5, wetline)) * steep;
+        if (scale_band > 0.0) {
+            let scale_ = scale_band * smoothstep(0.35, 0.6, fbm2(vec2(side * 2.3, 3.0)));
+            base = vec4(mix(base.rgb, vec3(0.42, 0.4, 0.34), scale_ * 0.45), 1.0);
+        }
+        if (soaked > 0.0) {
+            let algae = mix(vec3(0.03, 0.027, 0.017), vec3(0.036, 0.052, 0.014), smoothstep(0.35, 0.65, fbm2(vec2(side * 1.7, u.y * 6.0) + 21.0)));
+            base = vec4(mix(base.rgb, mix(base.rgb * 0.34, algae, 0.72), soaked), 1.0);
+        }
         // 8. 地衣：灰緑と黄土色の、丸い斑点。日の当たる上の面と角に多い
         let shell = max(smoothstep(0.3, 0.9, up), c.g) * (1.0 - soaked);
         if (shell > 0.0) {
@@ -214,8 +221,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // 9. 苔：角、継ぎ目、陰に、こんもりと付く
         let tuft = vnoise3(u * 71.0);
         let moss = smoothstep(0.56, 0.66, fbm3(u * 1.6 + 9.0) * 0.52 + vnoise3(u * 8.3) * 0.2 + tuft * 0.08 + c.g * 0.13 + (1.0 - c.r) * 0.22 + up * 0.05) * (1.0 - soaked * 0.7);
-        base = vec4(mix(base.rgb, mix(vec3(0.026, 0.042, 0.009), vec3(0.105, 0.125, 0.026), tuft * 0.75 + fine * 0.25), moss * 0.94), 1.0);
-        tilt = tilt * (1.0 - moss) + (vec2(tuft, vnoise3(u.zxy * 71.0 + 5.0)) - 0.5) * moss * 1.6 * close;
+        if (moss > 0.0) {
+            base = vec4(mix(base.rgb, mix(vec3(0.026, 0.042, 0.009), vec3(0.105, 0.125, 0.026), tuft * 0.75 + fine * 0.25), moss * 0.94), 1.0);
+            if (close > 0.0) {
+                tilt = tilt * (1.0 - moss) + (vec2(tuft, vnoise3(u.zxy * 71.0 + 5.0)) - 0.5) * moss * 1.6 * close;
+            } else {
+                tilt *= 1.0 - moss;
+            }
+        }
         let world_tilt = tx * tilt.x + ty * tilt.y;
         bump = bump * (1.0 - moss * 0.8) + vec3(dot(world_tilt, m[0].xyz), dot(world_tilt, m[1].xyz), dot(world_tilt, m[2].xyz)) / length(m[1].xyz);
         pbr.material.perceptual_roughness = mix(mix(0.9, 0.97, moss), 0.3, soaked * (1.0 - moss));

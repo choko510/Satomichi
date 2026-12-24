@@ -122,7 +122,7 @@ struct Chunk {
     trees: Vec<Tree>,
     /// 板の木をまとめたもの：見える側と、影だけを落とす側
     far: Option<[Entity; 2]>,
-    near: Vec<(usize, [Option<Entity>; 2])>,
+    near: Vec<(usize, Vec<Entity>)>,
     /// 近くの木の影だけを落とす、軽い形（木の番号と）
     shade: Vec<(usize, Entity)>,
     dirty: bool,
@@ -142,20 +142,48 @@ impl Chunk {
     }
 }
 
+/// 事前ベイク用の1株データ（リングごとに間引き済み）。
+struct PlantData {
+    pos: Vec<[f32; 3]>,
+    nor: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    uv1: Vec<[f32; 2]>,
+    col: Vec<[f32; 4]>,
+    idx: Vec<u32>,
+}
+impl PlantData {
+    fn from_mesh(m: &Mesh) -> Self {
+        Self {
+            pos: floats3(m, Mesh::ATTRIBUTE_POSITION),
+            nor: floats3(m, Mesh::ATTRIBUTE_NORMAL),
+            uv: floats2(m, Mesh::ATTRIBUTE_UV_0),
+            uv1: floats2(m, Mesh::ATTRIBUTE_UV_1),
+            col: colors(m),
+            idx: m.indices().expect("番号").iter().map(|i| i as u32).collect(),
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct Forest {
     mat: Handle<LeafMat>,
+    /// 幹と枝の素材（不透明＋裏面カリングあり）
+    trunk_mat: Handle<LeafMat>,
     /// 影だけを落とす立体の素材
     plain: Handle<StandardMaterial>,
     chunks: Vec<Chunk>,
     n: i32,
-    lods: BTreeMap<u8, [Handle<Mesh>; 2]>,
-    /// 段ごと、[`GROUPS`] ごと。その段に出さない組は `None`
-    carpets: [[Option<Handle<Mesh>>; GROUPS.len()]; 4],
-    rice: [Handle<Mesh>; 4],
-    /// 敷いた草のタイル。（段、横、縦、組）
-    shown: BTreeMap<(usize, i32, i32, usize), Entity>,
-    /// 前に敷き直したときの、目の位置と [`Growth::rev`](crate::ground::Growth::rev)
+    /// 各木の (葉[LOD0, LOD1], 幹[LOD0, LOD1], 影用一体[LOD1])
+    lods: BTreeMap<u8, ([Option<Handle<Mesh>>; 2], [Option<Handle<Mesh>>; 2], Handle<Mesh>)>,
+    /// 段ごとの間引き済み草テンプレート（事前ベイク用）
+    plant_tpls: [[PlantData; PLANTS.len()]; 4],
+    /// 段ごとの間引き済み稲テンプレート（事前ベイク用）
+    rice_tpls: [PlantData; 4],
+    /// 敷いた草・稲のチャンク。（段、チャンク横、チャンク縦）→ Some(Entity) または None(空)
+    shown: BTreeMap<(usize, i32, i32), Option<Entity>>,
+    /// 地形変更で再ベイク待ちのチャンク（1フレーム少しずつ更新してスパイクを防ぐ）
+    dirty_queue: BTreeSet<(usize, i32, i32)>,
+    /// 前に敷き直したときの、目の位置と [`Patches::cell_rev`]
     laid: (Vec3, u32),
     /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
     paddy: BTreeMap<(i32, i32), bool>,
@@ -378,8 +406,11 @@ pub fn look(kind: u8, p: Vec3, seed: u32) -> u8 {
     }
 }
 
-/// 草の段ごとの、タイルの大きさ（4m の何倍か）と、敷く範囲（m）。株が現れて消える距離は `foliage.wesl` の `reach` と合わせる。
+/// 草の段ごとの、元の区画の大きさ（4m の何倍か）と、敷く範囲（m）。株が現れて消える距離は `foliage.wesl` の `reach` と合わせる。
 const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 8.8, 34.0), (2, 21.0, 78.0), (4, 48.0, 215.0)];
+/// 事前ベイクした草・稲を1メッシュにまとめるチャンクの大きさ（4m区画の数：8m, 8m, 16m, 32m）。
+/// エンティティ数・ドローコール数を大幅に抑えつつ、フラスタムカリング粒度と再ベイク負荷のバランスを取る。
+const CHUNK_TILES: [i32; 4] = [2, 2, 4, 8];
 
 /// 上から見るとき（地面から 45m より上）に、いちばん遠い段を敷く範囲（m）。地上では、遠くの草は寝て見えるので要らない
 const HIGH: f32 = 332.0;
@@ -430,8 +461,6 @@ struct Plant {
 }
 /// 草の敷物は、種類（[`Plant::class`]）ごとに分ける。生えない草は `foliage.wesl` が1点につぶすので、送るだけ無駄になる
 const GROUPS: [u32; 6] = [1, 2, 3, 5, 6, 7];
-/// 稲の番号。[`GROUPS`] の次
-const RICE: usize = GROUPS.len();
 /// 草地に出る野の花（林床の花とは、出やすさが違う）と、岩や吹き付けの割れ目の印。ほかのビットは [`GROUPS`] の番号
 const MEADOW_HERB: u8 = 1 << 6;
 const CRACK: u8 = 1 << 7;
@@ -521,73 +550,379 @@ fn sprout(kind: usize, i: usize) -> Vec2 {
     Vec2::new(at(0.754_877_666_246_692_8, 1), at(0.569_840_290_998_053_3, 2))
 }
 
-/// 草の敷物。`group` は [`GROUPS`] の番号。`models` は [`PLANTS`] と同じ並びの株。`ring` は [`RINGS`] の番号。
-/// 株の根元は 4m 四方の中の位置で持ち、大きいタイルは置くときに横へ引き伸ばす。そのぶん、株の横幅は縮めておく。
-fn carpet_mesh(models: &[&Mesh; PLANTS.len()], ring: usize, group: usize) -> Mesh {
-    let mut out = Merge::default();
-    let tiles = RINGS[ring].0;
-    let big = tiles as f32;
-    for (k, (m, plant)) in models.iter().zip(&PLANTS).enumerate().filter(|(_, (_, p))| GROUPS[group] == p.class) {
-        let m = thin(m, plant.every[ring], plant.wide[ring]);
-        for i in 0..plant.n[ring] {
-            // 次の段にない株は、手前から少しずつ消えていく
-            let last = i >= plant.n.get(ring + 1).copied().unwrap_or(0);
-            let u = |c: i32| rnd(k as i32, i as i32, c);
-            let (yaw, tall) = (u(5) * std::f32::consts::TAU, 0.85 + 0.3 * u(6));
-            let wide = tall * plant.spread[ring];
-            for (tx, tz) in (0..tiles).flat_map(|z| (0..tiles).map(move |x| (x, z))) {
-                let root = (Vec2::new(tx as f32, tz as f32) * 4.0 + sprout(k, i)) / big;
-                let q = root * 64.0;
-                let t = Transform::from_xyz(root.x, 0.0, root.y).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::new(wide, tall, wide));
-                let from = out.pos.len();
-                let code = 32 * plant.class + 256 * ring as u32 + 1024 * last as u32;
-                if let (3, Some((layer, h, w))) = (ring, plant.card) {
-                    // 4点とも根元に置き、foliage.wesl が目を向いた板に広げる
-                    let b = from as u32;
-                    for uv in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
-                        out.pos.push([root.x, 0.0, root.y]);
-                        out.nor.push([0.0, 1.0, 0.0]);
-                        out.uv.push(uv);
-                        out.uv1.push([(layer + code) as f32, q.x * 256.0 + q.y]);
-                        out.col.push([w * wide, h * tall, yaw, 0.0]);
-                    }
-                    out.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
-                    continue;
-                }
-                out.add(&m, t, |u, _| *u = [u[0] + code as f32, q.x * 256.0 + q.y]);
-                for (p, n) in out.pos[from..].iter_mut().zip(&mut out.nor[from..]) {
-                    *p = [root.x + (p[0] - root.x) / big, p[1], root.y + (p[2] - root.y) / big];
-                    *n = [n[0] / big, n[1], n[2] / big];
-                }
-            }
-        }
-    }
-    out.mesh()
+#[inline]
+fn fract_gl(v: f32) -> f32 {
+    v - v.floor()
+}
+#[inline]
+fn wgsl_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+#[inline]
+fn wgsl_hash21(p: Vec2) -> f32 {
+    let mut q = Vec3::new(p.x, p.y, p.x) * 0.1031;
+    q = Vec3::new(fract_gl(q.x), fract_gl(q.y), fract_gl(q.z));
+    let d = q.dot(Vec3::new(q.y, q.z, q.x) + Vec3::splat(33.33));
+    q += Vec3::splat(d);
+    fract_gl((q.x + q.y) * q.z)
+}
+#[inline]
+fn wgsl_vnoise2(p: Vec2) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (Vec2::splat(3.0) - 2.0 * f);
+    let a = Vec2::new(fract_gl(i.x * 0.1031), fract_gl(i.y * 0.1031));
+    let b = Vec2::new(fract_gl((i.x + 1.0) * 0.1031), fract_gl((i.y + 1.0) * 0.1031));
+    let h = |x: f32, y: f32| {
+        let d = x * (2.0 * y + x) + 33.33 * (2.0 * x + y);
+        fract_gl((x + y + 2.0 * d) * (x + d))
+    };
+    let (h00, h10, h01, h11) = (h(a.x, a.y), h(b.x, a.y), h(a.x, b.y), h(b.x, b.y));
+    let gx = h00 + (h10 - h00) * u.x;
+    let gy = h01 + (h11 - h01) * u.x;
+    gx + (gy - gx) * u.y
+}
+#[inline]
+fn wgsl_fbm2(p: Vec2) -> f32 {
+    wgsl_vnoise2(p) * 0.53 + wgsl_vnoise2(p * 2.03 + Vec2::splat(17.1)) * 0.27 + wgsl_vnoise2(p * 4.11 + Vec2::splat(5.3)) * 0.2
 }
 
-/// 田植え機で植えた稲。条の間は約30cm、株の間は約15cm。遠くでは株をまとめて、条だけを残す。
-fn rice_mesh(m: &Mesh, ring: usize) -> Mesh {
+/// 1チャンク（段 `ring`、チャンク座標 `cx, cz`、1辺 `CHUNK_TILES[ring] * 4m`）のすべての草と稲から、
+/// 実際に生える株だけを事前ベイクして1メッシュにまとめる。
+/// `foliage.wesl::place()` と完全同一の式で評価し、生えない株・溝に落ちる葉・生えない穂・畔の稲を1頂点もGPUへ送らない。
+#[allow(clippy::too_many_arguments)]
+fn bake_carpet_chunk(
+    ring: usize,
+    cx: i32,
+    cz: i32,
+    tpl: &[PlantData; PLANTS.len()],
+    rice_tpl: &PlantData,
+    patches: &crate::ground::Patches,
+    growth: &crate::ground::Growth,
+    paddy: &BTreeMap<(i32, i32), bool>,
+) -> Option<(Mesh, bevy::camera::primitives::Aabb)> {
+    let ct = CHUNK_TILES[ring];
+    let side = ct as f32 * 4.0;
+    let ox = (cx * ct) as f32 * 4.0;
+    let oz = (cz * ct) as f32 * 4.0;
+    // 1株の全頂点で同一の根元座標を color.a (24bit: Y8|X8|Z8) に詰める
+    let pack_base = |base: Vec3| -> f32 {
+        let bx = (((base.x - ox) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
+        let bz = (((base.z - oz) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
+        let by = (base.y * 0.5).clamp(0.0, 255.0).round() as u32;
+        ((by << 16) | (bx << 8) | bz) as f32
+    };
+    let dim = patches.dim();
+    let max4 = dim / 16;
     let mut out = Merge::default();
-    let big = RINGS[ring].0 as f32;
-    let (rows, along) = (13 * RINGS[ring].0, [26, 15, 13, 11][ring]);
-    let wide = 13.0 * big / along as f32 * 2.0;
-    for x in 0..rows {
-        for z in 0..along {
-            let u = |c: i32| rnd(x * 7 + 6, z * 13 + c, ring as i32);
-            let r = Vec2::new((x as f32 + 0.5) * 4.0 / rows as f32 + (u(1) - 0.5) * 0.03 / big, (z as f32 + 0.5 + (u(2) - 0.5) * 0.3) * 4.0 / along as f32);
-            let q = (r * 64.0).floor();
-            let t = Transform::from_rotation(Quat::from_rotation_y(u(3) * std::f32::consts::TAU));
-            let from = out.pos.len();
-            let tall = 0.72 * (0.88 + 0.24 * u(4));
-            out.add(m, t, |u, _| *u = [u[0] + 32.0 * 4.0 + 256.0 * ring as f32, q.x * 256.0 + q.y]);
-            for (p, n) in out.pos[from..].iter_mut().zip(&mut out.nor[from..]) {
-                // 条の向きには、まとめた株の分だけ広げる
-                *p = [r.x + p[0] * 0.42 / big, p[1] * tall, r.y + p[2] * 0.5 * wide.max(1.0) / big];
-                *n = [n[0] / big, n[1], n[2] / big];
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    let mut expand = |p: Vec3| {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    };
+    let group_of = |class: u32| GROUPS.iter().position(|&c| c == class).unwrap();
+
+    // 1. 下草（6種類）
+    for sub_z in 0..ct {
+        for sub_x in 0..ct {
+            let (gx, gz) = (cx * ct + sub_x, cz * ct + sub_z);
+            if gx < 0 || gz < 0 || gx >= max4 || gz >= max4 {
+                continue;
+            }
+            if paddy.get(&(gx, gz)) == Some(&true) {
+                continue;
+            }
+            let grows = growth.get(gx as usize, gz as usize);
+            if grows == 0 {
+                continue;
+            }
+            for (k, plant) in PLANTS.iter().enumerate() {
+                if plant.n[ring] == 0 {
+                    continue;
+                }
+                let g_idx = group_of(plant.class);
+                if (grows >> g_idx) & 1 == 0 {
+                    continue;
+                }
+                let kind = plant.class;
+                let pdata = &tpl[k];
+                let is_card = ring == 3 && plant.card.is_some();
+                if !is_card && pdata.idx.is_empty() {
+                    continue;
+                }
+                for i in 0..plant.n[ring] {
+                    let root = Vec2::new(gx as f32 * 4.0, gz as f32 * 4.0) + sprout(k, i);
+                    let c = (root * 4.0 + Vec2::splat(0.5)).floor().as_ivec2();
+                    if c.x < 1 || c.y < 1 || c.x >= dim - 1 || c.y >= dim - 1 {
+                        continue;
+                    }
+                    let cell = patches.cell_at(c);
+                    let wall = cell[0] == 8 || cell[0] == 9;
+                    let here = (wall && (kind == 1 || kind == 6 || kind == 7))
+                        || (cell[0] == 1 && (kind == 1 || kind == 5 || kind == 6))
+                        || (cell[0] == 0 && (kind == 2 || kind == 3 || kind == 6 || kind == 7))
+                        || (cell[0] == 5 && kind == 4);
+                    if !here {
+                        continue;
+                    }
+                    let r = wgsl_hash21(root * 3.1);
+                    let big_n = wgsl_fbm2(root * 0.11);
+                    let mut grow = match kind {
+                        1 if cell[0] == 1 => (0.55 + 0.60 * big_n) * (0.75 + 0.45 * r),
+                        2 if cell[0] == 0 => wgsl_smoothstep(0.50, 0.58, big_n + (r - 0.5) * 0.25) * (0.75 + 0.45 * r),
+                        3 if cell[0] == 0 => wgsl_smoothstep(0.47, 0.41, big_n + (r - 0.5) * 0.2) * (0.7 + 0.55 * r),
+                        4 if cell[0] == 5 => 0.9 + 0.2 * r,
+                        5 if cell[0] == 1 => {
+                            let s = if wgsl_fbm2(root * 0.075 + Vec2::splat(40.0)) + (r - 0.5) * 0.2 >= 0.63 { 1.0 } else { 0.0 };
+                            s * (0.75 + 0.45 * fract_gl(r * 7.0))
+                        }
+                        6 if cell[0] <= 1 => {
+                            let th = if cell[0] == 1 { 0.735 } else { 0.62 };
+                            let s = if wgsl_fbm2(root * 0.21 + Vec2::splat(80.0)) + (r - 0.5) * 0.24 >= th { 1.0 } else { 0.0 };
+                            s * (0.7 + 0.55 * fract_gl(r * 7.0))
+                        }
+                        7 if cell[0] == 0 => {
+                            let s = if r <= 0.42 { 1.0 } else { 0.0 };
+                            s * (0.6 + 0.9 * (r * 2.0))
+                        }
+                        _ => 0.0,
+                    };
+                    if wall && (kind == 1 || kind == 6 || kind == 7) {
+                        let rise = (patches.height_at(c + IVec2::X) - patches.height_at(c - IVec2::X))
+                            .abs()
+                            .max((patches.height_at(c + IVec2::Y) - patches.height_at(c - IVec2::Y)).abs());
+                        let need = (if cell[0] == 9 { 0.7 } else { 0.6 }) + if kind != 1 { 0.05 } else { 0.0 };
+                        if rise < 2.3 {
+                            let s = if wgsl_fbm2(root * 0.55 + Vec2::splat(70.0)) * 0.75 + fract_gl(r * 11.0) * 0.36 >= need { 1.0 } else { 0.0 };
+                            grow = s * (0.55 + 0.70 * fract_gl(r * 5.0));
+                        }
+                    }
+                    if cell[0] != 9 {
+                        grow *= 1.0 - wgsl_smoothstep(0.25, 0.5, cell[2].max(cell[3]) as f32 / 255.0);
+                    }
+                    if grow <= 0.0 {
+                        continue;
+                    }
+                    let base_y = patches.height_lerp(root);
+                    let base = Vec3::new(root.x, base_y, root.y);
+                    let tint = (big_n + (r - 0.5) * 0.5).clamp(0.0, 1.0);
+                    let dry = if kind == 1 {
+                        wgsl_smoothstep(0.62, 1.05, wgsl_hash21(root * 7.7) * 0.75 + wgsl_fbm2(root * 0.3 + Vec2::splat(5.0)) * 0.5)
+                    } else {
+                        0.0
+                    };
+                    let r_fade = wgsl_hash21(root * 5.3);
+                    let pack = ((((tint * 255.0 + 0.5) as u32).min(255)) << 16)
+                        | ((((dry * 255.0 + 0.5) as u32).min(255)) << 8)
+                        | (((r_fade * 255.0 + 0.5) as u32).min(255));
+                    let last = i >= plant.n.get(ring + 1).copied().unwrap_or(0);
+                    let u = |cc: i32| rnd(k as i32, i as i32, cc);
+                    let (yaw, tall) = (u(5) * std::f32::consts::TAU, 0.85 + 0.3 * u(6));
+                    let wide = tall * plant.spread[ring];
+                    let flags = 32 * kind + 256 * ring as u32 + 1024 * last as u32 + 2048;
+
+                    if let (3, Some((layer, ch, cw))) = (ring, plant.card) {
+                        let mut card_root = base;
+                        let mut size = Vec2::new(cw * wide, ch * tall) * grow;
+                        if layer == 23 {
+                            let w = root;
+                            let rr = Vec3::new(wgsl_hash21(w * 5.7), wgsl_hash21(w * 9.1 + Vec2::splat(3.0)), wgsl_hash21(w * 2.3 + Vec2::splat(8.0)));
+                            let thick = wgsl_smoothstep(0.32, 0.66, wgsl_fbm2(w * 0.09 + Vec2::splat(60.0)));
+                            if rr.z > 0.3 + 0.7 * thick {
+                                continue;
+                            }
+                            let sx = 0.45 + 0.80 * rr.x * rr.x;
+                            size *= Vec2::new(sx, sx * (0.7 + 0.8 * thick));
+                            let at = w + (Vec2::new(rr.x, rr.y) - Vec2::splat(0.5)) * 3.2;
+                            let cc = (at * 4.0 + Vec2::splat(0.5)).floor().as_ivec2();
+                            let c2 = patches.cell_at(cc);
+                            if c2[0] != 1 || c2[2].max(c2[3]) > 90 {
+                                continue;
+                            }
+                            card_root = Vec3::new(at.x, patches.height_lerp(at), at.y);
+                        }
+                        if size.x <= 0.0 || size.y <= 0.0 {
+                            continue;
+                        }
+                        let lp = Vec3::new(card_root.x - ox, card_root.y, card_root.z - oz);
+                        let rad = size.x.max(size.y);
+                        expand(lp - Vec3::new(rad, 0.2, rad));
+                        expand(lp + Vec3::new(rad, size.y + 0.2, rad));
+                        let b = out.pos.len() as u32;
+                        let b_code = (layer + flags) as f32;
+                        for uv in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                            out.pos.push(lp.to_array());
+                            out.nor.push([0.0, 1.0, 0.0]);
+                            out.uv.push(uv);
+                            out.uv1.push([b_code, pack as f32]);
+                            out.col.push([size.x, size.y, yaw, 0.0]);
+                        }
+                        out.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+                        continue;
+                    }
+
+                    // 通常3D草メッシュ：生える頂点だけワールド配置を焼く
+                    let skip_plume = kind == 5 && fract_gl(r * 23.0) > 0.16;
+                    let rot = Quat::from_rotation_y(yaw);
+                    let sc = Vec3::new(wide, tall, wide) * grow;
+                    let nv = pdata.pos.len();
+                    let mut v_pos = Vec::with_capacity(nv);
+                    let mut v_ok = Vec::with_capacity(nv);
+                    for vi in 0..nv {
+                        let p0 = Vec3::from(pdata.pos[vi]);
+                        let mut wp = base + rot * (p0 * sc);
+                        let dip = patches.height_lerp(Vec2::new(wp.x, wp.z)) - base_y;
+                        let ok = dip >= -0.4 && !(skip_plume && pdata.uv[vi][0] > 0.49);
+                        wp.y += dip * (1.0 - p0.y * tall * 2.0).clamp(0.0, 1.0);
+                        v_pos.push(Vec3::new(wp.x - ox, wp.y, wp.z - oz));
+                        v_ok.push(ok);
+                    }
+                    let base_pack = pack_base(base);
+                    let mut remap = vec![u32::MAX; nv];
+                    for &[a, b, c_i] in pdata.idx.as_chunks::<3>().0 {
+                        let (a, b, c_i) = (a as usize, b as usize, c_i as usize);
+                        if !(v_ok[a] || v_ok[b] || v_ok[c_i]) {
+                            continue;
+                        }
+                        if skip_plume && (pdata.uv[a][0] > 0.49 && pdata.uv[b][0] > 0.49 && pdata.uv[c_i][0] > 0.49) {
+                            continue;
+                        }
+                        for &vi in &[a, b, c_i] {
+                            let id = if remap[vi] == u32::MAX {
+                                let id = out.pos.len() as u32;
+                                remap[vi] = id;
+                                let lp = v_pos[vi];
+                                expand(lp);
+                                out.pos.push(lp.to_array());
+                                out.nor.push((rot * Vec3::from(pdata.nor[vi])).to_array());
+                                out.uv.push(pdata.uv[vi]);
+                                let layer = (pdata.uv1[vi][0].round() as u32) & 31;
+                                out.uv1.push([(layer + flags) as f32, pack as f32]);
+                                let mut c = pdata.col[vi];
+                                c[3] = base_pack;
+                                out.col.push(c);
+                                id
+                            } else {
+                                remap[vi]
+                            };
+                            out.idx.push(id);
+                        }
+                    }
+                }
             }
         }
     }
-    out.mesh()
+
+    // 2. 稲（田んぼの泥 cell[0] == 5 に立つ株だけ事前ベイク）
+    let big = RINGS[ring].0;
+    let sub_tiles = ct / big;
+    let (rows, along) = (13 * big, [26, 15, 13, 11][ring]);
+    let big_f = big as f32;
+    let wide_r = 13.0 * big_f / along as f32 * 2.0;
+    let rice_flags = 32 * 4 + 256 * ring as u32 + 2048;
+    for tz in 0..sub_tiles {
+        for tx in 0..sub_tiles {
+            let (bx, bz) = (cx * ct + tx * big, cz * ct + tz * big);
+            let mut wet = false;
+            for j in 0..big {
+                for i in 0..big {
+                    if paddy.contains_key(&(bx + i, bz + j)) {
+                        wet = true;
+                        break;
+                    }
+                }
+                if wet { break; }
+            }
+            if !wet {
+                continue;
+            }
+            let tile_ox = bx as f32 * 4.0;
+            let tile_oz = bz as f32 * 4.0;
+            for rx in 0..rows {
+                for rz in 0..along {
+                    let u = |cc: i32| rnd(rx * 7 + 6, rz * 13 + cc, ring as i32);
+                    let r_in = Vec2::new(
+                        (rx as f32 + 0.5) * 4.0 / rows as f32 + (u(1) - 0.5) * 0.03 / big_f,
+                        (rz as f32 + 0.5 + (u(2) - 0.5) * 0.3) * 4.0 / along as f32,
+                    );
+                    let q = (r_in * 64.0).floor();
+                    let root = Vec2::new(tile_ox + (q.x / 64.0) * big_f, tile_oz + (q.y / 64.0) * big_f);
+                    let c = (root * 4.0 + Vec2::splat(0.5)).floor().as_ivec2();
+                    if c.x < 1 || c.y < 1 || c.x >= dim - 1 || c.y >= dim - 1 {
+                        continue;
+                    }
+                    let cell = patches.cell_at(c);
+                    if cell[0] != 5 {
+                        continue;
+                    }
+                    let r = wgsl_hash21(root * 3.1);
+                    let big_n = wgsl_fbm2(root * 0.11);
+                    let grow = (0.9 + 0.2 * r) * (1.0 - wgsl_smoothstep(0.25, 0.5, cell[2].max(cell[3]) as f32 / 255.0));
+                    if grow <= 0.0 {
+                        continue;
+                    }
+                    let base_y = patches.height_lerp(root);
+                    let base = Vec3::new(root.x, base_y, root.y);
+                    let tint = (big_n + (r - 0.5) * 0.5).clamp(0.0, 1.0);
+                    let r_fade = wgsl_hash21(root * 5.3);
+                    let pack = ((((tint * 255.0 + 0.5) as u32).min(255)) << 16) | (((r_fade * 255.0 + 0.5) as u32).min(255));
+                    let rot = Quat::from_rotation_y(u(3) * std::f32::consts::TAU);
+                    let tall = 0.72 * (0.88 + 0.24 * u(4));
+                    let sx = 0.42;
+                    let sz = 0.5 * wide_r.max(1.0);
+                    let off_base = Vec3::new(tile_ox + r_in.x * big_f - root.x, 0.0, tile_oz + r_in.y * big_f - root.y);
+                    let nv = rice_tpl.pos.len();
+                    let mut v_pos = Vec::with_capacity(nv);
+                    let mut v_ok = Vec::with_capacity(nv);
+                    for vi in 0..nv {
+                        let p0 = rot * Vec3::from(rice_tpl.pos[vi]);
+                        let local = Vec3::new(off_base.x + p0.x * sx, p0.y * tall, off_base.z + p0.z * sz);
+                        let mut wp = base + local * grow;
+                        let dip = patches.height_lerp(Vec2::new(wp.x, wp.z)) - base_y;
+                        wp.y += dip * (1.0 - local.y * 2.0).clamp(0.0, 1.0);
+                        v_pos.push(Vec3::new(wp.x - ox, wp.y, wp.z - oz));
+                        v_ok.push(dip >= -0.4);
+                    }
+                    let base_pack = pack_base(base);
+                    let mut remap = vec![u32::MAX; nv];
+                    for &[a, b, c_i] in rice_tpl.idx.as_chunks::<3>().0 {
+                        let (a, b, c_i) = (a as usize, b as usize, c_i as usize);
+                        if !(v_ok[a] || v_ok[b] || v_ok[c_i]) {
+                            continue;
+                        }
+                        for &vi in &[a, b, c_i] {
+                            let id = if remap[vi] == u32::MAX {
+                                let id = out.pos.len() as u32;
+                                remap[vi] = id;
+                                let lp = v_pos[vi];
+                                expand(lp);
+                                out.pos.push(lp.to_array());
+                                out.nor.push((rot * Vec3::from(rice_tpl.nor[vi])).to_array());
+                                out.uv.push(rice_tpl.uv[vi]);
+                                let layer = (rice_tpl.uv1[vi][0].round() as u32) & 31;
+                                out.uv1.push([(layer + rice_flags) as f32, pack as f32]);
+                                let mut c = rice_tpl.col[vi];
+                                c[3] = base_pack;
+                                out.col.push(c);
+                                id
+                            } else {
+                                remap[vi]
+                            };
+                            out.idx.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if out.idx.is_empty() {
+        return None;
+    }
+    let aabb = bevy::camera::primitives::Aabb::from_min_max(lo - Vec3::splat(0.35), hi + Vec3::splat(0.35));
+    Some((out.mesh(), aabb))
 }
 
 fn prepare(
@@ -613,11 +948,40 @@ fn prepare(
         o.add(&m, Transform::default(), |u, _| trunk_code(u));
         Some(o.mesh())
     };
+    /// 木のメッシュを葉（code < 28）と幹・枝（code >= 28）に分ける。幹は不透明＋裏面カリングで描ける。
+    fn split_trunk(m: &Mesh) -> (Option<Mesh>, Option<Mesh>) {
+        let (p, n, u, l, c) = (floats3(m, Mesh::ATTRIBUTE_POSITION), floats3(m, Mesh::ATTRIBUTE_NORMAL), floats2(m, Mesh::ATTRIBUTE_UV_0), floats2(m, Mesh::ATTRIBUTE_UV_1), colors(m));
+        let idx: Vec<usize> = m.indices().expect("番号").iter().collect();
+        let (mut leaf, mut trunk) = (Merge::default(), Merge::default());
+        let (mut lmap, mut tmap) = (vec![u32::MAX; p.len()], vec![u32::MAX; p.len()]);
+        for tri in idx.as_chunks::<3>().0 {
+            let is_trunk = l[tri[0]][0] >= 27.5 && l[tri[1]][0] >= 27.5 && l[tri[2]][0] >= 27.5;
+            let (dst, map) = if is_trunk { (&mut trunk, &mut tmap) } else { (&mut leaf, &mut lmap) };
+            for &vi in tri {
+                let id = if map[vi] == u32::MAX {
+                    let id = dst.pos.len() as u32;
+                    map[vi] = id;
+                    dst.pos.push(p[vi]);
+                    dst.nor.push(n[vi]);
+                    dst.uv.push(u[vi]);
+                    dst.uv1.push(l[vi]);
+                    dst.col.push(c[vi]);
+                    id
+                } else {
+                    map[vi]
+                };
+                dst.idx.push(id);
+            }
+        }
+        ((!leaf.idx.is_empty()).then(|| leaf.mesh()), (!trunk.idx.is_empty()).then(|| trunk.mesh()))
+    }
     let names = LOOKS.iter().enumerate().map(|(i, n)| (i as u8, *n));
     let mut lod_meshes = BTreeMap::new();
     for (k, n) in names {
         let (Some(a), Some(b)) = (get(&format!("{n}_0")), get(&format!("{n}_1"))) else { return };
-        lod_meshes.insert(k, [a, b]);
+        let (la, ta) = split_trunk(&a);
+        let (lb, tb) = split_trunk(&b);
+        lod_meshes.insert(k, ([la, lb], [ta, tb], b));
     }
     let (Some(gr), Some(gr2), Some(fern), Some(sasa), Some(rice), Some(herb), Some(young), Some(tall)) =
         (raw("grass_0"), raw("grass_1"), raw("fern_0"), raw("sasa_0"), raw("rice_0"), raw("herb_0"), raw("seedling_0"), raw("susuki_0"))
@@ -625,8 +989,18 @@ fn prepare(
         return;
     };
     let Some(weeds) = WEEDS.iter().map(|n| raw(n)).collect::<Option<Vec<_>>>() else { return };
-    let carpets = [0, 1, 2, 3].map(|k| std::array::from_fn(|g| carpet_mesh(&[&gr, &gr2, &fern, &sasa, &tall, &herb, &young], k, g)));
-    let rice_m = [0, 1, 2, 3].map(|k| rice_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k]), k));
+    let base_plants = [&gr, &gr2, &fern, &sasa, &tall, &herb, &young];
+    let plant_tpls = [0, 1, 2, 3].map(|ring| {
+        std::array::from_fn(|k| {
+            let p = &PLANTS[k];
+            if p.n[ring] == 0 || (ring == 3 && p.card.is_some()) {
+                PlantData { pos: vec![], nor: vec![], uv: vec![], uv1: vec![], col: vec![], idx: vec![] }
+            } else {
+                PlantData::from_mesh(&thin(base_plants[k], p.every[ring], p.wide[ring]))
+            }
+        })
+    });
+    let rice_tpls = [0, 1, 2, 3].map(|k| PlantData::from_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k])));
     let mat = mats.add(LeafMat {
         base: StandardMaterial {
             alpha_mode: AlphaMode::Mask(0.5),
@@ -651,6 +1025,17 @@ fn prepare(
     let e = mats.get(&mat).unwrap().extension.clone();
     let _ = images.insert(&e.leaf_a, textures::to_image(a, true, true));
     let _ = images.insert(&e.leaf_b, textures::to_image(b, true, false));
+    // 幹・枝は完全に不透明な閉じメッシュなので Opaque + 裏面カリングでプリパスとラスタ負荷を半減させる
+    let trunk_mat = mats.add(LeafMat {
+        base: StandardMaterial {
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            cull_mode: Some(Face::Back),
+            perceptual_roughness: 0.7,
+            ..default()
+        },
+        extension: e,
+    });
 
     let plain = plains.add(StandardMaterial::default());
     outer_forest(&mut commands, &sim, &mat, &plain, &mut meshes);
@@ -690,13 +1075,18 @@ fn prepare(
         });
     commands.insert_resource(Forest {
         mat,
+        trunk_mat,
         plain,
         chunks,
         n,
-        lods: lod_meshes.into_iter().map(|(k, m)| (k, m.map(|m| meshes.add(m)))).collect(),
-        carpets: carpets.map(|c: [Mesh; GROUPS.len()]| c.map(|m| (m.count_vertices() > 0).then(|| meshes.add(m)))),
-        rice: rice_m.map(|m| meshes.add(m)),
+        lods: lod_meshes
+            .into_iter()
+            .map(|(k, (leaves, trunks, shade))| (k, (leaves.map(|m| m.map(|m| meshes.add(m))), trunks.map(|m| m.map(|m| meshes.add(m))), meshes.add(shade))))
+            .collect(),
+        plant_tpls,
+        rice_tpls,
         shown: BTreeMap::new(),
+        dirty_queue: BTreeSet::new(),
         laid: (Vec3::MAX, 0),
         paddy,
         weeds,
@@ -795,7 +1185,7 @@ fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<Res
         commands.entity(e).despawn();
     }
     for c in &mut f.chunks {
-        for e in c.near.drain(..).flat_map(|n| n.1).flatten().chain(c.shade.drain(..).map(|s| s.1)) {
+        for e in c.near.drain(..).flat_map(|n| n.1).chain(c.shade.drain(..).map(|s| s.1)) {
             commands.entity(e).despawn();
         }
         for t in &mut c.trees {
@@ -825,7 +1215,7 @@ fn fell_trees(mut commands: Commands, sim: Option<ResMut<Sim>>, forest: Option<R
         if let Some(k) = c.near.iter().position(|(j, _)| *j == i) {
             let (_, es) = c.near.swap_remove(k);
             let axis = Vec3::Y.cross(Vec3::new(dir.x, 0.0, dir.y)).normalize_or(Vec3::Z);
-            for e in es.into_iter().flatten() {
+            for e in es {
                 let rot = at.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
                 commands.entity(e).insert(Falling { t: 0.0, axis, rot }).remove::<NotShadowCaster>();
             }
@@ -922,7 +1312,7 @@ fn stream_trees(
             if close && c.shade.is_empty() {
                 for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {
                     let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
-                    let e = commands.spawn((Mesh3d(f.lods[&t.look][1].clone()), MeshMaterial3d(f.mat.clone()), q, RenderLayers::layer(SHADOW_LAYER))).id();
+                    let e = commands.spawn((Mesh3d(f.lods[&t.look].2.clone()), MeshMaterial3d(f.mat.clone()), q, RenderLayers::layer(SHADOW_LAYER))).id();
                     c.shade.push((i, e));
                 }
             } else if !close {
@@ -933,16 +1323,22 @@ fn stream_trees(
             if near && c.near.is_empty() {
                 for (i, t) in c.trees.iter().enumerate().filter(|(_, t)| t.alive) {
                     let q = Transform::from_translation(t.pos).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
-                    let m = &f.lods[&t.look];
+                    let (leaves, trunks, _) = &f.lods[&t.look];
                     let bush = LOOKS[t.look as usize].starts_with("bush");
                     let split = if bush { 32.0 } else { NEAR };
-                    let mut one = |k: usize, r: VisibilityRange| commands.spawn((Mesh3d(m[k].clone()), MeshMaterial3d(f.mat.clone()), q, r, NotShadowCaster)).id();
-                    let a = one(0, range(0.0, split));
-                    let b = one(1, range(split, MID));
-                    c.near.push((i, [Some(a), Some(b)]));
+                    let mut list = Vec::with_capacity(4);
+                    for (k, r) in [(0, range(0.0, split)), (1, range(split, MID))] {
+                        if let Some(m) = &leaves[k] {
+                            list.push(commands.spawn((Mesh3d(m.clone()), MeshMaterial3d(f.mat.clone()), q, r.clone(), NotShadowCaster)).id());
+                        }
+                        if let Some(m) = &trunks[k] {
+                            list.push(commands.spawn((Mesh3d(m.clone()), MeshMaterial3d(f.trunk_mat.clone()), q, r, NotShadowCaster)).id());
+                        }
+                    }
+                    c.near.push((i, list));
                 }
             } else if !near && !c.near.is_empty() && d > MID + 19.0 {
-                for e in c.near.drain(..).flat_map(|n| n.1).flatten() {
+                for e in c.near.drain(..).flat_map(|n| n.1) {
                     commands.entity(e).despawn();
                 }
             }
@@ -950,85 +1346,136 @@ fn stream_trees(
     }
 }
 
-/// カメラのまわりに下草の敷物を敷く。近いほど細かい。どの段でも同じ株が同じ所に立ち、数だけが違う。
-fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>, growth: Option<Res<crate::ground::Growth>>, mut mats: ResMut<Assets<LeafMat>>, mut turn: Local<u32>) {
-    let (Some(mut f), Some(eye), Some(sim), Some(growth)) = (forest, cams.iter().next(), sim, growth) else { return };
+/// カメラのまわりに下草と稲を敷く。実際に生える株だけをチャンク単位（8〜64m）に並列事前ベイクして描く。
+#[allow(clippy::too_many_arguments)]
+fn carpet(
+    mut commands: Commands,
+    forest: Option<ResMut<Forest>>,
+    cams: Query<&Transform, With<MainCamera>>,
+    sim: Option<Res<Sim>>,
+    growth: Option<Res<crate::ground::Growth>>,
+    patches: Option<ResMut<crate::ground::Patches>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<LeafMat>>,
+    mut turn: Local<u32>,
+) {
+    let (Some(mut f), Some(eye), Some(sim), Some(growth), Some(mut patches)) = (forest, cams.iter().next(), sim, growth, patches) else { return };
     let eye = eye.translation;
-    // 1m 動くごとに敷き直す。その分は、範囲を広げておく
-    // 掘ったり積んだりして生える草が変わったときも、数コマに1回だけ直す
     *turn += 1;
-    if eye.distance(f.laid.0) < 1.0 && (f.laid.1 == growth.rev || !turn.is_multiple_of(6)) {
+    let f = &mut *f;
+    // 地形変更があった8mタイルを回収し、影響する草チャンクを再ベイク待ちキューへ積む（1コマに大量再生成しない）
+    let dirty_tiles = std::mem::take(&mut patches.dirty_tiles);
+    if !dirty_tiles.is_empty() {
+        for &(k, cx, cz) in f.shown.keys() {
+            let ct = CHUNK_TILES[k];
+            let (gx0, gx1) = (cx * ct - 1, (cx + 1) * ct + 1);
+            let (gz0, gz1) = (cz * ct - 1, (cz + 1) * ct + 1);
+            if dirty_tiles.iter().any(|&(dtx, dtz)| {
+                let (dx0, dx1) = (dtx as i32 * 2, dtx as i32 * 2 + 2);
+                let (dz0, dz1) = (dtz as i32 * 2, dtz as i32 * 2 + 2);
+                gx0 < dx1 && gx1 > dx0 && gz0 < dz1 && gz1 > dz0
+            }) {
+                f.dirty_queue.insert((k, cx, cz));
+            }
+        }
+    }
+    let moved = eye.distance(f.laid.0) >= 1.5;
+    let has_near_dirty = f.dirty_queue.iter().any(|&(k, _, _)| k == 0);
+    let do_far_dirty = !f.dirty_queue.is_empty() && turn.is_multiple_of(6);
+    if !moved && !has_near_dirty && !do_far_dirty {
         return;
     }
-    let f = &mut *f;
-    f.laid = (eye, growth.rev);
-    let t = &sim.world.terrain;
-    let max = t.size as i32 / 16;
-    // 高さに合わせて少しずつ広げる。株が消える距離も、同じ値をシェーダーへ渡してそろえる
-    let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));
-    if mats.get(&f.mat).is_some_and(|m| (m.extension.wind.w - far).abs() > 0.5) && let Some(mut m) = mats.get_mut(&f.mat) {
-        m.extension.wind.w = far;
-    }
-    let mut want: BTreeSet<(usize, i32, i32, usize)> = BTreeSet::new();
-    for (k, (big, lo, hi)) in RINGS.iter().enumerate() {
-        let hi = if k == 3 { &far } else { hi };
-        let side = *big as f32 * 4.0;
-        let (cx, cz, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 1);
-        for (z, x) in (cz - r..=cz + r).flat_map(|z| (cx - r..=cx + r).map(move |x| (z, x))) {
-            if x < 0 || z < 0 || x * big >= max || z * big >= max {
-                continue;
+    let mut to_bake: Vec<(usize, i32, i32)> = Vec::new();
+    if moved {
+        f.laid = (eye, patches.cell_rev);
+        let t = &sim.world.terrain;
+        let max4 = t.size as i32 / 16;
+        let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));
+        if mats.get(&f.mat).is_some_and(|m| (m.extension.wind.w - far).abs() > 0.5) && let Some(mut m) = mats.get_mut(&f.mat) {
+            m.extension.wind.w = far;
+        }
+        let mut want: BTreeSet<(usize, i32, i32)> = BTreeSet::new();
+        for (k, (_, lo, hi)) in RINGS.iter().enumerate() {
+            let hi = if k == 3 { &far } else { hi };
+            let ct = CHUNK_TILES[k];
+            let side = ct as f32 * 4.0;
+            let (cx0, cz0, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 1);
+            for (cz, cx) in (cz0 - r..=cz0 + r).flat_map(|z| (cx0 - r..=cx0 + r).map(move |x| (z, x))) {
+                if cx < 0 || cz < 0 || cx * ct >= max4 || cz * ct >= max4 {
+                    continue;
+                }
+                let at = Vec3::new((cx as f32 + 0.5) * side, 0.0, (cz as f32 + 0.5) * side);
+                let gap = (at - eye).with_y(eye.y - sim.surface(at.x, at.z));
+                let (d, half) = (gap.length(), side * 0.75 + 1.5);
+                if d - half > *hi || d + half < *lo {
+                    continue;
+                }
+                want.insert((k, cx, cz));
             }
-            let at = Vec3::new((x as f32 + 0.5) * side, 0.0, (z as f32 + 0.5) * side);
-            let gap = (at - eye).with_y(eye.y - sim.surface(at.x, at.z));
-            let (d, half) = (gap.length(), side * 0.75 + 1.0);
-            if d - half > *hi || d + half < *lo {
-                continue;
+        }
+        f.shown.retain(|k, ent| {
+            let keep = want.contains(k);
+            if !keep && let Some(e) = *ent {
+                commands.entity(e).despawn();
             }
-            let (mut wet, mut mud, mut grows) = (false, true, 0);
-            for (i, j) in (0..*big).flat_map(|j| (0..*big).map(move |i| (i, j))) {
-                let q = f.paddy.get(&(x * big + i, z * big + j));
-                wet |= q.is_some();
-                mud &= q == Some(&true);
-                grows |= growth.get((x * big + i) as usize, (z * big + j) as usize);
-            }
-            if wet {
-                want.insert((k, x, z, RICE));
-            }
-            // 田にかかる区画でも、畔には草が生える
-            if !mud {
-                want.extend((0..GROUPS.len()).filter(|g| grows >> g & 1 == 1 && f.carpets[k][*g].is_some()).map(|g| (k, x, z, g)));
+            keep
+        });
+        f.dirty_queue.retain(|k| want.contains(k));
+        for key in want {
+            if !f.shown.contains_key(&key) {
+                to_bake.push(key);
             }
         }
     }
-    f.shown.retain(|k, e| {
-        let keep = want.contains(k);
-        if !keep {
-            commands.entity(*e).despawn();
+    // カメラすぐ近く（ring 0）の地形変更は移動中でも遅延ゼロで即時反映する
+    let near_dirty: Vec<(usize, i32, i32)> = f.dirty_queue.iter().copied().take_while(|&(k, _, _)| k == 0).collect();
+    for key in near_dirty {
+        f.dirty_queue.remove(&key);
+        if let Some(ent) = f.shown.remove(&key) {
+            if let Some(e) = ent {
+                commands.entity(e).despawn();
+            }
+            to_bake.push(key);
         }
-        keep
-    });
-    for key in want {
-        if f.shown.contains_key(&key) {
-            continue;
+    }
+    // 遠距離リング（ring >= 1）の地形変更は数フレームに1チャンクずつ分散してスパイクを防ぐ
+    if do_far_dirty
+        && let Some(key) = f.dirty_queue.pop_first()
+        && let Some(ent) = f.shown.remove(&key)
+    {
+        if let Some(e) = ent {
+            commands.entity(e).despawn();
         }
-        let (k, x, z, group) = key;
-        let big = RINGS[k].0 as f32;
-        let Some(m) = (if group == RICE { Some(&f.rice[k]) } else { f.carpets[k][group].as_ref() }) else { continue };
-        let (x, z) = (x as f32 * big * 4.0, z as f32 * big * 4.0);
-        let y = sim.surface(x + 2.0 * big, z + 2.0 * big);
-        // 斜面では、タイルの中の高低差がタイルの幅と同じくらいになる
-        let tall = 3.0 * big + 2.0;
-        let e = commands
-            .spawn((
-                Mesh3d(m.clone()),
-                MeshMaterial3d(f.mat.clone()),
-                Transform::from_xyz(x, y, z).with_scale(Vec3::new(big, 1.0, big)),
-                NotShadowCaster,
-                bevy::camera::primitives::Aabb::from_min_max(Vec3::new(-0.5, -tall, -0.5), Vec3::new(4.5, tall, 4.5)),
-                bevy::camera::visibility::NoAutoAabb,
-            ))
-            .id();
-        f.shown.insert(key, e);
+        to_bake.push(key);
+    }
+    if !to_bake.is_empty() {
+        let tpls = &f.plant_tpls;
+        let rtpls = &f.rice_tpls;
+        let patches_ref = &*patches;
+        let growth_ref = &*growth;
+        let paddy_ref = &f.paddy;
+        let baked: Vec<_> = ComputeTaskPool::get().scope(|s| {
+            for &(k, cx, cz) in &to_bake {
+                s.spawn(async move { (k, cx, cz, bake_carpet_chunk(k, cx, cz, &tpls[k], &rtpls[k], patches_ref, growth_ref, paddy_ref)) });
+            }
+        });
+        for (k, cx, cz, res) in baked {
+            let ent = res.map(|(mesh, aabb)| {
+                let side = CHUNK_TILES[k] as f32 * 4.0;
+                let (wx, wz) = (cx as f32 * side, cz as f32 * side);
+                commands
+                    .spawn((
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(f.mat.clone()),
+                        Transform::from_xyz(wx, 0.0, wz),
+                        NotShadowCaster,
+                        aabb,
+                        bevy::camera::visibility::NoAutoAabb,
+                    ))
+                    .id()
+            });
+            f.shown.insert((k, cx, cz), ent);
+        }
     }
 }
 

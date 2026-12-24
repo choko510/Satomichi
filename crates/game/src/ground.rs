@@ -10,7 +10,7 @@ use bevy::{
     camera::{primitives::Aabb, visibility::NoAutoAabb},
     light::NotShadowCaster,
     mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology},
-    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey},
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems, render_asset::RenderAssets, render_resource::*,
@@ -115,6 +115,12 @@ pub struct GroundExt {
     /// 直前のコマから、地表が上がった高さ（m）。動きの情報（モーションベクター）に使う
     #[texture(113, sample_type = "float", filterable = false, visibility(vertex))]
     pub moved: Handle<Image>,
+    /// 地表の3次Bスプライン勾配（-sx*4, -sz*4）。16タップ法線計算を1タップにする
+    #[texture(114)]
+    pub normals: Handle<Image>,
+    /// セル補助情報（R = 5x5吹き付けガウスぼかし、G = 周囲3x3均一かつ吹き付け境界外フラグ）
+    #[texture(115)]
+    pub cell_aux: Handle<Image>,
     pub mode: Mode,
 }
 
@@ -158,6 +164,15 @@ impl MaterialExtension for GroundExt {
                 f.shader_defs.push((*s).into());
             }
         }
+        // 深さプリパス済みのメインパスでは一致する画素だけを塗り、深度書き込みも省く
+        let prepass = d.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into());
+        if !prepass
+            && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
+            && let Some(ds) = &mut d.depth_stencil
+        {
+            ds.depth_compare = Some(CompareFunction::Equal);
+            ds.depth_write_enabled = Some(false);
+        }
         Ok(())
     }
 }
@@ -173,6 +188,8 @@ pub struct GroundMaterials {
     pub tracks: Handle<Image>,
     pub heights: Handle<Image>,
     pub cells: Handle<Image>,
+    normals: Handle<Image>,
+    cell_aux: Handle<Image>,
     moved: Handle<Image>,
     holes: Handle<Image>,
     pub light: Handle<Image>,
@@ -268,6 +285,96 @@ fn data_image(w: usize, h: usize, format: TextureFormat, data: Vec<u8>) -> Image
     )
 }
 
+fn linear_data_image(w: usize, h: usize, format: TextureFormat, data: Vec<u8>) -> Image {
+    let mut img = data_image(w, h, format, data);
+    img.sampler = bevy::image::ImageSampler::linear();
+    img
+}
+
+/// 指定範囲の3次Bスプライン地表勾配（-sx*4, -sz*4）を Rg16Float バイト列に焼く。
+fn bake_normals(heights_m: &[f32], n: usize, x0: usize, z0: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 4);
+    let m = (n - 1) as isize;
+    let at = |x: isize, z: isize| heights_m[z.clamp(0, m) as usize * n + x.clamp(0, m) as usize];
+    for dz in 0..h {
+        let z = (z0 + dz) as isize;
+        for dx in 0..w {
+            let x = (x0 + dx) as isize;
+            let sx = ((at(x + 1, z - 1) - at(x - 1, z - 1))
+                + 4.0 * (at(x + 1, z) - at(x - 1, z))
+                + (at(x + 1, z + 1) - at(x - 1, z + 1)))
+                * (1.0 / 12.0);
+            let sz = ((at(x - 1, z + 1) - at(x - 1, z - 1))
+                + 4.0 * (at(x, z + 1) - at(x, z - 1))
+                + (at(x + 1, z + 1) - at(x + 1, z - 1)))
+                * (1.0 / 12.0);
+            out.extend(half(-sx * 4.0).to_le_bytes());
+            out.extend(half(-sz * 4.0).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// 指定範囲のセル補助情報（Rg8Unorm）を焼く。
+/// R = 5x5 ガウスぼかし吹き付け割合（0..255）、G = 3x3 完全一致かつ吹き付け境界外なら 255。
+fn bake_cell_aux(cells: &[u8], n: usize, x0: usize, z0: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut gw = [0.0f32; 25];
+    let mut gsum = 0.0f32;
+    for dz in -2i32..=2 {
+        for dx in -2i32..=2 {
+            let q = (-((dx * dx + dz * dz) as f32) * 0.42).exp();
+            gw[((dz + 2) * 5 + (dx + 2)) as usize] = q;
+            gsum += q;
+        }
+    }
+    for q in &mut gw {
+        *q /= gsum;
+    }
+    let mut out = Vec::with_capacity(w * h * 2);
+    let m = (n - 1) as isize;
+    let idx = |x: isize, z: isize| (z.clamp(0, m) as usize * n + x.clamp(0, m) as usize) * 4;
+    for dz in 0..h {
+        let z = (z0 + dz) as isize;
+        for dx in 0..w {
+            let x = (x0 + dx) as isize;
+            let ci = idx(x, z);
+            let center = [cells[ci], cells[ci + 1], cells[ci + 2], cells[ci + 3]];
+            let mut same3 = true;
+            'c3: for oz in -1isize..=1 {
+                for ox in -1isize..=1 {
+                    let k = idx(x + ox, z + oz);
+                    if cells[k..k + 4] != center {
+                        same3 = false;
+                        break 'c3;
+                    }
+                }
+            }
+            let mut spray_cnt = 0u8;
+            let mut spray_w = 0.0f32;
+            for oz in -2isize..=2 {
+                for ox in -2isize..=2 {
+                    let k = idx(x + ox, z + oz);
+                    if cells[k] == FACED {
+                        spray_cnt += 1;
+                        spray_w += gw[((oz + 2) * 5 + (ox + 2)) as usize];
+                    }
+                }
+            }
+            let r = if spray_cnt == 0 {
+                0
+            } else if spray_cnt == 25 {
+                255
+            } else {
+                (spray_w * 255.0 + 0.5).clamp(1.0, 254.0) as u8
+            };
+            let g = if same3 && (spray_cnt == 0 || spray_cnt == 25) { 255 } else { 0 };
+            out.push(r);
+            out.push(g);
+        }
+    }
+    out
+}
+
 /// 土の種類の代わりに使う番号。岩が見えているところ
 const ROCK: u8 = 8;
 
@@ -359,31 +466,40 @@ impl Growth {
 /// 地面を描くための表。時間がかかるので、画面とは別のスレッドで作る。
 pub struct Prepared {
     heights: Vec<u8>,
+    heights_m: Vec<f32>,
+    normals: Vec<u8>,
     cells: Vec<u8>,
+    cell_aux: Vec<u8>,
     growth: Growth,
     lines: Vec<u8>,
     faced: Vec<bool>,
     range: Vec<[f32; 2]>,
-    distant: Mesh,
+    distant: Vec<Mesh>,
 }
 impl Prepared {
     pub fn new(sim: &Sim) -> Self {
         let t = &sim.world.terrain;
         let (n, tiles) = (t.size, t.tiles());
         let faced = crate::works::facing(sim);
-        let (heights, (growth, cells), lines, distant) = std::thread::scope(|s| {
-            let heights = s.spawn(|| (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect());
+        let ((heights, heights_m, normals), (growth, cells, cell_aux), lines, distant) = std::thread::scope(|s| {
+            let heights = s.spawn(|| {
+                let hm: Vec<f32> = (0..n * n).map(|i| height_m(t, i)).collect();
+                let hb: Vec<u8> = hm.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let nor = bake_normals(&hm, n, 0, 0, n, n);
+                (hb, hm, nor)
+            });
             let cells = s.spawn(|| {
                 let c: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect();
-                (Growth::new(&c, n), c)
+                let aux = bake_cell_aux(&c, n, 0, 0, n, n);
+                (Growth::new(&c, n), c, aux)
             });
             let lines = s.spawn(|| crate::works::LineMap::whole(sim));
-            let distant = macro_mesh(sim);
+            let distant = macro_meshes(sim);
             let why = "地面の表";
             (heights.join().expect(why), cells.join().expect(why), lines.join().expect(why), distant)
         });
         let range = (0..tiles * tiles).map(|i| tile_range(t, i % tiles, i / tiles)).collect();
-        Self { heights, cells, growth, lines, faced, range, distant }
+        Self { heights, heights_m, normals, cells, cell_aux, growth, lines, faced, range, distant }
     }
 }
 
@@ -399,7 +515,8 @@ pub fn setup(
 ) {
     let t = &sim.world.terrain;
     let n = t.size;
-    let Prepared { heights, cells, growth, lines, faced, range, distant } = look;
+    let Prepared { heights, heights_m, normals, cells, cell_aux, growth, lines, faced, range, distant } = look;
+    let cells_cache = cells.clone();
     let g = &sim.world.geology;
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
@@ -440,6 +557,8 @@ pub fn setup(
         lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, lines)),
         tracks: images.add(data_image(n, n, TextureFormat::Rgba8Unorm, vec![0; n * n * 4])),
         moved: images.add(data_image(n, n, TextureFormat::R16Float, vec![0; n * n * 2])),
+        normals: images.add(linear_data_image(n, n, TextureFormat::Rg16Float, normals)),
+        cell_aux: images.add(linear_data_image(n, n, TextureFormat::Rg8Unorm, cell_aux)),
         mode: Mode::Height,
     };
     let mut mat = |mode: Mode| {
@@ -463,6 +582,8 @@ pub fn setup(
         tracks: ext.tracks.clone(),
         heights: ext.heights.clone(),
         cells: ext.cells.clone(),
+        normals: ext.normals.clone(),
+        cell_aux: ext.cell_aux.clone(),
         moved: ext.moved.clone(),
         holes: ext.holes.clone(),
         light: ext.light.clone(),
@@ -470,17 +591,18 @@ pub fn setup(
         tex_b: ext.tex_b.clone(),
         patch: meshes.add(patch_mesh()),
     };
-    commands.spawn((
-        Name::new("遠くの山"),
-        Mesh3d(meshes.add(distant)),
-        MeshMaterial3d(m.distant.clone()),
-        Transform::default(),
-        NotShadowCaster,
-    ));
+    for chunk in distant {
+        commands.spawn((
+            Name::new("遠くの山"),
+            Mesh3d(meshes.add(chunk)),
+            MeshMaterial3d(m.distant.clone()),
+            Transform::default(),
+            NotShadowCaster,
+        ));
+    }
     commands.insert_resource(m);
     commands.insert_resource(growth);
-    let sent = (0..n * n).map(|i| height_m(t, i)).collect();
-    commands.insert_resource(Patches { tiles: t.tiles(), range, faced, sent, ..default() });
+    commands.insert_resource(Patches { tiles: t.tiles(), size: n, range, faced, sent: heights_m, cells_cache, ..default() });
 }
 
 pub fn half(v: f32) -> u16 {
@@ -571,7 +693,8 @@ pub fn far_land(sim: &Sim) -> Vec<i32> {
 }
 
 /// 遊ぶ範囲の外の山。森の梢の高さまで持ち上げておく。
-fn macro_mesh(sim: &Sim) -> Mesh {
+/// カメラの背後や横をフラスタムカリングで落とせるよう、8×8区画に分けて作る。
+fn macro_meshes(sim: &Sim) -> Vec<Mesh> {
     let n = MACRO_N;
     let h = far_land(sim);
     let at = |x: i64, z: i64| {
@@ -602,48 +725,114 @@ fn macro_mesh(sim: &Sim) -> Mesh {
             col.push([forest, ((OUTER + 20.0 - d) / 50.0).clamp(0.0, 1.0), 0.0, 1.0]);
         }
     }
-    let mut idx = Vec::new();
-    for z in 0..n - 1 {
-        for x in 0..n - 1 {
-            let i = z * n + x;
-            let inside = |i: usize| {
-                let p: [f32; 3] = pos[i];
-                p[0] > 0.5 && p[0] < play - 0.5 && p[2] > 0.5 && p[2] < play - 0.5
-            };
-            let q = [i, i + 1, i + n, i + n + 1];
-            if q.iter().all(|i| inside(*i)) {
+    let inside = |i: usize| {
+        let p: [f32; 3] = pos[i];
+        p[0] > 0.5 && p[0] < play - 0.5 && p[2] > 0.5 && p[2] < play - 0.5
+    };
+    const DIV: usize = 8;
+    let step = (n - 1).div_ceil(DIV);
+    let mut out = Vec::with_capacity(DIV * DIV);
+    for cz in 0..DIV {
+        let z0 = cz * step;
+        let z1 = ((cz + 1) * step).min(n - 1);
+        if z0 >= z1 { continue; }
+        for cx in 0..DIV {
+            let x0 = cx * step;
+            let x1 = ((cx + 1) * step).min(n - 1);
+            if x0 >= x1 { continue; }
+            let cw = x1 - x0 + 1;
+            let ch = z1 - z0 + 1;
+            let mut cidx = Vec::new();
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let i = z * n + x;
+                    let q = [i, i + 1, i + n, i + n + 1];
+                    if q.iter().all(|k| inside(*k)) {
+                        continue;
+                    }
+                    let lx = (x - x0) as u32;
+                    let lz = (z - z0) as u32;
+                    let li = lz * cw as u32 + lx;
+                    let w = cw as u32;
+                    cidx.extend([li, li + w, li + w + 1, li, li + w + 1, li + 1]);
+                }
+            }
+            if cidx.is_empty() {
                 continue;
             }
-            idx.extend([i, i + n, i + n + 1, i, i + n + 1, i + 1].map(|v| v as u32));
+            let mut cpos = Vec::with_capacity(cw * ch);
+            let mut cnor = Vec::with_capacity(cw * ch);
+            let mut ccol = Vec::with_capacity(cw * ch);
+            for z in z0..=z1 {
+                let row = z * n;
+                cpos.extend_from_slice(&pos[row + x0..=row + x1]);
+                cnor.extend_from_slice(&nor[row + x0..=row + x1]);
+                ccol.extend_from_slice(&col[row + x0..=row + x1]);
+            }
+            out.push(
+                Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, cpos)
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, cnor)
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, ccol)
+                    .with_inserted_indices(Indices::U32(cidx)),
+            );
         }
     }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-        .with_inserted_indices(Indices::U32(idx))
+    out
 }
 
 #[derive(Resource, Default)]
-struct Patches {
+pub struct Patches {
     tiles: usize,
+    size: usize,
     /// タイルごとの高さの範囲（m）
     range: Vec<[f32; 2]>,
-    shown: BTreeMap<(u8, u16, u16), (Entity, bool)>,
+    shown: BTreeMap<(u8, u16, u16), (Entity, bool, bool)>,
     holes: BTreeSet<[i16; 2]>,
     /// コンクリートを吹き付けたマス
     faced: Vec<bool>,
     /// 高さの範囲か穴が変わるたびに増える
     rev: u32,
+    /// 高さやセルが書き換わるたびに増える（下草の再ベイク検知用）
+    pub cell_rev: u32,
+    /// 直近で書き換わった 8m タイル（tx, tz）の集合
+    pub dirty_tiles: BTreeSet<(usize, usize)>,
     /// `range` を、区画の段ごと（1辺 16m、32m…）にまとめたもの。`rev` が変わったら作り直す
     wide: Vec<Vec<[f32; 2]>>,
     wide_rev: Option<u32>,
     /// GPU に送ってある地表の高さ（m）。次に送る高さとの差が、土の動きになる
     sent: Vec<f32>,
+    /// GPU に送ってあるセルの写し。変わったタイルの周囲だけ補助表を焼き直すために持つ
+    cells_cache: Vec<u8>,
     /// 直前のコマで土が動いたタイル。止まったら差を 0 に戻す
     moving: BTreeSet<usize>,
 }
 impl Patches {
+    pub fn dim(&self) -> i32 {
+        self.size as i32
+    }
+    pub fn cell_at(&self, c: IVec2) -> [u8; 4] {
+        let m = self.size as i32 - 1;
+        let x = c.x.clamp(0, m) as usize;
+        let z = c.y.clamp(0, m) as usize;
+        let i = (z * self.size + x) * 4;
+        [self.cells_cache[i], self.cells_cache[i + 1], self.cells_cache[i + 2], self.cells_cache[i + 3]]
+    }
+    pub fn height_at(&self, c: IVec2) -> f32 {
+        let m = self.size as i32 - 1;
+        let x = c.x.clamp(0, m) as usize;
+        let z = c.y.clamp(0, m) as usize;
+        self.sent[z * self.size + x]
+    }
+    pub fn height_lerp(&self, xz: Vec2) -> f32 {
+        let g = xz * 4.0;
+        let m = self.size as i32 - 2;
+        let i = g.floor().as_ivec2().clamp(IVec2::ZERO, IVec2::splat(m));
+        let f = g - g.floor();
+        let a = self.height_at(i) + (self.height_at(i + IVec2::X) - self.height_at(i)) * f.x;
+        let b = self.height_at(i + IVec2::Y) + (self.height_at(i + IVec2::ONE) - self.height_at(i + IVec2::Y)) * f.x;
+        a + (b - a) * f.y
+    }
     fn gather(&mut self) {
         if self.wide_rev.replace(self.rev) == Some(self.rev) {
             return;
@@ -709,17 +898,21 @@ fn upload_dirty(
         sim.world.terrain.dirty[k] = true;
     }
     if sim.world.terrain.dirty.iter().any(|d| *d) {
+        let size = sim.world.terrain.size;
+        let mut changed_tiles: Vec<(usize, usize)> = Vec::new();
         for tz in 0..tiles {
             for tx in 0..tiles {
                 let t = &mut sim.world.terrain;
                 if !std::mem::take(&mut t.dirty[tz * tiles + tx]) {
                     continue;
                 }
+                changed_tiles.push((tx, tz));
                 sim.dirty_tiles_for_voxels.push([tx as i16, tz as i16]);
                 let mut h = Vec::with_capacity(TILE * TILE * 4);
                 let mut c = Vec::with_capacity(TILE * TILE * 4);
                 let mut d = Vec::with_capacity(TILE * TILE * 2);
                 let mut moved = false;
+                let mut plant_dirty = swapped;
                 for z in 0..TILE {
                     for x in 0..TILE {
                         let i = (tz * TILE + z) * t.size + tx * TILE + x;
@@ -730,8 +923,19 @@ fn upload_dirty(
                         moved |= up != 0.0;
                         d.extend(half(up).to_le_bytes());
                         let faced = sprayed.cells.get(&(i as u32)).copied().or_else(|| patches.faced[i].then(|| sim.base.height(i)));
-                        c.extend(cell_bytes(t, i, faced));
+                        let cb = cell_bytes(t, i, faced);
+                        let old_cb = &patches.cells_cache[i * 4..i * 4 + 4];
+                        // 草・稲が生えうるマス（0,1,5,8,9）の前後どちらかが変化したときだけ草チャンクを再ベイクする
+                        let plant_kind = |k: u8| matches!(k, 0 | 1 | 5 | 8 | 9);
+                        if !plant_dirty && (plant_kind(old_cb[0]) || plant_kind(cb[0])) && (old_cb != cb || up.abs() > 0.005) {
+                            plant_dirty = true;
+                        }
+                        patches.cells_cache[i * 4..i * 4 + 4].copy_from_slice(&cb);
+                        c.extend(cb);
                     }
+                }
+                if plant_dirty {
+                    patches.dirty_tiles.insert((tx, tz));
                 }
                 growth.renew(tx, tz, &c);
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
@@ -747,6 +951,24 @@ fn upload_dirty(
                     patches.rev += 1;
                 }
             }
+        }
+        // 変わったタイルの周囲マージン込みで法線とセル補助表を部分更新する
+        if !changed_tiles.is_empty() {
+            patches.cell_rev = patches.cell_rev.wrapping_add(1);
+        }
+        for (tx, tz) in changed_tiles {
+            let nx0 = (tx * TILE).saturating_sub(1);
+            let nz0 = (tz * TILE).saturating_sub(1);
+            let nx1 = ((tx + 1) * TILE + 1).min(size);
+            let nz1 = ((tz + 1) * TILE + 1).min(size);
+            let (nw, nh) = (nx1 - nx0, nz1 - nz0);
+            up.push(&mats.normals, [nx0 as u32, nz0 as u32, 0], [nw as u32, nh as u32, 1], nw as u32 * 4, bake_normals(&patches.sent, size, nx0, nz0, nw, nh));
+            let ax0 = (tx * TILE).saturating_sub(2);
+            let az0 = (tz * TILE).saturating_sub(2);
+            let ax1 = ((tx + 1) * TILE + 2).min(size);
+            let az1 = ((tz + 1) * TILE + 2).min(size);
+            let (aw, ah) = (ax1 - ax0, az1 - az0);
+            up.push(&mats.cell_aux, [ax0 as u32, az0 as u32, 0], [aw as u32, ah as u32, 1], aw as u32 * 2, bake_cell_aux(&patches.cells_cache, size, ax0, az0, aw, ah));
         }
     }
     for k in still.difference(&patches.moving) {
@@ -779,7 +1001,7 @@ fn select_patches(
     let p = &mut *p;
     p.gather();
     let top = (p.tiles as f32 * 8.0 / LOD0).log2() as u8;
-    let mut want: BTreeMap<(u8, u16, u16), (bool, [f32; 2])> = BTreeMap::new();
+    let mut want: BTreeMap<(u8, u16, u16), (bool, bool, [f32; 2])> = BTreeMap::new();
     let mut stack = vec![(top, 0u16, 0u16)];
     while let Some((lod, x, z)) = stack.pop() {
         let size = LOD0 * (1 << lod) as f32;
@@ -797,21 +1019,21 @@ fn select_patches(
                 stack.push((lod - 1, x * 2 + (k & 1), z * 2 + (k >> 1)));
             }
         } else {
-            want.insert((lod, x, z), (holed, r));
+            want.insert((lod, x, z), (holed, d > 440.0, r));
         }
     }
-    p.shown.retain(|k, (e, h)| {
-        let keep = want.get(k).is_some_and(|w| w.0 == *h);
+    p.shown.retain(|k, (e, h, no_sh)| {
+        let keep = want.get(k).is_some_and(|w| w.0 == *h && w.1 == *no_sh);
         if !keep {
             commands.entity(*e).despawn();
         }
         keep
     });
-    for (k, (holed, r)) in want {
+    for (k, (holed, no_sh, r)) in want {
         let size = LOD0 * (1 << k.0) as f32;
         let aabb = Aabb::from_min_max(Vec3::new(0.0, r[0] - size * 0.05, 0.0), Vec3::new(1.0, r[1], 1.0));
         match p.shown.get(&k) {
-            Some((e, _)) => {
+            Some((e, _, _)) => {
                 if let Ok(mut b) = boxes.get_mut(*e)
                     && (b.center != aabb.center || b.half_extents != aabb.half_extents)
                 {
@@ -819,17 +1041,19 @@ fn select_patches(
                 }
             }
             None => {
-                let e = commands
-                    .spawn((
-                        Mesh3d(mats.patch.clone()),
-                        MeshMaterial3d(if holed { mats.holed.clone() } else { mats.height.clone() }),
-                        Transform::from_xyz(k.1 as f32 * size, 0.0, k.2 as f32 * size)
-                            .with_scale(Vec3::new(size, 1.0, size)),
-                        aabb,
-                        NoAutoAabb,
-                    ))
-                    .id();
-                p.shown.insert(k, (e, holed));
+                let mut ec = commands.spawn((
+                    Mesh3d(mats.patch.clone()),
+                    MeshMaterial3d(if holed { mats.holed.clone() } else { mats.height.clone() }),
+                    Transform::from_xyz(k.1 as f32 * size, 0.0, k.2 as f32 * size)
+                        .with_scale(Vec3::new(size, 1.0, size)),
+                    aabb,
+                    NoAutoAabb,
+                ));
+                if no_sh {
+                    ec.insert(NotShadowCaster);
+                }
+                let e = ec.id();
+                p.shown.insert(k, (e, holed, no_sh));
             }
         }
     }

@@ -144,6 +144,26 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
     o.n = normalize((m * vec4(nor, 0.0)).xyz);
     o.tint = saturate(hash21(m[3].xz * 1.37) + (color.b - 0.5) * 0.2);
     o.show = 1.0;
+    // 事前ベイク済みの下草（bit 11 = 2048）：cells/heights/fbm2 の計算を完全に省き、距離フェードだけを行う
+    if ((code & 2048u) != 0u) {
+        let pack = u32(uv1.y + 0.5);
+        o.tint = f32((pack >> 16u) & 255u) / 255.0;
+        o.dry = f32((pack >> 8u) & 255u) / 255.0;
+        let r_fade = f32(pack & 255u) / 255.0;
+        let ring = (code >> 8u) & 3u;
+        var base = o.p;
+        if (!far_tree(code & 31u)) {
+            let side = vec4(8.0, 8.0, 16.0, 32.0)[ring];
+            let bpack = u32(color.a + 0.5);
+            let rx = f32((bpack >> 8u) & 255u) * (side / 255.0);
+            let rz = f32(bpack & 255u) * (side / 255.0);
+            let ry = f32((bpack >> 16u) & 255u) * 2.0;
+            base = vec3(m[3].x + rx, ry, m[3].z + rz);
+        }
+        o.show = reach(ring, (code & 1024u) != 0u, distance(view.lod_view_world_position, base), r_fade);
+        o.grow = 1.0;
+        return o;
+    }
     if (kind == 0u) { return o; }
     // 下草：株の根元が立つマスを調べ、生えない場所なら点につぶす
     let q = u32(uv1.y + 0.5);
@@ -248,14 +268,21 @@ fn vertex(vertex_in: Vertex) -> Vary {
     let nor = v.normal;
     var q = place(v.position, nor, v.uv_b, v.color, v.uv.x > 0.49, vertex_in.instance_index);
     var color = v.color;
-    let code = u32(v.uv_b.x + 0.5) & 31u;
+    let raw_code = u32(v.uv_b.x + 0.5);
+    let baked = (raw_code & 2048u) != 0u;
+    let code = raw_code & 31u;
     let tree = far_tree(code);
+    // 距離範囲外の事前ベイク下草は1株の全頂点で同時にクリップ外へ送り、ラスタライズを完全に省く
+    if (baked && !tree && q.show <= 0.0) {
+        out.position = vec4(0.0, 0.0, 2.0, 1.0);
+        return out;
+    }
     if (tree) {
         // color は幅、高さ、木の向き。点はどれも木の根元にあるので、目を向いた板に広げる。草むらは、生え方に合わせて大きさを変える
         let grass = code >= 23u;
         var root = select(v.position, q.p, grass);
         var size = color.rg * select(1.0, q.grow, grass);
-        if (code == 23u) {
+        if (code == 23u && !baked) {
             // 草むらは、同じ並びのくり返しが見えないよう、世界の位置でずらす。よく茂る所とまばらな所を作り、壁には出さない
             let w = root.xz;
             let r = vec3(hash21(w * 5.7), hash21(w * 9.1 + 3.0), hash21(w * 2.3 + 8.0));

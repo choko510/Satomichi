@@ -9,8 +9,8 @@ use bevy::{
     camera::{primitives::Aabb, visibility::VisibilityRange},
     gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode},
     light::NotShadowCaster,
-    mesh::{Indices, PrimitiveTopology},
-    pbr::{ExtendedMaterial, MaterialExtension},
+    mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey},
     prelude::*,
     render::render_resource::*,
     shader::ShaderRef,
@@ -78,6 +78,24 @@ impl PropExt {
 impl MaterialExtension for PropExt {
     fn fragment_shader() -> ShaderRef {
         "shaders/prop.wesl".into()
+    }
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        d: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        // 不透明プロップは深さプリパスで深度を書き終えているので、メインパスでの深度書き込みを省く
+        let prepass = d.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into());
+        if !prepass
+            && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
+            && let Some(ds) = &mut d.depth_stencil
+            && ds.depth_write_enabled == Some(true)
+        {
+            ds.depth_compare = Some(CompareFunction::Equal);
+            ds.depth_write_enabled = Some(false);
+        }
+        Ok(())
     }
 }
 
@@ -304,6 +322,9 @@ fn load(
         RenderAssetUsages::RENDER_WORLD,
     ));
     let mut out = Models::default();
+    // 同じ見た目の素材は GLB ファイルをまたいで共有し、バインドグループ切替を減らす
+    type MatKey = ([u32; 4], u32, u32, bool, [u32; 4], [u32; 4]);
+    let mut shared: BTreeMap<MatKey, Handle<PropMat>> = BTreeMap::new();
     for (f, file) in files.0.iter().zip(FILES) {
         let g = gltfs.get(f).expect("モデル");
         let machine = matches!(file, "digger" | "shovel" | "dozer" | "paver" | "track_shoe" | "lift" | "roller");
@@ -325,28 +346,40 @@ fn load(
                 let work = matches!(file, "props" | "works" | "site" | "slope");
                 // 石積みの石は、どれも同じ石の色にそろえる。苔はシェーダーが、つながった広がりで付ける
                 let color = if short == "moss" { Color::linear_rgb(0.27, 0.26, 0.22) } else if short == "ivory" { Color::srgb_u8(196, 188, 166) } else { m.base_color };
-                let mat = PropMat {
-                    base: StandardMaterial {
-                        base_color: color,
-                        perceptual_roughness: m.perceptual_roughness,
-                        metallic: m.metallic,
-                        alpha_mode: if glass { AlphaMode::Blend } else { AlphaMode::Opaque },
-                        cull_mode: if glass { None } else { Some(Face::Back) },
-                        ..default()
-                    },
-                    extension: PropExt {
-                        params: PropParams {
-                            kind: Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 0.55 } else if work { 0.6 } else { 0.35 }, 0.0),
-                            base: color.to_linear().to_vec4(),
-                            skin: skin_in(file, short),
-                        },
-                        light: ground.light.clone(),
-                        info: info.clone(),
-                        tex_a: ground.tex_a.clone(),
-                        tex_b: ground.tex_b.clone(),
-                    },
-                };
-                (&**n, mats.add(mat))
+                let base_v = color.to_linear().to_vec4();
+                let kind_v = Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 0.55 } else if work { 0.6 } else { 0.35 }, 0.0);
+                let skin_v = skin_in(file, short);
+                let key: MatKey = (
+                    base_v.to_array().map(f32::to_bits),
+                    m.perceptual_roughness.to_bits(),
+                    m.metallic.to_bits(),
+                    glass,
+                    kind_v.to_array().map(f32::to_bits),
+                    skin_v.to_array().map(f32::to_bits),
+                );
+                let handle = shared
+                    .entry(key)
+                    .or_insert_with(|| {
+                        mats.add(PropMat {
+                            base: StandardMaterial {
+                                base_color: color,
+                                perceptual_roughness: m.perceptual_roughness,
+                                metallic: m.metallic,
+                                alpha_mode: if glass { AlphaMode::Blend } else { AlphaMode::Opaque },
+                                cull_mode: if glass { None } else { Some(Face::Back) },
+                                ..default()
+                            },
+                            extension: PropExt {
+                                params: PropParams { kind: kind_v, base: base_v, skin: skin_v },
+                                light: ground.light.clone(),
+                                info: info.clone(),
+                                tex_a: ground.tex_a.clone(),
+                                tex_b: ground.tex_b.clone(),
+                            },
+                        })
+                    })
+                    .clone();
+                (&**n, handle)
             })
             .collect();
         let name_of = |h: &Handle<GltfMaterial>| g.named_materials.iter().find(|(_, v)| *v == h).map(|(n, _)| &**n);
