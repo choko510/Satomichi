@@ -72,7 +72,7 @@ fn open(mut commands: Commands, local: Res<Local>, ui: Res<Ui>, fonts: Option<Re
             Pickable::IGNORE,
         ))
         .with_children(|p| {
-            p.spawn((Hovered::default(), Tray, Node { flex_direction: FlexDirection::Column, padding: UiRect::axes(px(18), px(10)), row_gap: px(6), ..default() }, BackgroundColor(INK.with_alpha(0.88)))).with_children(|q| {
+            p.spawn((Hovered::default(), Tray, Node { flex_direction: FlexDirection::Column, padding: UiRect::axes(px(18), px(10)), row_gap: px(6), ..default() }, BackgroundColor(INK.with_alpha(0.95)))).with_children(|q| {
                 q.spawn(Node { align_items: AlignItems::Baseline, column_gap: px(4), ..default() }).with_children(|r| {
                     r.spawn((Say::Name, text(&f.bold, 22.0, PAPER, ""), Node { margin: UiRect::right(px(14)), ..default() }));
                     r.spawn((Say::State, text(&f.body, 17.0, DIM, "")));
@@ -88,7 +88,7 @@ fn open(mut commands: Commands, local: Res<Local>, ui: Res<Ui>, fonts: Option<Re
                     word(r, Do::Turn, 0.0, "90度回す");
                     word(r, Do::Undo, 0.0, "取り消す");
                 });
-                q.spawn(Node { flex_wrap: FlexWrap::Wrap, width: px(16.0 * 72.0), row_gap: px(2), ..default() }).with_children(|r| {
+                q.spawn(Node { flex_wrap: FlexWrap::Wrap, width: px(16.0 * 72.0 + 6.0), row_gap: px(2), ..default() }).with_children(|r| {
                     for k in 0..CHOICES {
                         let at = Vec2::new((k % COLS) as f32, (k / COLS) as f32) * CELL;
                         r.spawn((

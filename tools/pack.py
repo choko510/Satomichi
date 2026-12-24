@@ -20,6 +20,8 @@ subprocess.run(["cargo", "build", "--profile", "dist", "-p", "game", "--target-d
 
 version = re.search(r"const VERSION: u32 = (\d+)", (root / "crates/game/src/textures.rs").read_text("utf-8"))[1]
 baked = [f"{s}_{k}_v{version}.bc7" for s in ("ground", "foliage", "scan") for k in (0, 1)]
+# 模型ごとに焼いた絵。名前には、元の絵の大きさ（バイト数）が入る
+baked += [f"{j.stem}_{j.stat().st_size}_v{version}.bc7" for j in sorted((root / "assets/models").glob("atlas_*.jpg"))]
 for b in baked:
     if not (root / "assets/baked" / b).exists():
         sys.exit(f"{b} がありません。先にゲームを1回起動して、素材を作ってください")
@@ -33,7 +35,7 @@ if out.exists():
 shutil.copy2(root / "target/pack/dist/game.exe", out)
 if dlss:
     shutil.copy2(sdk / "lib/Windows_x86_64/rel/nvngx_dlss.dll", out)
-for d in ("models", "shaders", "fonts"):
+for d in ("models", "shaders", "fonts", "ui"):
     shutil.copytree(root / "assets" / d, out / "assets" / d)
 shutil.copy2(root / "assets/LICENSES.md", out / "assets")
 for b in baked:
