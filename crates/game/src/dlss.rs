@@ -99,8 +99,17 @@ pub struct Dlss {
 impl Dlss {
     pub fn new(kit: &Kit, device: &RenderDevice, size: [UVec2; 2], model: u8) -> Result<Self, String> {
         let sdk = kit.sdk.as_ref().ok_or("DLSS が用意できていません")?;
-        // 同じ細かさなら輪郭をならすだけ。それ以外は、画質優先の設定のまま、描く大きさだけをこちらで決める
-        let mode = if size[0] == size[1] { DlssPerfQualityMode::Dlaa } else { DlssPerfQualityMode::Quality };
+        // 描く大きさの比率に最も近いモードを選ぶ（速さ優先の 0.5 倍などでも最適な内部設定になる）
+        let ratio = size[0].x as f32 / size[1].x.max(1) as f32;
+        let mode = if size[0] == size[1] {
+            DlssPerfQualityMode::Dlaa
+        } else if ratio >= 0.62 {
+            DlssPerfQualityMode::Quality
+        } else if ratio >= 0.54 {
+            DlssPerfQualityMode::Balanced
+        } else {
+            DlssPerfQualityMode::Performance
+        };
         let flags = DlssFeatureFlags::LowResolutionMotionVectors | DlssFeatureFlags::InvertedDepth | DlssFeatureFlags::HighDynamicRange | DlssFeatureFlags::AutoExposure;
         let (name, preset) = MODELS[model as usize % MODELS.len()];
         sdk.0.lock().unwrap_or_else(|e| e.into_inner()).set_render_preset(preset);

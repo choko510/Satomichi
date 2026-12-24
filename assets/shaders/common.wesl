@@ -71,6 +71,7 @@ fn cave_light(vol: texture_3d<f32>, samp: sampler, p: vec3<f32>, n: vec3<f32>, o
     let uvw = (p + n * origin.w - origin.xyz) / size.xyz;
     let edge = min(min(uvw, 1.0 - uvw), vec3(0.5));
     let inside = smoothstep(0.0, 0.04, min(edge.x, min(edge.y, edge.z)));
+    if (inside <= 0.0) { return vec4(0.0, 0.0, 0.0, outside); }
     let v = textureSampleLevel(vol, samp, uvw, 0.0);
     return mix(vec4(0.0, 0.0, 0.0, outside), v, inside);
 }

@@ -33,8 +33,8 @@ fn sharpen(p: vec2<i32>) -> vec3<f32> {
 }
 
 // Bevy のにじみは「元の絵 ×(1 − 強さ)＋ ぼかした絵 × 強さ」。ぼかした絵の分だけを取り出す
-fn blur(uv: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(lit, samp, uv, 0.0).rgb - textureSampleLevel(keep, samp, uv, 0.0).rgb * (1.0 - look.x);
+fn blur_from(uv: vec2<f32>, k: vec3<f32>) -> vec3<f32> {
+    return textureSampleLevel(lit, samp, uv, 0.0).rgb - k * (1.0 - look.x);
 }
 
 @fragment
@@ -43,20 +43,23 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
     if (look.y > 0.0) { c = sharpen(p); } else { c = textureLoad(full, clamp(p, vec2(0), vec2<i32>(textureDimensions(full)) - 1), 0).rgb; }
     let soft = textureSampleLevel(keep, samp, in.uv, 0.0).rgb;
-    var glow = blur(in.uv);
+    var glow = blur_from(in.uv, soft);
     // 電球のように明るすぎる所では、16bit 小数の刻みが粗く、引き算の答えがずれて、縁に点が出る。
     // 明るさだけを使って、色合いは元の絵からとる。まわりの8点の平均（刻みの細かい、暗い所ほど重い）を下回らせない
     let hot = smoothstep(4.0, 20.0, max(soft.r, max(soft.g, soft.b)));
     if (hot > 0.0) {
         const LUMA = vec3(0.2126, 0.7152, 0.0722);
+        const DIRS = array<vec2<f32>, 8>(
+            vec2(1.0, 0.0), vec2(0.70710678, 0.70710678), vec2(0.0, 1.0), vec2(-0.70710678, 0.70710678),
+            vec2(-1.0, 0.0), vec2(-0.70710678, -0.70710678), vec2(0.0, -1.0), vec2(0.70710678, -0.70710678),
+        );
         let d = 3.0 / vec2<f32>(textureDimensions(keep));
         var sum = vec4(0.0);
         for (var i = 0; i < 8; i++) {
-            let a = f32(i) * 0.7853982;
-            let uv = in.uv + vec2(cos(a), sin(a)) * d;
+            let uv = in.uv + DIRS[i] * d;
             let k = textureSampleLevel(keep, samp, uv, 0.0).rgb;
             let w = 1.0 / (0.1 + dot(k, k));
-            sum += vec4(blur(uv) * w, w);
+            sum += vec4(blur_from(uv, k) * w, w);
         }
         let y = max(dot(glow, LUMA), dot(sum.rgb / sum.w, LUMA));
         glow = mix(glow, soft / max(dot(soft, LUMA), 1e-4) * y, hot);

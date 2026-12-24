@@ -93,7 +93,7 @@ impl Plugin for ScreenPlugin {
 }
 
 fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
-    commands.spawn((Camera2d, ScreenCamera, IsDefaultUiCamera, Msaa::Off, LAYER, ContrastAdaptiveSharpening::default()));
+    commands.spawn((Camera2d, ScreenCamera, IsDefaultUiCamera, Msaa::Off, LAYER));
     commands.spawn((Canvas, Mesh2d(meshes.add(Rectangle::default())), Transform::default(), LAYER));
 }
 
@@ -108,7 +108,7 @@ fn fit(
     mut mats: ResMut<Assets<Upscale>>,
     mut shows: ResMut<Assets<Present>>,
     mut cams: Query<(Entity, &mut VolumetricFog, &mut ScreenSpaceAmbientOcclusion), With<MainCamera>>,
-    mut sharp: Query<&mut ContrastAdaptiveSharpening, With<ScreenCamera>>,
+    screen_cams: Query<Entity, With<ScreenCamera>>,
     mut canvas: Query<(Entity, &mut Transform), With<Canvas>>,
     mut last: Local<(UVec2, UVec2, u8, f32, Way, u8)>,
 ) {
@@ -174,10 +174,14 @@ fn fit(
         fog.step_count = g.fog;
         ao.quality_level = g.ao;
     }
-    for mut c in &mut sharp {
-        // FSR は present.wesl で締める
-        c.enabled = s < 0.99 && pair.is_none();
-        c.sharpening_strength = 0.45;
+    let use_cas = s < 0.99 && pair.is_none();
+    for e in &screen_cams {
+        // FSR は present.wesl で締め、DLSS は自分で締めるため、使わないときは CAS コンポーネントを外して余計なポストパスを省く
+        if use_cas {
+            commands.entity(e).insert(ContrastAdaptiveSharpening { enabled: true, sharpening_strength: 0.45, ..default() });
+        } else {
+            commands.entity(e).remove::<ContrastAdaptiveSharpening>();
+        }
     }
     for (e, mut t) in &mut canvas {
         t.scale = Vec3::new(w.width(), w.height(), 1.0);

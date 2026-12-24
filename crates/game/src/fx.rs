@@ -82,6 +82,8 @@ pub struct Fx {
     rng: u32,
     owed: f32,
     load: Vec<Entity>,
+    /// ベルトのずりの距離別メッシュ：(メッシュ, 使い始める距離m) の昇順（先頭は元の形 from=0）
+    pile_lods: Vec<Vec<(Handle<Mesh>, f32)>>,
     mats: [Handle<crate::props::PropMat>; 5],
 }
 
@@ -146,7 +148,7 @@ fn setup(
     let shapes: Vec<_> = (0..4).map(|k| crate::stones::rock(k + 40, 3, 0.12)).collect();
     let small: Vec<_> = (0..4).map(|k| crate::stones::rock(k + 60, 1, 0.12)).collect();
     let chunks: Vec<_> = shapes.iter().map(|r| { let mut h = crate::stones::Heap::default(); h.add(r, Transform::from_scale(Vec3::splat(1.1)), f32::MIN); meshes.add(h.mesh()) }).collect();
-    let piles: Vec<_> = (0..4).map(|k: i32| {
+    let pile_lods: Vec<Vec<(Handle<Mesh>, f32)>> = (0..4).map(|k: i32| {
         let mut h = crate::stones::Heap::default();
         let u = |i: i32, c: i32| crate::foliage::rnd(k * 97 + i, c, 611);
         // 細かいずりの盛り上がり。その上に石が埋まっている
@@ -160,14 +162,21 @@ fn setup(
             let t = Transform::from_translation(at).with_rotation(Quat::from_euler(EulerRot::YXZ, u(i, 6) * 6.3, u(i, 7) * 6.3, u(i, 8) * 6.3)).with_scale(Vec3::splat(size));
             h.add(if i < 6 { &shapes[(u(i, 9) * 3.99) as usize] } else { &small[(u(i, 9) * 3.99) as usize] }, t, f32::MIN);
         }
-        meshes.add(h.mesh())
+        let base = h.mesh();
+        let light = crate::lod::lighter(&base);
+        let mut list = vec![(meshes.add(base), 0.0)];
+        // ずりの塊は最大 0.27 倍の縮尺で置く。安全のため 0.35 倍の距離から軽い形へ切り替える（誤差 0.4 画素未満）
+        for (m, from) in light {
+            list.push((meshes.add(m), from * 0.35));
+        }
+        list
     }).collect();
     let rock = ROCK.map(|c| models.made(Color::linear_rgb(c[0], c[1], c[2]), 0.0, 0.92, "rock", &mut props));
     let one = |c: &mut Commands, m: &Handle<Mesh>| {
         c.spawn((Mesh3d(m.clone()), MeshMaterial3d(rock[0].clone()), Transform::from_scale(Vec3::ZERO), Visibility::Hidden)).id()
     };
     let entities = (0..BITS).map(|k| one(&mut commands, &chunks[k % 4])).collect();
-    let load = (0..LOAD).map(|k| one(&mut commands, &piles[k % 4])).collect();
+    let load = (0..LOAD).map(|k| one(&mut commands, &pile_lods[k % 4][0].0)).collect();
     let mesh = meshes.add(empty());
     commands.spawn((
         Name::new("粉じん"),
@@ -188,6 +197,7 @@ fn setup(
         rng: 0x9e37_79b9,
         owed: 0.0,
         load,
+        pile_lods,
         mats: rock,
     });
 }
@@ -427,7 +437,7 @@ fn belt_load(
     mut fx: ResMut<Fx>,
     belt: Res<Belt>,
     cams: Query<&Transform, (With<MainCamera>, Without<Mesh3d>)>,
-    mut at: Query<(&mut Transform, &mut Visibility, &mut MeshMaterial3d<crate::props::PropMat>), With<Mesh3d>>,
+    mut at: Query<(&mut Transform, &mut Visibility, &mut MeshMaterial3d<crate::props::PropMat>, &mut Mesh3d)>,
 ) {
     let fx = &mut *fx;
     let Some(eye) = cams.iter().next().map(|c| c.translation) else { return };
@@ -435,7 +445,7 @@ fn belt_load(
     let near = belt.nearest(eye);
     let from = ((near - LOAD as f32 * gap / 2.0) / gap).floor() * gap;
     for (k, e) in fx.load.iter().enumerate() {
-        let Ok((mut t, mut v, mut mat)) = at.get_mut(*e) else { continue };
+        let Ok((mut t, mut v, mut mat, mut mesh)) = at.get_mut(*e) else { continue };
         let s = from + k as f32 * gap + belt.travel() % gap;
         let id = ((s - belt.travel()) / gap).round() as i32;
         let h = (id.wrapping_mul(0x2545_F491) ^ 0x5bd1_e995) as u32;
@@ -446,6 +456,12 @@ fn belt_load(
                 *t = Transform::from_translation(p + side * (u(5) - 0.5) * 0.2 + Vec3::Y * 0.01)
                     .with_rotation(Quat::from_rotation_y(u(7) * std::f32::consts::TAU))
                     .with_scale(Vec3::splat((0.2 + u(9) * 0.07) * belt.moving()));
+                let d = p.distance(eye);
+                let lods = &fx.pile_lods[k % fx.pile_lods.len()];
+                let want = &lods.iter().rev().find(|(_, min_d)| d >= *min_d).unwrap_or(&lods[0]).0;
+                if mesh.0 != *want {
+                    mesh.0 = want.clone();
+                }
                 let m = &fx.mats[h as usize % 4];
                 if mat.0 != *m {
                     mat.0 = m.clone();

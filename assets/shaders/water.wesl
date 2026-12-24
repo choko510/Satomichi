@@ -146,13 +146,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let jit = fract(52.9829189 * fract(dot(grain, vec2(0.06711056, 0.00583715))));
 
     // 川底の盛り上がりや浅瀬では、水面が荒れて白く泡立つ
-    let ahead = ground(p.xz + dir * 0.9) - ground(p.xz - dir * 0.9);
-    let shallow = 1.0 - smoothstep(0.08, 0.5, depth);
-    // 石や岸のきわ：水面のすぐ下に、画面に見えている物がある
     let uv0 = (in.position.xy - view.viewport.xy) / view.viewport.zw;
-    let seen = position_ndc_to_world(vec3(uv_to_ndc(uv0), max(deep_at(uv0), 1e-6)));
-    let brim = 1.0 - smoothstep(0.0, 0.3, p.y - seen.y);
-    let upset = select(saturate(smoothstep(0.05, 0.4, abs(ahead)) * 0.7 + shallow * 0.12 + brim * 0.42) * speed, in.color.a * 2.0, canal);
+    var upset = 0.0;
+    if (canal) {
+        upset = in.color.a * 2.0;
+    } else if (speed > 0.0) {
+        let ahead = ground(p.xz + dir * 0.9) - ground(p.xz - dir * 0.9);
+        let shallow = 1.0 - smoothstep(0.08, 0.5, depth);
+        // 石や岸のきわ：水面のすぐ下に、画面に見えている物がある
+        let seen = position_ndc_to_world(vec3(uv_to_ndc(uv0), max(deep_at(uv0), 1e-6)));
+        let brim = 1.0 - smoothstep(0.0, 0.3, p.y - seen.y);
+        upset = saturate(smoothstep(0.05, 0.4, abs(ahead)) * 0.7 + shallow * 0.12 + brim * 0.42) * speed;
+    }
 
     // 傾きは流れの座標で求め、あとで世界の向きに直す
     let fine = 1.0 - smoothstep(18.0, 70.0, dist);
@@ -208,9 +213,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var body = mix(vec3(0.05, 0.036, 0.018), vec3(0.011, 0.026, 0.02), speed);
 
     // 泡：荒れた所で生まれ、流れに沿って細い筋になって消える
-    let streak = fbm2(vec2(q0.x * 0.55 - t * 1.1, q0.y * 2.3)) * 0.6 + upset * 0.62;
-    let lace = fbm2(vec2(q0.x * 3.3 - t * 2.3, q0.y * 5.6)) * 0.55 + vnoise2(vec2(q0.x * 12.0 - t * 5.5, q0.y * 17.0)) * 0.45;
-    var foam = speed * smoothstep(0.58, 0.95, streak) * smoothstep(0.34, 0.7, lace + upset * 0.12) * smoothstep(0.01, 0.06, depth);
+    var foam = 0.0;
     if (fall) {
         // 落ちるほど空気を巻き込んで白くなる
         foam = smoothstep(0.42, 0.8, strands + upset * 0.26) * mix(0.12, 0.8, upset);
@@ -220,13 +223,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let cover = saturate(upset * 1.02 + (fbm2(spin(q * vec2(1.6, 5.2), 0.35)) - 0.5) * mix(0.35, 1.5, upset) - 0.1);
         if (cover > 0.02) {
             let blur = smoothstep(3.0, 14.0, dist);
-            let cells = froth(q * vec2(27.0, 37.0)) * 0.55 + froth(spin(q * 83.0, 0.7)) * 0.45;
-            foam = mix(smoothstep(1.0 - cover, 1.4 - cover * 0.75, cells + 0.1), cover * cover * 0.7, blur) * 0.8;
+            if (blur < 1.0) {
+                let cells = froth(q * vec2(27.0, 37.0)) * 0.55 + froth(spin(q * 83.0, 0.7)) * 0.45;
+                foam = mix(smoothstep(1.0 - cover, 1.4 - cover * 0.75, cells + 0.1), cover * cover * 0.7, blur) * 0.8;
+            } else {
+                foam = cover * cover * 0.56;
+            }
         }
         // 水面に浮いた、小さな気泡
-        let s = floor(q * 34.0);
-        let one = q * 34.0 - s - vec2(hash21(s + 3.5), hash21(s + 9.5)) * 0.6 - 0.2;
-        foam = max(foam, step(hash21(s + 71.5), 0.05 * smoothstep(0.45, 0.65, fbm2(spin(q * vec2(0.5, 3.0), 0.3)))) * smoothstep(0.2, 0.12, length(one)) * 0.45 * smoothstep(9.0, 3.0, dist));
+        if (dist < 9.0) {
+            let s = floor(q * 34.0);
+            let one = q * 34.0 - s - vec2(hash21(s + 3.5), hash21(s + 9.5)) * 0.6 - 0.2;
+            foam = max(foam, step(hash21(s + 71.5), 0.05 * smoothstep(0.45, 0.65, fbm2(spin(q * vec2(0.5, 3.0), 0.3)))) * smoothstep(0.2, 0.12, length(one)) * 0.45 * smoothstep(9.0, 3.0, dist));
+        }
+    } else if (speed > 0.0) {
+        let streak = fbm2(vec2(q0.x * 0.55 - t * 1.1, q0.y * 2.3)) * 0.6 + upset * 0.62;
+        if (streak > 0.58) {
+            let lace = fbm2(vec2(q0.x * 3.3 - t * 2.3, q0.y * 5.6)) * 0.55 + vnoise2(vec2(q0.x * 12.0 - t * 5.5, q0.y * 17.0)) * 0.45;
+            foam = speed * smoothstep(0.58, 0.95, streak) * smoothstep(0.34, 0.7, lace + upset * 0.12) * smoothstep(0.01, 0.06, depth);
+        }
     }
 
     body = mix(body, vec3(0.15, 0.18, 0.155), milk * 0.75);
@@ -256,13 +271,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var q = p;
         for (var k = 1; k < 12; k++) {
             q += r * f32(k) * 1.7;
-            let canopy = select(0.0, 9.0, fbm2(q.xz * 0.03) > 0.42 && ground(q.xz) > p.y + 5.0);
-            open = min(open, saturate((q.y - ground(q.xz) - canopy) * 0.6 + 0.5));
+            let gh = ground(q.xz);
+            let canopy = select(0.0, 9.0, gh > p.y + 5.0 && fbm2(q.xz * 0.03) > 0.42);
+            open = min(open, saturate((q.y - gh - canopy) * 0.6 + 0.5));
+            if (open <= 0.0) { break; }
         }
-        open = min(open, smoothstep(0.1, 0.28, r.y + (fbm2(r.xz * 5.0) - 0.5) * 0.12));
-        let sky = sky_at(r);
-        let woods = sky_at(vec3(0.0, 1.0, 0.0)) * vec3(0.12, 0.17, 0.075) * mix(0.6, 1.4, fbm2(r.xz * 14.0));
-        back = mix(woods, sky, open);
+        if (open > 0.0) {
+            open = min(open, smoothstep(0.1, 0.28, r.y + (fbm2(r.xz * 5.0) - 0.5) * 0.12));
+        }
+        if (open >= 1.0) {
+            back = sky_at(r);
+        } else if (open <= 0.0) {
+            back = sky_at(vec3(0.0, 1.0, 0.0)) * vec3(0.12, 0.17, 0.075) * mix(0.6, 1.4, fbm2(r.xz * 14.0));
+        } else {
+            let sky = sky_at(r);
+            let woods = sky_at(vec3(0.0, 1.0, 0.0)) * vec3(0.12, 0.17, 0.075) * mix(0.6, 1.4, fbm2(r.xz * 14.0));
+            back = mix(woods, sky, open);
+        }
     }
     let shine = mix(back, m.rgb, m.w);
 
