@@ -440,7 +440,8 @@ fn built(
     time: Res<Time>,
 ) {
     let works = &mut *works;
-    if works.epoch != Some(sim.epoch) {
+    let swapped = works.epoch != Some(sim.epoch);
+    if swapped {
         works.epoch = Some(sim.epoch);
         works.rail_sig.clear();
         for m in works.made.drain(..) {
@@ -465,7 +466,7 @@ fn built(
         let blocks = f.blocks();
         let made = &mut works.made[k];
         // 読み込んだときの壁は、もう乾いている
-        let fresh = made.blocks.len() + 1 == f.blocks;
+        let fresh = !swapped && made.blocks.len() + 1 == f.blocks;
         while made.blocks.len() < f.blocks.min(blocks.len()) {
             let b = blocks[made.blocks.len()];
             let born = if fresh { time.elapsed_secs_wrapped() } else { -1.0 };
@@ -532,7 +533,7 @@ fn built(
         works.lined = hidden.clone();
         view.line_with(Arc::new(hidden));
     }
-    if open.len() != works.road.len() {
+    if open != works.road {
         works.road = open;
         works.rail_sig.clear();
     }

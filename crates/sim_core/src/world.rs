@@ -387,9 +387,10 @@ impl World {
                     }
                     self.terrain.meta[i] = pack(k, moisture_of(m), compaction_of(m), 255);
                     self.terrain.mark(x, z);
-                    loose += from_soil as i64;
-                    rock += from_rock as i64;
-                    self.clear_above(x, z, h);
+                    // 天井いっぱいまで積もっていた崩れた土は、もうほぐれている
+                    let again = self.clear_above(x, z, h);
+                    loose += from_soil as i64 + again;
+                    rock += (from_rock as i64 - again).max(0);
                     columns.push((x, z));
                 } else {
                     let mut hit = false;
@@ -406,7 +407,7 @@ impl World {
                             v
                         } else if self.exposed(x, y, z) {
                             let sf = self.voxels.get_surf(x, y, z);
-                            let r = if sf == surf::RUBBLE { soft } else { rates[self.geology.rock(x, y, z) as usize] };
+                            let r = if surf::is_rubble(sf) { soft } else { rates[self.geology.rock(x, y, z) as usize] };
                             v.max(c.min(16) - r)
                         } else {
                             c.min(C_CELL)
@@ -424,23 +425,12 @@ impl World {
         }
 
         for ([x, y, z], c) in voxel_changes {
-            let old = self.voxels.get(x, y, z) as i32;
-            let sf = self.voxels.get_surf(x, y, z);
-            let v = (air(c as i32) - air(old)) as i64;
-            if v > 0 {
-                if sf == surf::RUBBLE {
-                    let v = v.min(self.ledger.rubble);
-                    self.ledger.rubble -= v;
-                    loose += v;
-                } else {
-                    rock += v;
-                    fb.rock[self.geology.rock(x, y, z) as usize] += v;
-                }
+            let (r, a) = self.carve([x, y, z], c as i32);
+            rock += r;
+            loose += a;
+            if r > 0 {
+                fb.rock[self.geology.rock(x, y, z) as usize] += r;
             }
-            // 吹き付けの表面は、削られたら元の岩に戻る
-            let keep = if v == 0 || sf == surf::RUBBLE { sf } else { surf::RAW };
-            self.voxels.set(x, y, z, c, keep);
-            self.ceiling.touch(x, y, z);
         }
         fb.dug = rock + loose;
         let out = self.swell(rock) + loose;
@@ -457,6 +447,28 @@ impl World {
         }
     }
 
+    /// マスを距離 `c` まで空ける。出てきた岩と、崩れた土の量を返す。
+    pub(crate) fn carve(&mut self, [x, y, z]: [i32; 3], c: i32) -> (i64, i64) {
+        let (old, sf) = (self.voxels.get(x, y, z) as i32, self.voxels.get_surf(x, y, z));
+        let cut = (air(c) - air(old)) as i64;
+        // 崩れた土は岩の上に積もっているので、先に出てくる
+        let left = surf::rubble_in(c, sf);
+        let loose = (surf::rubble_in(old, sf) - left) as i64;
+        // 吹き付けの表面は、削られたら元の岩に戻る
+        let keep = if cut == 0 || left > 0 { sf } else { surf::RAW };
+        // 球の中心は i8 に収まらない。丸めずに直すと、あふれて岩に化ける
+        self.voxels.set(x, y, z, c.clamp(-127, 127) as i8, keep);
+        self.ceiling.touch(x, y, z);
+        (cut - loose, self.take_rubble(loose))
+    }
+
+    /// 坑内に積もった崩れた土の台帳から引く。前の版の保存では、マスの合計のほうが多いことがある。
+    fn take_rubble(&mut self, n: i64) -> i64 {
+        let n = n.min(self.ledger.rubble);
+        self.ledger.rubble -= n;
+        n
+    }
+
     /// 空間に面しているか。面していない岩は掘れない（表面から順に削れる）。
     fn exposed(&self, x: i32, y: i32, z: i32) -> bool {
         [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|(dx, dy, dz)| {
@@ -466,12 +478,19 @@ impl World {
     }
 
     /// 地表より上のボクセルを初期値へ戻す。後で土が積もっても空洞が残らない。
-    fn clear_above(&mut self, x: i32, z: i32, old_h: i32) {
-        let i = self.terrain.idx(x, z);
-        let h = self.terrain.height(i);
-        for y in h.div_euclid(CELL) + 1..=old_h.div_euclid(CELL) + 2 {
+    fn clear_above(&mut self, x: i32, z: i32, old_h: i32) -> i64 {
+        let h = self.terrain.height(self.terrain.idx(x, z));
+        self.erase(x, z, h.div_euclid(CELL) + 1..=old_h.div_euclid(CELL) + 2)
+    }
+
+    /// 1列のマスを初期値へ戻す。そこにあった崩れた土は台帳から引き、量を返す。
+    fn erase(&mut self, x: i32, z: i32, ys: std::ops::RangeInclusive<i32>) -> i64 {
+        let mut rubble = 0;
+        for y in ys {
+            rubble += surf::rubble_in(self.voxels.get(x, y, z) as i32, self.voxels.get_surf(x, y, z)) as i64;
             self.voxels.set(x, y, z, FAR, 0);
         }
+        self.take_rubble(rubble)
     }
 
     /// 掘ったマスの上の岩が薄くなったら、床まで落とす。
@@ -486,33 +505,22 @@ impl World {
         let roof = self.voxels.ceiling_above(x, y, z, 4).unwrap_or(h).min(h);
         // 残っていた薄い岩は、ほぐれて土になる
         let crust = (h - roof.max(floor)).max(0);
-        let rock = (crust - self.terrain.soil[i] as i32).max(0);
-        let add = self.swell(rock as i64);
         // 床に積もっていた崩れた土は、地表の土として数え直す。岩のまま残すと、次に掘ったときに、もう一度ほぐれて増える
         let mut rubble = 0;
         if floor < self.terrain.bedrock[i] {
             let top = floor.div_euclid(CELL) + 1;
-            for y in (top - 160..=top).rev() {
-                if self.voxels.get_surf(x, y, z) == surf::RUBBLE {
-                    rubble += CELL - air(self.voxels.get(x, y, z) as i32);
-                    self.voxels.set(x, y, z, FAR, 0);
-                } else if y < top {
-                    break;
-                }
-            }
-            rubble = rubble.min(self.ledger.rubble.clamp(0, i32::MAX as i64) as i32);
-            self.ledger.rubble -= rubble as i64;
-            self.terrain.bedrock[i] = floor - rubble;
+            let low = (top - 160..top).rev().find(|y| !surf::is_rubble(self.voxels.get_surf(x, *y, z))).unwrap_or(top - 161);
+            rubble = self.erase(x, z, low + 1..=top);
+            self.terrain.bedrock[i] = floor - rubble as i32;
         }
-        self.terrain.soil[i] += add as u32 + rubble as u32;
+        // 床から上は、積もった土と空になる。床と新しい地表の間にも、空洞を残さない
+        let hung = self.erase(x, z, floor.div_euclid(CELL) + 1..=h.div_euclid(CELL) + 2);
+        let rock = (crust as i64 - self.terrain.soil[i] as i64 - hung).max(0);
+        self.terrain.soil[i] += (self.swell(rock) + rubble + hung) as u32;
         let m = self.terrain.meta[i];
         self.terrain.meta[i] =
             pack(if self.terrain.soil[i] > 0 { Kind::Muck as u8 } else { kind_of(m) }, moisture_of(m), 0, 255);
         self.terrain.mark(x, z);
-        // 床から上は、積もった土と空になる。床と新しい地表の間にも、空洞を残さない
-        for y in floor.div_euclid(CELL) + 1..=h.div_euclid(CELL) + 2 {
-            self.voxels.set(x, y, z, FAR, 0);
-        }
         self.events.push(SimEvent::Opened { at: [x * G, h_to_g(floor), z * G] });
     }
 
@@ -785,19 +793,21 @@ impl World {
                 let (mut rock, mut again) = (0i64, 0i64);
                 let py = plane.div_euclid(CELL);
                 for yy in py - 3..=py + 3 {
-                    let c = self.voxels.get(x, yy, z) as i32;
+                    let (c, sf) = (self.voxels.get(x, yy, z) as i32, self.voxels.get_surf(x, yy, z));
                     let val = ((plane - yy * CELL) / (CELL / C_CELL)).clamp(-127, 127);
                     let new = if yy * CELL <= plane { c.max(val) } else { c.min(val) };
-                    let cut = (air(new) - air(c)).max(0) as i64;
-                    if self.voxels.get_surf(x, yy, z) == surf::RUBBLE {
-                        // 崩れた土は、もうほぐれている
-                        let cut = cut.min(self.ledger.rubble);
-                        self.ledger.rubble -= cut;
-                        again += cut;
-                    } else {
-                        rock += cut;
-                    }
-                    let sf = if (yy - py).abs() <= 1 { surf::ASPHALT } else { self.voxels.get_surf(x, yy, z) };
+                    let top = (yy - py).abs() <= 1;
+                    let (cut, had) = ((air(new) - air(c)) as i64, surf::rubble_in(c, sf) as i64);
+                    // 舗装に替わるマスと、路盤で埋めるマスの崩れた土は、先にどける。もうほぐれている
+                    let left = if top || cut < 0 { 0 } else { surf::rubble_in(new, sf) as i64 };
+                    let dug = if cut > 0 { had - surf::rubble_in(new, sf) as i64 } else { 0 };
+                    rock += cut.max(0) - dug;
+                    again += self.take_rubble(had - left);
+                    let sf = match sf {
+                        _ if top => surf::ASPHALT,
+                        s if left == 0 && surf::is_rubble(s) => surf::RAW,
+                        s => s,
+                    };
                     self.voxels.set(x, yy, z, new as i8, sf);
                 }
                 let out = self.swell(rock) + again;

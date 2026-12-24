@@ -23,6 +23,29 @@ pub mod surf {
     pub const RUBBLE: u8 = 2;
     /// 舗装した床
     pub const ASPHALT: u8 = 3;
+    /// ここから上は、一部が岩のマスに積もった崩れた土。足した数が、積もる前の空きの大きさ（32で1マス）
+    const MIXED: u8 = 4;
+
+    /// 距離 `c` のマスに崩れた土が積もったときの印。
+    pub const fn rubble(c: i32) -> u8 {
+        match super::gap(c) {
+            32 => RUBBLE,
+            k => MIXED + k as u8,
+        }
+    }
+    pub const fn is_rubble(s: u8) -> bool {
+        s == RUBBLE || s >= MIXED
+    }
+    /// 距離 `c`、印 `s` のマスに入っている崩れた土の量（体積単位）。
+    pub const fn rubble_in(c: i32, s: u8) -> i32 {
+        let room = match s {
+            RUBBLE => 32,
+            MIXED.. => s as i32 - MIXED as i32,
+            _ => return 0,
+        };
+        let n = super::CELL * room / 32 - super::air(c);
+        if n > 0 { n } else { 0 }
+    }
 }
 
 pub type Key = [i16; 3];
@@ -44,6 +67,8 @@ pub struct Voxels {
     pub blocks: BTreeMap<Key, Block>,
     /// 描画に送り直すブロック
     pub dirty: BTreeSet<Key>,
+    /// 中身が変わるたびに増える
+    pub rev: u64,
 }
 
 /// マスの座標 → ブロックの番号と、その中の位置。
@@ -54,18 +79,19 @@ pub fn split(x: i32, y: i32, z: i32) -> (Key, usize) {
     (k, ((ly * BLOCK + lz) * BLOCK + lx) as usize)
 }
 
-/// 距離 → 1マスのうち空間になっている高さ（体積単位）。±半マスで直線的に変わる。
+/// 距離 → 1マスのうち空間になっている高さ（32で1マス）。±半マスで直線的に変わる。
+#[inline]
+const fn gap(c: i32) -> i32 {
+    match 16 - c {
+        ..0 => 0,
+        33.. => 32,
+        k => k,
+    }
+}
+/// 距離 → 1マスのうち空間になっている高さ（体積単位）。
 #[inline]
 pub const fn air(c: i32) -> i32 {
-    let k = 16 - c;
-    let k = if k < 0 {
-        0
-    } else if k > 32 {
-        32
-    } else {
-        k
-    };
-    CELL * k / 32
+    CELL * gap(c) / 32
 }
 
 impl Voxels {
@@ -93,6 +119,7 @@ impl Voxels {
         }
         b.c[i] = c;
         b.surf[i] = surf;
+        self.rev += 1;
         self.touch(x, y, z);
     }
 

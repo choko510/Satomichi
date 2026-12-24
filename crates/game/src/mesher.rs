@@ -217,7 +217,7 @@ impl Field {
         let top = f32::from((self.top[ia] && self.top[ib]) || (axis == 1 && fa < 0.0 && self.top[ib]));
         m.pos.push(p.map(|v| v * 0.25));
         m.normal.push(n);
-        m.color.push([shot, is(surf::RUBBLE), is(surf::ASPHALT), top]);
+        m.color.push([shot, f32::from(surf::is_rubble(s.0)), is(surf::ASPHALT), top]);
         m.pos.len() as u32 - 1
     }
 }

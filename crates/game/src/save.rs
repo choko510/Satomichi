@@ -108,6 +108,9 @@ impl Everything<'_> {
         let n = u32::from_le_bytes(b.get(4..8).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
         let head = std::str::from_utf8(b.get(8..8 + n).ok_or_else(bad)?).map_err(|_| bad())?;
         let meta: Meta = ron::from_str(head).map_err(|e| e.to_string())?;
+        if meta.mission.now >= meta.mission.jobs.len() || meta.mission.jobs.iter().any(|j| j.place >= self.sim.feat.places.len()) {
+            return Err(bad());
+        }
         let world = World::load(&b[8 + n..], (*self.sim.base).clone())?;
         self.sim.swap(world);
         self.sim.trees.lay_old(&meta.fallen);
@@ -119,7 +122,8 @@ impl Everything<'_> {
         for j in &mut self.mission.jobs {
             j.cliff.plan = crate::cliff::plan(&self.sim, j.place);
         }
-        self.sky.hour = meta.hour;
+        // 開通のあとの、時刻が進む途中だったかもしれない
+        (self.sky.hour, self.sky.speed) = (meta.hour, 0.0);
         self.sky.mist = meta.mist;
         self.belt.path = meta.belt;
         *self.machines = crate::machines::park(&self.sim, self.mission.now);

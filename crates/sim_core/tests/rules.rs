@@ -382,6 +382,98 @@ fn 崩れた土は天井が抜けると地表の土になる() {
     assert_eq!(w.loose_total(), start + w.ledger.loosened - l.loosened, "総量");
 }
 
+/// もろい岩の坑道を掘り、本物の崩落で床に土を積もらせる。はじめの床の高さも返す。
+fn fallen() -> (World, std::collections::BTreeMap<(i32, i32), i32>) {
+    let mut w = cliff();
+    w.geology.layers.fill(geology::Rock::Fault as u8);
+    // 掘り終えるまでは崩さない
+    w.cfg.collapse = CollapseMode::Sandbox;
+    for t in 0..1600u32 {
+        let c = [m(23.0) + t as i32 / 4 * 30, m(11.6), m(30.0) + ((t as f32 * 0.3).sin() * 2600.0) as i32];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1300), power: 2500, sink: Sink::Conveyor })]);
+    }
+    let floor = (4 * 24..4 * 36)
+        .flat_map(|z| (4 * 25..4 * 36).map(move |x| (x, z)))
+        .filter_map(|(x, z)| Some(((x, z), w.voxels.floor_below(x, 4 * 11 + 2, z, 40)?)))
+        .collect();
+    w.cfg.collapse = CollapseMode::Standard;
+    let mut fell = 0;
+    while fell < 9 && w.tick < 4000 {
+        w.step(&[]);
+        fell += w.events.iter().filter(|e| matches!(e, SimEvent::Collapse { .. })).count();
+    }
+    assert!(fell >= 9, "崩落 {fell}回");
+    (w, floor)
+}
+
+/// 坑内に積もった崩れた土の量は、マスごとの量の合計といつも同じ。
+fn check_rubble(w: &World) {
+    let sum: i64 = w.voxels.blocks.values().flat_map(|b| b.c.iter().zip(&b.surf)).map(|(c, s)| voxel::surf::rubble_in(*c as i32, *s) as i64).sum();
+    assert_eq!(w.ledger.rubble, sum, "崩れた土の量");
+}
+
+/// 崩れた土の下の岩は、天井が抜けても、舗装しても、土に化けない。
+#[test]
+fn 崩れた土の下の岩は岩のまま() {
+    let (mut w, floor) = fallen();
+    let start = w.loose_total() - w.ledger.loosened - w.ledger.imported;
+    let t0 = w.tick;
+    let (mut n, mut worst) = (0, 0);
+    for t in t0..t0 + 2400 {
+        let c = [m(28.0), m(30.0) - (t - t0) as i32 * 9, m(30.0)];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1100), power: 4000, sink: Sink::Conveyor })]);
+        for e in &w.events {
+            let SimEvent::Opened { at } = e else { continue };
+            let (x, z) = (at[0] / G, at[2] / G);
+            let i = w.terrain.idx(x, z);
+            let Some(f) = floor.get(&(x, z)).filter(|_| w.terrain.soil[i] > 20_000) else { continue };
+            n += 1;
+            worst = worst.max((f - w.terrain.bedrock[i]).abs());
+        }
+        if n > 20 {
+            break;
+        }
+    }
+    assert!(n > 20, "抜けた列 {n}");
+    assert!(worst < 5_000, "もとの床との差 {worst}");
+    check_total(&w, start);
+}
+
+/// 掘る、崩れる、吹き付ける、舗装する、地表まで抜く。どの順でも、崩れた土の帳簿とマスの中身がずれない。
+#[test]
+fn 崩れた土の量がマスの合計と合う() {
+    let (mut w, _) = fallen();
+    let start = w.loose_total() - w.ledger.loosened - w.ledger.imported;
+    let t0 = w.tick;
+    check_rubble(&w);
+    assert!(w.ledger.rubble > M3, "崩れた土がある");
+    for t in t0..t0 + 3000 {
+        let k = (t - t0) as i32;
+        let a = k as f32 * 0.37;
+        let c = [m(25.0) + k % 700 * 15, m(11.0) + (a.sin() * 900.0) as i32, m(30.0) + (a.cos() * 2400.0) as i32];
+        let kind = match k / 100 % 5 {
+            0 | 3 => EditKind::Dig { shape: Shape::sphere(c, 700), power: 500, sink: Sink::Conveyor },
+            1 => EditKind::Shotcrete { at: c, radius: 2000 },
+            2 => {
+                let y = w.ground(c[0] / G, c[2] / G, 12 * METER);
+                EditKind::Pave { at: [c[0], h_to_g(y) + k % 7 * 60 - 200, c[2]], dir: [1024, 0], half: [900, 300], grade: 0 }
+            }
+            _ => EditKind::Dig { shape: Shape::sphere([c[0], m(30.0) - k * 7, c[2]], 1200), power: 4000, sink: Sink::Conveyor },
+        };
+        w.step(&[edit(t, 0, kind)]);
+        if k % 20 == 0 {
+            check_rubble(&w);
+            check_total(&w, start);
+        }
+    }
+    check_rubble(&w);
+    // 保存しても、マスごとの割合が残る
+    let mut b = World::load(&w.save(), cliff().terrain).unwrap();
+    b.geology.layers.fill(geology::Rock::Fault as u8);
+    check_rubble(&b);
+    assert_eq!(w.checksum(), b.checksum());
+}
+
 /// バケットの土は重機に付いている。別の人が乗り換えても、続きを下ろせる。
 #[test]
 fn バケットの土は乗り換えても残る() {
@@ -627,4 +719,31 @@ fn 合わない地形は使わない() {
         assert!(again.is_some(), "合わないデータを使った");
         assert_eq!(w.checksum() == a.checksum(), w.cfg.seed == a.cfg.seed);
     }
+}
+/// 低い坑道が崩れた土で天井までふさがり、それを地表から掘り抜いても、ずれない。
+#[test]
+fn ふさがった坑道を掘り抜いても土の量が合う() {
+    let mut w = cliff();
+    w.geology.layers.fill(geology::Rock::Fault as u8);
+    w.cfg.collapse = CollapseMode::Sandbox;
+    for t in 0..3000u32 {
+        let c = [m(23.0) + t as i32 / 8 * 30, m(11.0), m(30.0) + ((t as f32 * 0.2).sin() * 3500.0) as i32];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 700), power: 3500, sink: Sink::Conveyor })]);
+    }
+    w.cfg.collapse = CollapseMode::Standard;
+    for _ in 0..4000 {
+        w.step(&[]);
+    }
+    let start = w.loose_total() - w.ledger.loosened - w.ledger.imported;
+    let (t0, full) = (w.tick, w.ledger.rubble);
+    for t in t0..t0 + 9000 {
+        let k = (t - t0) as i32;
+        let c = [m(25.0) + k * 7 % m(9.0), m(30.0) - k * 5 / 2, m(30.0) + ((k as f32 * 0.37).cos() * 3400.0) as i32];
+        w.step(&[edit(t, 0, EditKind::Dig { shape: Shape::sphere(c, 1500), power: 4000, sink: Sink::Conveyor })]);
+        check_total(&w, start);
+        if k % 50 == 0 {
+            check_rubble(&w);
+        }
+    }
+    assert!(w.ledger.rubble < full * 2 / 3, "掘り抜いた：{full} → {}", w.ledger.rubble);
 }

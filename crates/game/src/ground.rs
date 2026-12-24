@@ -568,6 +568,9 @@ fn upload_dirty(
     if *epoch != sim.epoch {
         // 世界が入れ替わった。前の坑口の穴をふさぐ
         *epoch = sim.epoch;
+        if sprayed.epoch != sim.epoch {
+            *sprayed = Sprayed::new(sim.epoch);
+        }
         patches.holes.clear();
         patches.rev += 1;
         mask.0.clear();

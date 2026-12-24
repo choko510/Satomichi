@@ -153,17 +153,9 @@ impl World {
                     let v = shape.sdf(p, ay) / (G / C_CELL);
                     let c = self.voxels.get(x, y, z) as i32;
                     if v < c && v < 2 * C_CELL {
-                        let n = (air(v) - air(c)) as i64;
-                        if self.voxels.get_surf(x, y, z) == surf::RUBBLE {
-                            let n = n.min(self.ledger.rubble);
-                            self.ledger.rubble -= n;
-                            again += n;
-                        } else {
-                            rock += n;
-                        }
-                        // 球の中心は i8 に収まらない。丸めずに直すと、あふれて岩に化ける
-                        self.voxels.set(x, y, z, v.max(-127) as i8, surf::RAW);
-                        self.ceiling.touch(x, y, z);
+                        let (r, a) = self.carve([x, y, z], v);
+                        rock += r;
+                        again += a;
                     }
                 }
             }
@@ -215,8 +207,9 @@ impl World {
                     let n = (air(c) - air(v)) as i64;
                     self.ledger.rubble += n;
                     self.ledger.pending -= n;
-                    // もとから岩で埋まっていたマスは、岩のまま
-                    let sf = if n > 0 { surf::RUBBLE } else { self.voxels.get_surf(x, y, z) };
+                    // もとから岩で埋まっていたマスは、岩のまま。半分だけ岩のマスは、その割合を覚えておく
+                    let old = self.voxels.get_surf(x, y, z);
+                    let sf = if n == 0 || surf::is_rubble(old) { old } else { surf::rubble(c) };
                     self.voxels.set(x, y, z, v as i8, sf);
                     self.ceiling.touch(x, y, z);
                 }

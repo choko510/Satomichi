@@ -84,7 +84,7 @@ fn fit(
     mut cams: Query<(Entity, &mut VolumetricFog, &mut ScreenSpaceAmbientOcclusion), With<MainCamera>>,
     mut sharp: Query<&mut ContrastAdaptiveSharpening, With<ScreenCamera>>,
     mut canvas: Query<(Entity, &mut Transform), With<Canvas>>,
-    mut last: Local<(UVec2, UVec2, u8)>,
+    mut last: Local<(UVec2, UVec2, u8, f32)>,
 ) {
     let Some(mut w) = windows.iter_mut().next() else { return };
     // 表示倍率が 100% でない画面でも、撮影と計測はいつも同じ大きさにする
@@ -102,10 +102,12 @@ fn fit(
     let all = (full.x * full.y) as f32;
     let s = if all <= g.pixels { g.scale } else { g.scale.min((g.pixels * g.over / all).sqrt()) };
     let size = (full.as_vec2() * s).round().as_uvec2().max(UVec2::splat(16));
-    if *last == (full, size, quality) {
+    // 表示倍率だけが変わっても、絵を貼る板の大きさは変わる
+    let now = (full, size, quality, w.scale_factor());
+    if *last == now {
         return;
     }
-    *last = (full, size, quality);
+    *last = now;
     info!("画面 {}×{} を {}×{} で描く", full.x, full.y, size.x, size.y);
     let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None));
     commands.insert_resource(DirectionalLightShadowMap { size: g.shadow });

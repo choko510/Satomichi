@@ -143,7 +143,7 @@ fn hit(s: &Solid, from: Vec3, dir: Vec3) -> Option<f32> {
 }
 
 /// 小物の道具。置く、つかむ、向きを変える、消す。60Hz の刻みで動く。
-pub fn handle(mut sim: ResMut<Sim>, mut yard: ResMut<Yard>, machines: Res<Machines>, mut players: ResMut<Players>, mut say: MessageWriter<Notice>, mut done: Local<Option<(u32, u32)>>) {
+pub fn handle(mut sim: ResMut<Sim>, mut yard: ResMut<Yard>, machines: Res<Machines>, mut players: ResMut<Players>, m: Option<Res<Mission>>, mut say: MessageWriter<Notice>, mut done: Local<Option<(u32, u32)>>) {
     let feet: Vec<Vec3> = players.0.iter().filter(|p| p.on.is_none()).map(|p| p.pos).collect();
     let taken: Vec<u32> = players.0.iter().filter_map(|p| p.hand.held).collect();
     for p in &mut players.0 {
@@ -219,6 +219,17 @@ pub fn handle(mut sim: ResMut<Sim>, mut yard: ResMut<Yard>, machines: Res<Machin
                 yard.rev += 1;
             }
         }
+    }
+    // 開通したら、工事の囲いは片づく。足元の土が動いた敷鉄板も無くなる
+    let open = m.is_some_and(|m| m.jobs[0].stage >= Stage::Bus);
+    let held: Vec<u32> = players.0.iter().filter_map(|p| p.hand.held).collect();
+    let n = yard.things.len();
+    if yard.things.values().any(|t| t.flag != 0) {
+        yard.things.retain(|k, t| {
+            let moved = t.flag & FLAT != 0 && !held.contains(k) && (sim.surface(t.pos.x, t.pos.z) - t.pos.y).abs() > 0.06;
+            !(moved || open && t.flag & UNTIL_OPEN != 0)
+        });
+        yard.rev += u32::from(yard.things.len() != n);
     }
     // ぶつかる判定に反映する
     let now = (sim.epoch, yard.rev);
@@ -328,17 +339,13 @@ fn layout(sim: &Sim) -> Vec<Thing> {
 }
 
 /// 一覧に合わせて、モデルを出したり消したりする。
-fn place(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, m: Res<Mission>, mut yard: ResMut<Yard>, old: Query<(Entity, &Item)>, mut made: Local<Option<(u32, u32, bool)>>) {
-    let open = m.jobs[0].stage >= Stage::Bus;
-    if *made == Some((sim.epoch, yard.rev, open)) {
+fn place(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, yard: Res<Yard>, old: Query<(Entity, &Item)>, mut made: Local<Option<(u32, u32)>>) {
+    let now = (sim.epoch, yard.rev);
+    if *made == Some(now) {
         return;
     }
     let fresh = made.is_none_or(|m| m.0 != sim.epoch);
-    if open && yard.things.values().any(|t| t.flag & UNTIL_OPEN != 0) {
-        yard.things.retain(|_, t| t.flag & UNTIL_OPEN == 0);
-        yard.rev += 1;
-    }
-    *made = Some((sim.epoch, yard.rev, open));
+    *made = Some(now);
     let mut have = Vec::new();
     for (e, i) in &old {
         if !fresh && yard.things.get(&i.id).is_some_and(|t| t.kind().model == i.model) {
@@ -355,9 +362,8 @@ fn place(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, m: Res<Miss
 }
 
 /// 足元の土に合わせる。つかんでいるものは、置く場所へ動かす。
-fn follow(sim: Res<Sim>, time: Res<Time>, players: Res<Players>, mut yard: ResMut<Yard>, mut items: Query<(&Item, &mut Transform)>) {
+fn follow(sim: Res<Sim>, time: Res<Time>, players: Res<Players>, yard: Res<Yard>, mut items: Query<(&Item, &mut Transform)>) {
     let k = 1.0 - (-time.delta_secs() * 8.0).exp();
-    let mut gone = Vec::new();
     for (i, mut t) in &mut items {
         let Some(thing) = yard.things.get(&i.id) else { continue };
         let held = players.0.iter().find(|p| p.hand.held == Some(i.id)).and_then(|p| p.hand.spot);
@@ -368,14 +374,11 @@ fn follow(sim: Res<Sim>, time: Res<Time>, players: Res<Players>, mut yard: ResMu
             t.rotation = t.rotation.slerp(Quat::from_rotation_y(yaw), q);
             continue;
         }
-        let p = thing.pos;
-        let y = sim.surface(p.x, p.z);
         if thing.flag & FLAT != 0 {
-            if (y - p.y).abs() > 0.06 {
-                gone.push(i.id);
-            }
             continue;
         }
+        let p = thing.pos;
+        let y = sim.surface(p.x, p.z);
         let h = |dx: f32, dz: f32| sim.surface(p.x + dx, p.z + dz);
         let n = Vec3::new(h(-0.6, 0.0) - h(0.6, 0.0), 1.2, h(0.0, -0.6) - h(0.0, 0.6)).normalize();
         let want = Quat::from_rotation_arc(Vec3::Y, Vec3::Y.lerp(n, 0.25).normalize()) * Quat::from_rotation_y(thing.yaw);
@@ -384,10 +387,6 @@ fn follow(sim: Res<Sim>, time: Res<Time>, players: Res<Players>, mut yard: ResMu
             t.translation = t.translation.lerp(to, k);
             t.rotation = t.rotation.slerp(want, k);
         }
-    }
-    if !gone.is_empty() {
-        yard.things.retain(|id, _| !gone.contains(id));
-        yard.rev += 1;
     }
 }
 

@@ -782,8 +782,9 @@ fn stream_trees(
             let p = Vec2::new(eye.x, eye.z);
             let d = (lo - p).max(p - lo - CHUNK).max(Vec2::ZERO).length();
             let near = d < MID + 11.0;
-            // すべての木が 1本ずつの範囲に入った区画だけ、板の絵を隠す。途中の区画では、シェーダーが木ごとの距離で入れ替える
-            let whole = (p - lo).abs().max((lo + CHUNK - p).abs()).length() < MID - 10.0 && eye.y - c.trees[0].pos.y < 30.0;
+            // すべての木が 1本ずつの範囲に入った区画だけ、板の絵を隠す。途中の区画では、シェーダーが木ごとの距離で入れ替える。
+            // 急な斜面では、同じ区画でも高さが大きくちがう。シェーダーと同じく、1本ずつの本当の距離で決める
+            let whole = near && c.trees.iter().all(|t| t.pos.distance_squared(eye) < (MID - 9.0) * (MID - 9.0));
             if c.dirty {
                 if budget == 0 {
                     f.ready = false;

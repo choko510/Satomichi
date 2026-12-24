@@ -202,6 +202,34 @@ fn 車が着くと開通する() {
     assert!(m.jobs[1].did(Stage::Bus) && !m.jobs[0].did(Stage::Bus) && !m.jobs[2].did(Stage::Bus));
 }
 
+/// 工事の囲いと敷鉄板が片づくのは、模型がなくても、刻みの中だけで決まる。
+#[test]
+fn 開通すると囲いが片づき_土が動くと敷鉄板が無くなる() {
+    use crate::mission::{Mission, Stage};
+    use crate::yard::{Yard, handle};
+    let sim = start();
+    let count = |app: &App, name: &str| app.world().resource::<Yard>().things.values().filter(|t| t.model == name).count();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_message::<crate::player::Notice>();
+    app.insert_resource(Yard::new(&sim)).insert_resource(Mission::new(&sim)).insert_resource(park(&sim, 0)).insert_resource(Players(vec![Player::new(0, Vec3::ZERO, 0.0)]));
+    app.insert_resource(sim).add_systems(Update, handle);
+    app.update();
+    let (plates, offices) = (count(&app, "plate_road"), count(&app, "office"));
+    assert!(count(&app, "gate") == 1 && plates > 1 && offices > 0);
+    // 1枚の下にだけ土を盛る
+    let at = app.world().resource::<Yard>().things.values().find(|t| t.model == "plate_road").unwrap().pos;
+    let t = &mut app.world_mut().resource_mut::<Sim>().world.terrain;
+    for (x, z) in (-1..=2).flat_map(|z| (-1..=2).map(move |x| (x, z))) {
+        let i = t.idx((at.x * 4.0) as i32 + x, (at.z * 4.0) as i32 + z);
+        t.soil[i] += sim_core::METER as u32 / 5;
+    }
+    app.update();
+    assert_eq!(count(&app, "plate_road"), plates - 1);
+    app.world_mut().resource_mut::<Mission>().jobs[0].stage = Stage::Bus;
+    app.update();
+    assert_eq!((count(&app, "gate"), count(&app, "office")), (0, offices));
+}
+
 /// 世界を入れ替えたら、つかんでいたものや押していたものは残らない。
 #[test]
 fn 読み込むと手の中のものを放す() {

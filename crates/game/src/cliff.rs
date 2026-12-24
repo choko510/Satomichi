@@ -498,7 +498,9 @@ pub struct Shown {
     weeps: Vec<Entity>,
     sprayed: BTreeMap<(usize, usize), u16>,
     posts: BTreeMap<(usize, u32), (Entity, Option<Entity>)>,
+    /// 今の現場の、杭を立てる所の目印
     marks: BTreeMap<u32, Entity>,
+    now: usize,
     walls: BTreeMap<usize, Entity>,
     leaves: BTreeMap<usize, Entity>,
     shade: Option<Handle<StandardMaterial>>,
@@ -637,6 +639,13 @@ fn show(
             commands.entity(e).despawn();
         }
         (sh.epoch, sh.net, sh.shade, sh.white, sh.litter) = (sim.epoch, old.net, old.shade, old.white, old.litter);
+    }
+    // 目印と道具は今の現場のものだけ。現場を移ったら、前の現場の分を片づける
+    if sh.now != mission.now {
+        sh.now = mission.now;
+        for e in std::mem::take(&mut sh.marks).into_values().chain(sh.hammer.take()) {
+            commands.entity(e).despawn();
+        }
     }
     let net = sh
         .net

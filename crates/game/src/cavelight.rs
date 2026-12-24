@@ -57,6 +57,8 @@ pub struct CaveLight {
     /// 最後に計算したときの写し。同じなら計算し直さない
     done: Option<Arc<Input>>,
     epoch: u32,
+    /// そのときの、掘った空間の版
+    rev: u64,
     pub now: Option<Volume>,
     last: f32,
     /// 今の明るさ（EV）
@@ -307,7 +309,8 @@ fn run(
     let near = || {
         w.voxels.blocks.iter().map(|(k, b)| (k.map(|v| v as i32 * BLOCK), &b.c)).filter(|(b, _)| (0..3).all(|k| b[k] < end[k] && b[k] + BLOCK > o[k]))
     };
-    let same = old.filter(|i| near().map(|(b, c)| (b, &c[..])).eq(i.blocks.iter().map(|(b, c)| (*b, &c[..]))));
+    let still = std::mem::replace(&mut cave.rev, w.voxels.rev) == w.voxels.rev;
+    let same = old.filter(|i| near().map(|n| n.0).eq(i.blocks.iter().map(|b| b.0)) && (still || near().zip(i.blocks.iter()).all(|(a, b)| a.1 == &b.1)));
     if let Some(i) = same.as_ref().filter(|i| i.origin == o && i.heights == heights && i.lamps == lamps) {
         cave.done = Some(i.clone());
         return;
