@@ -93,7 +93,7 @@ impl Plugin for ScreenPlugin {
 }
 
 fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
-    commands.spawn((Camera2d, ScreenCamera, IsDefaultUiCamera, Msaa::Off, LAYER, ContrastAdaptiveSharpening::default()));
+    commands.spawn((Camera2d, ScreenCamera, IsDefaultUiCamera, Msaa::Off, LAYER));
     commands.spawn((Canvas, Mesh2d(meshes.add(Rectangle::default())), Transform::default(), LAYER));
 }
 

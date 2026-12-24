@@ -179,8 +179,8 @@ pub struct Forest {
     shown: BTreeMap<(usize, i32, i32), Option<Entity>>,
     /// 地形変更で再ベイク待ちのチャンク（1フレーム少しずつ更新してスパイクを防ぐ）
     dirty_queue: BTreeSet<(usize, i32, i32)>,
-    /// 前に敷き直したときの、目の位置と [`Patches::cell_rev`]
-    laid: (Vec3, u32),
+    /// 前に敷き直したときの、目の位置
+    laid: Vec3,
     /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
     paddy: BTreeMap<(i32, i32), bool>,
     /// 決まった所に植える草。並びは [`WEEDS`]
@@ -782,9 +782,6 @@ fn bake_carpet_chunk(
                         if !(v_ok[a] && v_ok[b] && v_ok[c_i]) {
                             continue;
                         }
-                        if skip_plume && (pdata.uv[a][0] > 0.49 && pdata.uv[b][0] > 0.49 && pdata.uv[c_i][0] > 0.49) {
-                            continue;
-                        }
                         for &vi in &[a, b, c_i] {
                             let id = if remap[vi] == u32::MAX {
                                 let id = out.pos.len() as u32;
@@ -1068,7 +1065,7 @@ fn prepare(
         rice_tpls,
         shown: BTreeMap::new(),
         dirty_queue: BTreeSet::new(),
-        laid: (Vec3::MAX, 0),
+        laid: Vec3::MAX,
         paddy,
         weeds,
         ready: false,
@@ -1198,7 +1195,7 @@ fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<Res
     }
     f.shown.clear();
     f.dirty_queue.clear();
-    f.laid = (Vec3::MAX, 0);
+    f.laid = Vec3::MAX;
     f.paddy = build_paddy(&sim);
 }
 
@@ -1367,6 +1364,10 @@ fn carpet(
     mut turn: Local<u32>,
 ) {
     let (Some(mut f), Some(eye), Some(sim), Some(growth), Some(mut patches)) = (forest, cams.iter().next(), sim, growth, patches) else { return };
+    // ワールド入れ替え直後は PostUpdate::upload_dirty で Patches/Growth が新ワールドへ追いつくまで待つ
+    if patches.epoch != sim.epoch {
+        return;
+    }
     let eye = eye.translation;
     *turn += 1;
     let f = &mut *f;
@@ -1386,7 +1387,7 @@ fn carpet(
             }
         }
     }
-    let moved = eye.distance(f.laid.0) >= 1.5;
+    let moved = eye.distance(f.laid) >= 1.5;
     let do_near_dirty = f.dirty_queue.iter().any(|&(k, _, _)| k == 0) && turn.is_multiple_of(4);
     let do_far_dirty = !f.dirty_queue.is_empty() && turn.is_multiple_of(8);
     if !moved && !do_near_dirty && !do_far_dirty {
@@ -1394,7 +1395,7 @@ fn carpet(
     }
     let mut to_bake: Vec<(usize, i32, i32)> = Vec::new();
     if moved {
-        f.laid = (eye, patches.cell_rev);
+        f.laid = eye;
         let t = &sim.world.terrain;
         let max4 = t.size as i32 / 16;
         let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));

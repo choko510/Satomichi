@@ -603,7 +603,7 @@ pub fn setup(
     }
     commands.insert_resource(m);
     commands.insert_resource(growth);
-    commands.insert_resource(Patches { tiles: t.tiles(), size: n, range, faced, sent: heights_m, cells_cache, plant_accum: vec![0.0; t.tiles() * t.tiles()], ..default() });
+    commands.insert_resource(Patches { tiles: t.tiles(), size: n, range, faced, epoch: sim.epoch, sent: heights_m, cells_cache, plant_accum: vec![0.0; t.tiles() * t.tiles()], ..default() });
 }
 
 pub fn half(v: f32) -> u16 {
@@ -794,8 +794,8 @@ pub struct Patches {
     faced: Vec<bool>,
     /// 高さの範囲か穴が変わるたびに増える
     rev: u32,
-    /// 高さやセルが書き換わるたびに増える（下草の再ベイク検知用）
-    pub cell_rev: u32,
+    /// `sent` / `cells_cache` / `Growth` が追いついている [`Sim::epoch`]（`foliage::carpet` との順序同期用）
+    pub epoch: u32,
     /// 直近で書き換わった 8m タイル（tx, tz）の集合
     pub dirty_tiles: BTreeSet<(usize, usize)>,
     /// タイルごとの草関連セルの累積高さ変位（m）。微細な整地でも累積で確実に追従しつつ微小揺らぎでの過剰再ベイクを防ぐ
@@ -878,16 +878,14 @@ fn upload_dirty(
     mut up: ResMut<Uploads>,
     mut sprayed: ResMut<Sprayed>,
     growth: Option<ResMut<Growth>>,
-    mut epoch: Local<u32>,
 ) {
     let (Some(mats), Some(mut patches), Some(mut growth)) = (mats, patches, growth) else { return };
     let tiles = patches.tiles;
     let sim = &mut *sim;
-    let swapped = *epoch != sim.epoch;
+    let swapped = patches.epoch != sim.epoch;
     let still = std::mem::take(&mut patches.moving);
     if swapped {
         // 世界が入れ替わった。前の坑口の穴をふさぐ
-        *epoch = sim.epoch;
         if sprayed.epoch != sim.epoch {
             *sprayed = Sprayed::new(sim.epoch);
         }
@@ -992,9 +990,6 @@ fn upload_dirty(
             }
         }
         // 変わったタイルの周囲マージン込みで法線とセル補助表を更新する
-        if !changed_tiles.is_empty() {
-            patches.cell_rev = patches.cell_rev.wrapping_add(1);
-        }
         if swapped {
             // ワールド入れ替え時は全草を foliage::reset_trees 側で一括再ベイクするため個別キューは不要
             patches.dirty_tiles.clear();
@@ -1025,6 +1020,9 @@ fn upload_dirty(
                 up.push(&mats.cell_aux, [ax0 as u32, az0 as u32, 0], [aw as u32, ah as u32, 1], aw as u32 * 2, bake_cell_aux(&patches.cells_cache, size, ax0, az0, aw, ah));
             }
         }
+    }
+    if swapped {
+        patches.epoch = sim.epoch;
     }
     for k in still.difference(&patches.moving) {
         let o = [(k % tiles * TILE) as u32, (k / tiles * TILE) as u32, 0];

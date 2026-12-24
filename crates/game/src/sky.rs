@@ -114,7 +114,7 @@ impl ProbeKey {
 
 /// 空の映り込みの画像と大気のLUTは、もとが変わったときだけ作り直す。
 /// 毎回作ると映り込みだけで約0.6ms、大気LUTで約0.28msかかる。
-/// ビューごと・ビューポート解像度・アクティブビュー数ごとに準備状態を管理し、カメラ追加やリサイズによる再割当でも未初期化を防ぐ。
+/// ビューごと・ビューポート解像度・高度・アクティブビュー数ごとに準備状態を管理し、カメラ追加やリサイズによる再割当でも未初期化を防ぐ。
 #[allow(clippy::too_many_arguments)]
 fn rest_probe(
     mut commands: Commands,
@@ -124,7 +124,8 @@ fn rest_probe(
     mut atmo_luts: Query<(Entity, &mut bevy::pbr::GpuAtmosphereSettings, Option<&bevy::render::view::ExtractedView>)>,
     mut n: Local<u32>,
     mut made: Local<(u32, ProbeKey, u8)>,
-    mut lut_state: Local<(usize, std::collections::HashMap<Entity, (u8, UVec2)>)>,
+    // (前回ビュー数, ビューEntity -> (静的LUT準備コマ数, viewportサイズ, 前回高度, sky_view再焼き残りコマ数))
+    mut lut_state: Local<(usize, std::collections::HashMap<Entity, (u8, UVec2, f32, u8)>)>,
 ) {
     *n = n.wrapping_add(1);
     let waiting = pipes.waiting_pipelines().next().is_some();
@@ -144,19 +145,30 @@ fn rest_probe(
     let mut alive: Vec<Entity> = Vec::with_capacity(count);
     for (e, mut s, view) in &mut atmo_luts {
         alive.push(e);
-        let vp = view.map_or(UVec2::ZERO, |v| v.viewport.zw());
-        let entry = lut_state.1.entry(e).or_insert((0, UVec2::ZERO));
+        let (vp, eye_y) = view.map_or((UVec2::ZERO, 0.0), |v| (v.viewport.zw(), v.world_from_view.translation().y));
+        let entry = lut_state.1.entry(e).or_insert((0, UVec2::ZERO, eye_y, 4));
         // 新規カメラやリサイズ時は必ず再焼きする
         if entry.1 != vp || vp == UVec2::ZERO {
-            *entry = (0, vp);
-        } else if !waiting {
-            entry.0 = entry.0.saturating_add(1);
+            *entry = (0, vp, eye_y, 4);
+        } else {
+            if !waiting {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            // 複数カメラ時でも各ビュー自身の高度変化で sky_view_lut を確実に更新する
+            if (entry.2 - eye_y).abs() >= 0.4 {
+                entry.2 = eye_y;
+                entry.3 = 4;
+            }
+        }
+        let need_sky = need_sky_global || entry.3 > 0;
+        if !waiting {
+            entry.3 = entry.3.saturating_sub(1);
         }
         let static_done = entry.0 > 8;
         if static_done {
             s.transmittance_lut_size = UVec2::ZERO;
             s.multiscattering_lut_size = UVec2::ZERO;
-            if !need_sky_global {
+            if !need_sky {
                 s.sky_view_lut_size = UVec2::ZERO;
             }
         }
