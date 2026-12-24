@@ -39,14 +39,14 @@ pub const SCANS: [&str; 10] = [
     "namaqualand_boulder_03", "namaqualand_boulder_04", "namaqualand_boulder_06", "rock_moss_set_01", "rock_moss_set_02",
 ];
 /// 枝葉の絵。並びは `tools/blender/trees.py` の LAYER と同じ。
-pub const FOLIAGE: [&str; 25] = [
+pub const FOLIAGE: [&str; 28] = [
     "cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "imp_cedar", "imp_cedar_tall", "imp_broad", "fern", "blades", "maple", "pine",
     "bamboo", "herb", "susuki", "imp_cedar_old", "imp_hinoki", "imp_konara", "imp_maple", "imp_pine", "imp_bamboo", "imp_shii", "imp_bush",
-    "imp_meadow", "imp_susuki",
+    "imp_meadow", "imp_susuki", "weed_a", "weed_b", "weed_c",
 ];
 const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
-const VERSION: u32 = 12;
+const VERSION: u32 = 16;
 
 /// 素材のフォルダ。配布したものは実行ファイルの隣、開発中はその親をたどった先（リポジトリ）にある。
 pub fn find_assets() -> Option<PathBuf> {

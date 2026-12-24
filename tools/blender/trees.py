@@ -3,8 +3,8 @@
 src = open(__file__.replace("trees.py", "foliage.py"), encoding="utf8").read()
 _n = __name__; __name__ = "lib"; __file__ = __file__.replace("trees.py", "foliage.py"); exec(compile(src, __file__, "exec")); __name__ = _n
 LAYER = dict(cedar_a=0, cedar_b=1, broad_a=2, broad_b=3, bush=4, imp_cedar=5, imp_cedar_tall=6, imp_broad=7, fern=8, blades=9, maple=10, pine=11, bamboo=12, herb=13, susuki=14,
-             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, imp_shii=21, imp_bush=22, imp_meadow=23, imp_susuki=24)
-LEAF = ("cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "maple", "pine", "bamboo", "blades", "susuki")
+             imp_cedar_old=15, imp_hinoki=16, imp_konara=17, imp_maple=18, imp_pine=19, imp_bamboo=20, imp_shii=21, imp_bush=22, imp_meadow=23, imp_susuki=24, weed_a=25, weed_b=26, weed_c=27)
+LEAF = ("cedar_a", "cedar_b", "broad_a", "broad_b", "bush", "maple", "pine", "bamboo", "blades", "susuki", "weed_a", "weed_b", "weed_c")
 PINE, BAMBOO, GREY, CEDAR = 28, 29, 30, 31  # 幹の種類
 
 class Tree:
@@ -205,6 +205,14 @@ def sasa(seed):
             T.spray(t - Vector((0, 0, rnd.uniform(0, 0.1))), (math.cos(c) * math.cos(el), math.sin(c) * math.cos(el), math.sin(el)), L, L * 0.55, LAYER["blades"], None, 0.35, 2, rnd.uniform(-0.3, 0.3), (0.6, 1.0), u0=0.0, u1=0.5, soft=soft, wind=wind)
     return T
 
+def weed(seed, layer, right, n, r, L0, L1, W, lean, droop=0.12, seg=2, el0=None):
+    """小さな草の株。1枚の絵の左半分か右半分を、茎1本ずつに貼る。"""
+    rnd.seed(seed); T = Tree(); soft = lambda p: Vector((p.x * 0.3, p.y * 0.3, 1)).normalized(); wind = lambda q: q.z * 0.5
+    for i in range(n):
+        a = i * 2.39996 + rnd.uniform(-0.3, 0.3); q = r * math.sqrt((i + 0.5) / n); L = rnd.uniform(L0, L1); el = el0 + rnd.uniform(-0.15, 0.15) if el0 is not None else math.pi / 2 - rnd.uniform(0.04, lean)
+        T.spray((math.cos(a) * q, math.sin(a) * q, -0.015), (math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el)), L, L * W, LAYER[layer], None, droop, seg, rnd.uniform(-0.7, 0.7) if el0 is None else rnd.uniform(-0.2, 0.2), (0.45, 1.0), rnd.random() < 0.5, u0=0.505 if right else 0.005, u1=0.995 if right else 0.495, soft=soft, wind=wind)
+    return T
+
 def tex_nodes(kind):
     """木を遠景用に描くときの材質。UV1 の番号で絵を切り替える。"""
     m = bpy.data.materials.new("sm_imp_" + kind); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); N, K = nt.nodes, nt.links
@@ -306,5 +314,7 @@ if mesh:
     for name, (f, H, W) in TREES.items(): add(name + "_0", f(0)); add(name + "_1", f(1))
     for l in (0, 1): add(f"bush2_{l}", bush(17, 1.5, l, ("maple", "broad_a")))
     add("fern_0", ferns(6)); add("grass_0", grass(9, 46, 0.42, 0.016, 0.34, 0.6)); add("grass_1", grass(12, 34, 0.75, 0.02, 0.3, 0.45)); add("rice_0", grass(15, 30, 0.6, 0.02, 0.13, 0.35)); add("sasa_0", sasa(21)); add("herb_0", herbs(51)); add("seedling_0", seedling(53)); add("susuki_0", susuki_clump(55))
+    add("mugwort_0", weed(71, "weed_a", 0, 9, 0.16, 0.32, 0.58, 0.5, 0.45)); add("fleabane_0", weed(73, "weed_a", 1, 6, 0.13, 0.5, 0.88, 0.48, 0.22, 0.05)); add("horsetail_0", weed(75, "weed_b", 0, 15, 0.26, 0.17, 0.32, 0.5, 0.3, 0.04))
+    add("plantain_0", weed(77, "weed_b", 1, 9, 0.02, 0.12, 0.2, 0.5, 0, 0.16, 3, 0.5)); add("clover_0", weed(79, "weed_c", 0, 16, 0.3, 0.12, 0.2, 0.62, 0.6)); add("seri_0", weed(81, "weed_c", 1, 10, 0.12, 0.24, 0.44, 0.5, 0.6))
     export("plants", objs)
 finish(None)

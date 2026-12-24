@@ -931,6 +931,24 @@ impl<'a> Line<'a> {
     }
 }
 
+/// 用水路ぞいの農道の中心線（x, z, 高さ）：岸を走る本線、村の道へ出る枝、暗渠の上から田へ入る枝2本。
+pub fn farm_tracks(canals: &[Canal], roads: &[Road]) -> Vec<Vec<[i64; 3]>> {
+    let Some(village) = roads.get(2) else { return Vec::new() };
+    // その z での、水路の中心と岸の高さ
+    let bank = |z: i64| canals.iter().flat_map(|c| c.points.iter().zip(&c.top)).filter(|(q, _)| q[0] > 374 * MG).min_by_key(|(q, _)| (q[1] - z).abs()).map(|(q, top)| (q[0], *top - MH / 25));
+    let side = |z: i64, off: i64| bank(z).map(|(x, lv)| [x + off, z, lv]);
+    let run = 11 * MG / 4;
+    let mut out = vec![(0..=28).filter_map(|k| side((797 + 4 * k) * MG, run)).collect::<Vec<_>>()];
+    // 木のない所を通す
+    let z = 860 * MG;
+    if let (Some(a), Some(r)) = (side(z, run), village.points.iter().min_by_key(|q| (q[1] - z).abs())) {
+        out.push(vec![a, [r[0] - village.half - MG / 2, z, r[2]]]);
+    }
+    out.extend([837, 883].iter().filter_map(|z| Some(vec![side(z * MG, run)?, side(z * MG, -9 * MG / 4)?])));
+    out.retain(|l| l.len() > 1);
+    out
+}
+
 /// 細かい格子（25cm）を作り、道、川、田、宅地をならす。
 fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, Features) {
     let seed = cfg.seed;
@@ -979,6 +997,8 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
     let spur_pts: Vec<_> = feat.places.iter().filter_map(Place::spur).collect();
     let spurs: Vec<Line> = spur_pts.iter().map(|p| Line::new(p, 11 * MG)).collect();
     let roads: Vec<(Line, i64)> = feat.roads.iter().map(|r| (Line::new(&r.points, r.half + 9 * MG), r.half)).collect();
+    let track_pts = farm_tracks(&feat.canals, &feat.roads);
+    let tracks: Vec<Line> = track_pts.iter().map(|p| Line::new(p, 16 * MG / 5)).collect();
 
     let cells = rows(size, size, |x, z| {
         let (x, z) = (x as i64, z as i64);
@@ -998,7 +1018,9 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
         soil = soil * (ONE - smoothstep(MH * 100 / 100, MH * 130 / 100, slope + patch * (MH / 4) / ONE)) >> 16;
         let mut kind = Kind::Forest;
         let mut moist = 90 + patch * 40 / ONE;
-        let mut bare = false; // 踏み固まっていて、草が生えない
+        let mut bare = false;
+        // 農道のまん中の、短く刈られた草
+        let mut mown = false; // 踏み固まっていて、草が生えない
 
         if full {
             // 谷底と集落は草地。縁はでこぼこにする
@@ -1159,29 +1181,49 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
             for c in &feat.canals {
                 let Some((d, water, top)) = c.near(at, 5 * MG / 2) else { continue };
                 // 25cm の格子の間にできる斜面が、壁の厚みの中に隠れるようにする
-                let (wall, back) = (Canal::HALF + MG / 32, Canal::HALF + Canal::WALL - MG / 20);
-                if d < back {
-                    h = mix(water - Canal::DEEP, top, (d - wall).max(0) * ONE / (back - wall));
+                let (wall, back) = (Canal::HALF - MG / 20, Canal::HALF + MG * 17 / 100);
+                if d < Canal::HALF + MG / 16 {
                     kind = Kind::Gravel;
                     moist = 255;
-                } else {
+                } else if kind != Kind::Gravel || d < 5 * MG / 4 {
                     // 道の砂利には触らない
-                    if kind != Kind::Gravel || d < 5 * MG / 4 {
-                        h = mix(top, h, smoothstep(5 * MG / 4, 5 * MG / 2, d));
-                        kind = Kind::Grass;
-                    }
+                    kind = Kind::Grass;
                     moist = 150;
                 }
+                if d < back {
+                    h = mix(water - Canal::DEEP, top, (d - wall).max(0) * ONE / (back - wall));
+                } else if kind != Kind::Gravel {
+                    h = mix(top, h, smoothstep(5 * MG / 4, 5 * MG / 2, d));
+                }
                 // 壁の上や水の中には生えない
-                bare |= d < back + MG / 8;
+                bare |= d < Canal::HALF + Canal::WALL;
                 soil = if d < back { 0 } else if d < 3 * MG / 2 { MH * 15 / 1000 } else { soil.max(MH * 4 / 10) };
+            }
+            // 水路ぞいの農道。わだちは踏み固められて土が出て、まん中には草が残る
+            for line in &tracks {
+                let Some((d, lv)) = line.near(at).filter(|n| n.0 < 16 * MG / 5) else { continue };
+                if kind == Kind::Gravel || feat.canals.iter().any(|c| c.near(at, 5 * MG / 4).is_some()) {
+                    continue;
+                }
+                let patch = fbm(at[0], at[1], 3 * MG, 2, seed ^ 0x75);
+                let off = (d - 66 * MG / 100).abs();
+                let rut = off < MG * 24 / 100 + patch * (MG / 10) / ONE;
+                h = mix(lv - MH * smoothstep(42 * MG / 100, 0, off) / (100 * ONE), h, smoothstep(11 * MG / 10, 16 * MG / 5, d));
+                if d < 11 * MG / 10 {
+                    // まん中には、昔に敷いた砕石が残る
+                    kind = if rut && (off < MG * 16 / 100 || patch > 0) { Kind::Gravel } else if rut { Kind::Dirt } else { Kind::Grass };
+                    soil = soil.max(MH * 4 / 10);
+                    moist = 40;
+                    bare |= rut;
+                    mown = true;
+                }
             }
         }
         let soil = soil.clamp(0, 4 * MH);
         (
             (h - soil) as i32,
             soil as u32,
-            pack(kind as u8, moist.clamp(0, 255) as u8, if bare || kind == Kind::Gravel { 200 } else { 60 }, 0),
+            pack(kind as u8, moist.clamp(0, 255) as u8, if bare || kind == Kind::Gravel { 200 } else if mown { 100 } else { 60 }, 0),
         )
     });
     for (i, (b, s, m)) in cells.into_iter().enumerate() {

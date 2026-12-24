@@ -4,8 +4,8 @@ village.glb = 家、納屋、祠、バス停など　vehicles.glb = バスと軽
 exec(compile(open(__file__.replace("props.py", "kit.py"), encoding="utf8").read(), "kit.py", "exec"))
 want = ARGS or ["village", "vehicles", "props"]
 for n, c, r, m in [("plaster", "#DAD3C2", 0.9, 0), ("plank", "#4B382A", 0.8, 0), ("cedar_wall", "#7A6248", 0.82, 0), ("beam", "#3A2A1F", 0.7, 0), ("kawara", "#4A5157", 0.38, 0), ("tin", "#7E3B2C", 0.45, 0.2), ("tin_blue", "#4E6B7C", 0.45, 0.2),
-                   ("concrete", "#A8A49B", 0.92, 0), ("stone", "#7C7A72", 0.95, 0), ("sash", "#B9BDBF", 0.35, 0.8), ("shoji", "#EDE6D3", 0.9, 0), ("white", "#E9E8E2", 0.45, 0), ("cream", "#E6DCC0", 0.35, 0), ("persimmon", "#B9481B", 0.4, 0), ("green", "#2E5E48", 0.4, 0),
-                   ("rubber", "#1A1A1A", 0.88, 0), ("dark", "#2B2D2E", 0.62, 0), ("steel", "#9DA2A4", 0.38, 0.9), ("galva", "#A9AEB0", 0.42, 0.8), ("vermilion", "#B23A1E", 0.55, 0), ("stripe", "#D9A514", 0.5, 0), ("cone", "#D9481C", 0.5, 0), ("conered", "#D8281A", 0.42, 0), ("belt", "#222220", 0.85, 0), ("mirror", "#DDE4E8", 0.03, 1.0), ("signblue", "#1F4E8C", 0.4, 0), ("straw", "#B79C5E", 0.95, 0), ("leaf", "#3F5B26", 0.8, 0), ("petal", "#C24A5E", 0.7, 0), ("towel", "#8FB4C4", 0.95, 0), ("cloth_w", "#E4E2DA", 0.95, 0), ("pot", "#8A5138", 0.9, 0), ("amber", "#D9820F", 0.35, 0), ("signred", "#C02418", 0.45, 0), ("paper", "#D9D2BC", 0.9, 0), ("cutwood", "#C09A66", 0.9, 0), ("blue", "#2C6FB5", 0.45, 0)]:
+                   ("concrete", "#A8A49B", 0.92, 0), ("flume", "#968F80", 0.92, 0), ("stone", "#7C7A72", 0.95, 0), ("sash", "#B9BDBF", 0.35, 0.8), ("shoji", "#EDE6D3", 0.9, 0), ("white", "#E9E8E2", 0.45, 0), ("cream", "#E6DCC0", 0.35, 0), ("persimmon", "#B9481B", 0.4, 0), ("green", "#2E5E48", 0.4, 0),
+                   ("rubber", "#1A1A1A", 0.88, 0), ("dark", "#2B2D2E", 0.62, 0), ("steel", "#9DA2A4", 0.38, 0.9), ("galva", "#A9AEB0", 0.42, 0.8), ("vermilion", "#B23A1E", 0.55, 0), ("stripe", "#D9A514", 0.5, 0), ("cone", "#D9481C", 0.5, 0), ("conered", "#D8281A", 0.42, 0), ("belt", "#222220", 0.85, 0), ("mirror", "#DDE4E8", 0.03, 1.0), ("signblue", "#1F4E8C", 0.4, 0), ("straw", "#B79C5E", 0.95, 0), ("leaf", "#3F5B26", 0.8, 0), ("petal", "#C24A5E", 0.7, 0), ("towel", "#8FB4C4", 0.95, 0), ("cloth_w", "#E4E2DA", 0.95, 0), ("pot", "#8A5138", 0.9, 0), ("amber", "#D9820F", 0.35, 0), ("vinyl", "#8B9094", 0.45, 0), ("crate_y", "#B58A2E", 0.62, 0), ("crate_b", "#3A5F8E", 0.62, 0), ("tray", "#2A5540", 0.5, 0), ("signred", "#C02418", 0.45, 0), ("paper", "#D9D2BC", 0.9, 0), ("cutwood", "#C09A66", 0.9, 0), ("blue", "#2C6FB5", 0.45, 0)]:
     mat(n, c, r, m)
 mat("window", "#26323A", 0.06, 0.0, emit=(1, 0.72, 0.4), power=0.02); mat("glass", "#9DB4B0", 0.05, 0.0, alpha=0.22); mat("lamp", "#FFF4DC", 0.2, emit=(1, 0.93, 0.8), power=1.0); mat("red", "#A01010", 0.3, emit=(1, 0.05, 0.02), power=0.4)
 LIST = []
@@ -549,14 +549,14 @@ def smalls():
             for i in range(N): t.faces.new((a[i], a[(i + 1) % N], b[(i + 1) % N], b[i]))
         bmesh.ops.recalc_face_normals(t, faces=t.faces); t.normal_update()
         if sum(q.normal.y for q in t.faces) > 0: bmesh.ops.reverse_faces(t, faces=t.faces)
-        p._take(t, "concrete")
-        p.box((0, 0.29, 0.1), (2.66, 0.64, 0.12), "concrete", 0.012); [p.box((s * 1.24, 0.3, -0.4), (0.12, 0.6, 1.0), "concrete", 0.01) for s in (-1, 1)]; p.box((0, 0.72, -0.45), (2.5, 0.03, 1.0), "concrete", 0)
+        p._take(t, "flume")
+        p.box((0, 0.29, 0.1), (2.66, 0.64, 0.12), "flume", 0.012); [p.box((s * 1.24, 0.3, -0.4), (0.12, 0.6, 1.0), "flume", 0.01) for s in (-1, 1)]; p.box((0, 0.72, -0.45), (2.5, 0.03, 1.0), "flume", 0)
         t = bmesh.new(); A = [[t.verts.new((r * math.cos(i * math.tau / N), y, C + r * math.sin(i * math.tau / N))) for i in range(N)] for y, r in ((-0.05, R + 0.045), (-0.05, R), (0.9, R))]
         for a, b in zip(A, A[1:]):
             for i in range(N): t.faces.new((a[i], a[(i + 1) % N], b[(i + 1) % N], b[i]))
         bmesh.ops.recalc_face_normals(t, faces=t.faces); q = max(t.faces, key=lambda g: g.calc_center_median().y); c = q.calc_center_median(); out = Vector((c.x, 0, c.z - C))
         if q.normal.dot(out) > 0: bmesh.ops.reverse_faces(t, faces=t.faces)
-        p._take(t, "concrete"); f.cyl((0, 0.66, C), (0, 0.662, C), R - 0.002, "rubber", n=32)
+        p._take(t, "flume"); f.cyl((0, 0.66, C), (0, 0.662, C), R - 0.002, "rubber", n=32)
         if name.endswith("grate"):  # ごみよけの格子
             for i in range(13): x = -0.66 + i * 0.11; p.cyl((x, -0.42, -0.98), (x, -0.06, 0.06), 0.009, "worn", n=8)
             for z, y in ((-0.03, -0.09), (-0.5, -0.25)): p.box((0, y, z), (1.46, 0.02, 0.045), "worn", 0.003)
@@ -567,7 +567,45 @@ def smalls():
     for s in (-1, 1): p.box((s * 0.2, -0.015, 0.1), (0.04, 0.03, 1.0), "galva", 0.003)
     p.box((0, -0.015, 0.585), (0.48, 0.05, 0.05), "galva", 0.004); p.box((0, -0.012, -0.12), (0.37, 0.012, 0.42), "worn", 0.002); [p.box((0, -0.022, z), (0.37, 0.012, 0.03), "worn", 0.002) for z in (-0.02, -0.22)]
     p.cyl((0, -0.022, -0.02), (0, -0.022, 0.78), 0.011, "steel", n=10); p.f.tube([(0.11 * math.cos(i * math.tau / 20), -0.022 + 0.11 * math.sin(i * math.tau / 20), 0.7) for i in range(21)], 0.009, "vermilion", 8); [p.cyl((0, -0.022, 0.7), (0.105 * math.cos(a), -0.022 + 0.105 * math.sin(a), 0.7), 0.006, "vermilion", n=6) for a in (0.4, 2.5, 4.6)]; p.lathe([(0, 0.022), (0.04, 0.02)], (0, -0.022, 0.685), (0, 0, 1), "vermilion", 14)
-    p.box((0, 0.35, -0.02), (0.5, 0.7, 0.07), "concrete", 0.008); p.box((-0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "concrete", 0.006); p.box((0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "concrete", 0.006)
+    p.box((0, 0.35, -0.02), (0.5, 0.7, 0.07), "flume", 0.008); p.box((-0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "flume", 0.006); p.box((0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "flume", 0.006)
+    p = new("plank_bridge"); f = p.f  # 足場板の橋。x の向きに渡る。原点は水路の中心で、壁の上端の高さ。後ろ側に単管の手すり
+    for k, (y, r) in enumerate(((-0.135, 0.35), (0.13, -0.5))):
+        p.box((0.02 * k, y, 0.021), (2.72, 0.24, 0.036), "plank", 0.004, rot=(0, 0, r)); [p.box((s * 1.33 + 0.02 * k, y + s * 1.33 * math.radians(r), 0.021), (0.05, 0.246, 0.041), "worn", 0.002, rot=(0, 0, r)) for s in (-1, 1)]
+    for s in (-1, 1): p.cyl((s * 1.16, 0.31, -0.5), (s * 1.16, 0.31, 0.95), 0.0243, "galva", n=16); p.lathe([(0, 0.0243), (0.004, 0.0235), (0.004, 0.019), (-0.03, 0.018)], (s * 1.16, 0.31, 0.95), (0, 0, 1), "galva", 16)
+    for z, d in ((0.88, 0.05), (0.46, 0.05)):
+        p.cyl((-1.42, 0.31 - d, z), (1.42, 0.31 - d, z + 0.012), 0.0243, "galva", n=16)
+        for s in (-1, 1): p.box((s * 1.16, 0.31 - d / 2, z), (0.06, 0.115, 0.062), "worn", 0.006); p.cyl((s * 1.16 + 0.045, 0.29, z), (s * 1.16 + 0.045, 0.24, z), 0.008, "worn", n=6)
+    p = new("gauge")  # 量水標。壁の内側の面に付く。前が水路。原点は壁の上端
+    p.box((0, 0.012, -0.42), (0.13, 0.024, 1.0), "plank", 0.003); p.box((0, 0.027, -0.42), (0.1, 0.006, 0.98), "white", 0.002)
+    for k in range(48):
+        z = -0.9 + k * 0.02; big = k % 5 == 0; ten = k // 5
+        if k % 2 == 0: p.box((-0.034 + (0.012 if big else 0), 0.0308, z), (0.032 + (0.024 if big else 0), 0.0016, 0.02), "signred" if ten % 5 == 0 else "dark", 0)
+    p = new("rungs"); f = p.f  # 足掛け。壁の内側の面。前が水路。原点は壁の上端
+    for z in (-0.14, -0.42, -0.7): f.tube([(-0.16, -0.03, z), (-0.16, 0.1, z), (-0.15, 0.125, z), (0.15, 0.125, z), (0.16, 0.1, z), (0.16, -0.03, z)], 0.0105, "worn", 10); [p.cyl((s * 0.16, 0.0, z), (s * 0.16, 0.007, z), 0.021, "worn", n=12) for s in (-1, 1)]
+    p = new("drain_pipe"); f = p.f  # 田の水を落とす塩ビ管。壁の内側の面から水路へ突き出す。前が水路
+    f.lathe([(-0.2, 0.057), (0.13, 0.057), (0.131, 0.0555), (0.131, 0.0515), (0.12, 0.051), (-0.05, 0.051)], (0, 0, 0), (0, 1, -0.06), "vinyl", 28); f.cyl((0, -0.03, 0), (0, -0.028, 0), 0.052, "rubber", n=20); p.lathe([(0, 0.078), (0.006, 0.076), (0.012, 0.06)], (0, 0, 0), (0, 1, 0), "flume", 24)
+    p = new("drain_box")  # 田の水尻のます。前が田。原点は地面の高さ
+    for s in (-1, 1): p.box((s * 0.235, 0, -0.14), (0.07, 0.5, 0.42), "flume", 0.01); p.box((s * 0.19, 0.17, -0.12), (0.022, 0.05, 0.4), "worn", 0.002)
+    p.box((0, -0.222, -0.142), (0.4, 0.07, 0.42), "flume", 0.01); p.box((0, 0, -0.33), (0.45, 0.46, 0.05), "flume", 0)
+    for k in range(2): p.box((0, 0.17, -0.27 + k * 0.105), (0.385, 0.022, 0.1), "plank", 0.003)
+    p = new("crates")  # 採集コンテナ
+    def crate(o, r, m):
+        R = Matrix.Rotation(r, 3, "Z"); q = lambda v: tuple(Vector(o) + R @ Vector(v)); W, D, H = 0.52, 0.365, 0.305; T = 0.012
+        def bar(a, s): p.box(q(a), s, m, 0.002, rot=(0, 0, math.degrees(r)))
+        bar((0, 0, 0.012), (W - 0.03, D - 0.03, 0.012))
+        for s in (-1, 1):
+            for z, h in ((0.03, 0.06), (0.16, 0.02), (H - 0.03, 0.06)): bar((0, s * (D / 2 - T / 2), z), (W, T, h)); bar((s * (W / 2 - T / 2), 0, z), (T, D, h))
+            for k in range(9): bar((-W / 2 + 0.03 + k * (W - 0.06) / 8, s * (D / 2 - T / 2), H / 2), (0.022, T * 0.8, H - 0.06))
+            for k in range(6): bar((s * (W / 2 - T / 2), -D / 2 + 0.03 + k * (D - 0.06) / 5, H / 2 - 0.02), (T * 0.8, 0.02, H - 0.1))
+    crate((0, 0, 0), 0.05, "crate_y"); crate((0.02, 0.01, 0.3), -0.06, "crate_y"); crate((0.66, 0.08, 0), 0.42, "crate_b")
+    p = new("barrow"); f = p.f  # 一輪車
+    t = bmesh.new(); A = [[t.verts.new((x, y, z)) for x, y in ((-w, -l0), (w, -l0), (w * 0.86, l1), (-w * 0.86, l1))] for z, w, l0, l1 in ((0.34, 0.2, 0.2, 0.22), (0.56, 0.33, 0.42, 0.5), (0.565, 0.345, 0.435, 0.515), (0.552, 0.35, 0.44, 0.52), (0.548, 0.325, 0.415, 0.495), (0.335, 0.194, 0.194, 0.214))]
+    for a, b in zip(A, A[1:]): [t.faces.new((a[i], a[(i + 1) % 4], b[(i + 1) % 4], b[i])) for i in range(4)]
+    t.faces.new(A[0][::-1]); t.faces.new(A[-1]); bmesh.ops.recalc_face_normals(t, faces=t.faces); p._take(t, "tray")
+    for s in (-1, 1):
+        f.tube([(s * 0.3, -0.95, 0.6), (s * 0.29, -0.7, 0.58), (s * 0.24, -0.35, 0.36), (s * 0.2, 0.1, 0.32), (s * 0.08, 0.5, 0.2), (s * 0.075, 0.62, 0.185)], 0.0135, "galva", 12); f.tube([(s * 0.3, -0.98, 0.605), (s * 0.297, -0.84, 0.594)], 0.019, "rubber", 12)
+        f.tube([(s * 0.235, -0.3, 0.34), (s * 0.25, -0.33, 0.05), (s * 0.25, -0.28, 0.015), (s * 0.25, -0.12, 0.015), (s * 0.21, -0.02, 0.32)], 0.012, "galva", 10)
+    f.tube([(0.02 * math.cos(0) + 0, 0.6 + 0.145 * math.cos(i * math.tau / 28), 0.185 + 0.145 * math.sin(i * math.tau / 28)) for i in range(29)], 0.04, "rubber", 12); p.cyl((-0.03, 0.6, 0.185), (0.03, 0.6, 0.185), 0.1, "worn", n=24); p.cyl((-0.09, 0.6, 0.185), (0.09, 0.6, 0.185), 0.009, "worn", n=8)
     p = new("canal_rail")  # 転落防止の柵 2m。x の向き
     for x in (-0.95, 0.95): p.cyl((x, 0, -0.35), (x, 0, 0.9), 0.0303, "galva", n=16); p.lathe([(0, 0.0303), (0.012, 0.027), (0.016, 0.004)], (x, 0, 0.9), (0, 0, 1), "galva", 16)
     for z in (0.42, 0.82): p.cyl((-1.0, 0.035, z), (1.0, 0.035, z), 0.0213, "galva", n=14); [p.f.lathe([(-0.02, 0.0213), (-0.02, 0.026), (0.02, 0.026), (0.02, 0.0213)], (x, 0.035, z), (1, 0, 0), "galva", 14) for x in (-0.95, 0.95)]

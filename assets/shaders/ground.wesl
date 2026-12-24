@@ -1198,9 +1198,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let stand = fbm2(p.xz * 0.028 + 11.0);
     var forest = mix(cedar, leaf, broad * smoothstep(0.35, 0.6, stand)) * mix(0.7, 1.25, big) * mix(0.82, 1.15, stand);
     forest *= mix(0.72, mix(0.3, 1.2, c.x), near);
-    forest = mix(forest, vec3(0.028, 0.032, 0.014) * mix(0.6, 1.4, fbm2(p.xz * 0.4)), floor_k);
     let k = smoothstep(0.35, 0.65, in.color.r + (big - 0.5) * 0.5);
     let px = max(length(dpdx(p)), length(dpdy(p))) * exp2(view.mip_bias);
+    // 林床：落ち葉の茶色と、下草の緑がまだらに入り交じる
+    let under = smoothstep(0.42, 0.6, fbm2(p.xz * 0.17 + 30.0) + (vnoise2(p.xz * 1.3) - 0.5) * 0.3);
+    let speck = smoothstep(0.2, 0.8, tufts(p.xz, px));
+    let bed = mix(vec3(0.036, 0.027, 0.014), vec3(0.03, 0.047, 0.013), under) * mix(0.45, 1.5, speck) * mix(0.7, 1.25, fbm2(p.xz * 0.4));
+    forest = mix(forest, bed, floor_k);
     var field = vec3(0.0);
     if (k < 1.0) {
         // 田畑：四角い区切り

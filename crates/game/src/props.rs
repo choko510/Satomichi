@@ -51,6 +51,7 @@ fn skin_of(name: &str) -> Vec4 {
 fn skin_in(file: &str, name: &str) -> Vec4 {
     let (layer, size, class, keep) = match name {
         "concrete" | "ash" | "old" | "moss" => (18, 2.2, 1, 0.35),
+        "flume" => (18, 2.2, 12, 0.3),
         "stone" => (12, 1.4, 1, 0.3),
         "kawara" => (-1, 1.0, 4, 0.0),
         "cedar_wall" | "plank" | "beam" | "wood" => (15, 1.8, 5, 0.12),

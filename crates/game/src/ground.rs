@@ -530,10 +530,50 @@ fn patch_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 
+/// 遊ぶ範囲の外の地面の高さ（0.01mm、8m 間隔）。もとの値のままでは、谷底と山すその境目が格子のぎざぎざに折れて見えるので、ならす。
+/// 境目の点は、隣り合う点までの地面のいちばん低い所に合わせ、切れ目に崖ができないようにする。
+pub fn far_land(sim: &Sim) -> Vec<i32> {
+    let n = MACRO_N as i64;
+    let play = sim.world.terrain.size as f32 / 4.0;
+    // 範囲からの距離（中なら負）
+    let off = |x: i64, z: i64| {
+        let (wx, wz) = ((MACRO_ORIGIN + x * MACRO_STEP) as f32, (MACRO_ORIGIN + z * MACRO_STEP) as f32);
+        (wx, wz, (wx.max(play - wx) - play).max(wz.max(play - wz) - play))
+    };
+    let mut h = sim.feat.macro_h.clone();
+    for z in 0..n {
+        for x in 0..n {
+            let (wx, wz, d) = off(x, z);
+            if d == 0.0 {
+                let half = MACRO_STEP as f32 / 2.0;
+                let low = (-4..=4)
+                    .flat_map(|k| [(k as f32 / 4.0 * half, 0.0), (0.0, k as f32 / 4.0 * half)])
+                    .map(|(a, b)| sim.base_height((wx + a).clamp(0.5, play - 0.5), (wz + b).clamp(0.5, play - 0.5)))
+                    .fold(f32::MAX, f32::min);
+                h[(z * n + x) as usize] = ((low - 0.1) * METER as f32) as i32;
+            }
+        }
+    }
+    for _ in 0..3 {
+        let old = h.clone();
+        let at = |x: i64, z: i64| old[(z.clamp(0, n - 1) * n + x.clamp(0, n - 1)) as usize] as i64;
+        for z in 0..n {
+            for x in 0..n {
+                if off(x, z).2 > 0.0 {
+                    let side = at(x - 1, z) + at(x + 1, z) + at(x, z - 1) + at(x, z + 1);
+                    let corner = at(x - 1, z - 1) + at(x + 1, z - 1) + at(x - 1, z + 1) + at(x + 1, z + 1);
+                    h[(z * n + x) as usize] = ((at(x, z) * 4 + side * 2 + corner) / 16) as i32;
+                }
+            }
+        }
+    }
+    h
+}
+
 /// 遊ぶ範囲の外の山。森の梢の高さまで持ち上げておく。
 fn macro_mesh(sim: &Sim) -> Mesh {
     let n = MACRO_N;
-    let h = &sim.feat.macro_h;
+    let h = far_land(sim);
     let at = |x: i64, z: i64| {
         h[z.clamp(0, n as i64 - 1) as usize * n + x.clamp(0, n as i64 - 1) as usize] as f32 / METER as f32
     };
@@ -555,8 +595,9 @@ fn macro_mesh(sim: &Sim) -> Mesh {
             // 板の木がまばらなところは、すき間が透けないように、梢の下まで持ち上げる
             let ramp = |a: f32| ((d - (a - 30.0)) / 60.0).clamp(0.0, 1.0);
             let up = forest * (ramp(OUTER) * 6.5 + ramp(FAR) * 7.0);
-            let sink = if d <= 0.0 { 6.0 } else { 0.0 };
-            pos.push([wx, c + up - sink, wz]);
+            // 範囲の中へ入る点は沈めて隠す
+            let y = if d < 0.0 { c - 6.0 } else { c + up };
+            pos.push([wx, y, wz]);
             nor.push(g.to_array());
             col.push([forest, ((OUTER + 20.0 - d) / 50.0).clamp(0.0, 1.0), 0.0, 1.0]);
         }

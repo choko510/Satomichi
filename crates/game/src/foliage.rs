@@ -159,8 +159,8 @@ pub struct Forest {
     laid: (Vec3, u32),
     /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
     paddy: BTreeMap<(i32, i32), bool>,
-    /// 法面の割れ目に生える草（シダ、笹、草、若木）
-    weeds: [Mesh; 4],
+    /// 決まった所に植える草。並びは [`WEEDS`]
+    weeds: Vec<Mesh>,
     pub ready: bool,
 }
 impl Forest {
@@ -170,15 +170,32 @@ impl Forest {
         let far = thin(&near, 3, 1.7);
         ([near, far], mat)
     }
-    /// 決まった所に生えた草を、1つの形にまとめる。`at` は（種類 0〜3、置き方）。
+    /// 決まった所に生えた草を、1つの形にまとめる。`at` は（[`WEEDS`] の番号、置き方）。
     pub fn weeds(&self, at: impl Iterator<Item = (usize, Transform)>) -> (Mesh, Handle<LeafMat>) {
         let mut out = Merge::default();
         for (k, t) in at {
-            out.add(&self.weeds[k % 4], t, |u, _| trunk_code(u));
+            let tint = rnd((t.translation.x * 32.0) as i32, (t.translation.z * 32.0) as i32, 19);
+            // 色味は株ごとに少し変える
+            out.add(&self.weeds[k], t, |u, c| {
+                trunk_code(u);
+                c[2] = (c[2] + tint).fract();
+            });
         }
         (out.mesh(), self.mat.clone())
     }
+    /// [`weeds`](Self::weeds) の、葉を減らして太らせた軽い形。離れて見るときに使う。
+    pub fn weeds_far(&self, at: impl Iterator<Item = (usize, Transform)>) -> Mesh {
+        // 花は、太らせると大きな白い板に見えるので、そのまま残す
+        let (flower, leaf): (Vec<_>, Vec<_>) = at.partition(|a| WEEDS[a.0] == "fleabane_0");
+        let mut out = Merge::default();
+        out.add(&thin(&self.weeds(leaf.into_iter()).0, 3, 1.7), Transform::default(), |_, _| {});
+        out.add(&self.weeds(flower.into_iter()).0, Transform::default(), |_, _| {});
+        out.mesh()
+    }
 }
+/// 決まった所に植える草の種類。はじめの4つは岩場や法面の割れ目に生える。
+pub const WEEDS: [&str; 12] =
+    ["fern_0", "sasa_0", "grass_1", "seedling_0", "grass_0", "mugwort_0", "fleabane_0", "horsetail_0", "plantain_0", "clover_0", "seri_0", "susuki_0"];
 
 /// 倒れていく木。
 #[derive(Component)]
@@ -607,6 +624,7 @@ fn prepare(
     else {
         return;
     };
+    let Some(weeds) = WEEDS.iter().map(|n| raw(n)).collect::<Option<Vec<_>>>() else { return };
     let carpets = [0, 1, 2, 3].map(|k| std::array::from_fn(|g| carpet_mesh(&[&gr, &gr2, &fern, &sasa, &tall, &herb, &young], k, g)));
     let rice_m = [0, 1, 2, 3].map(|k| rice_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k]), k));
     let mat = mats.add(LeafMat {
@@ -681,7 +699,7 @@ fn prepare(
         shown: BTreeMap::new(),
         laid: (Vec3::MAX, 0),
         paddy,
-        weeds: [fern, sasa, gr2, young],
+        weeds,
         ready: false,
     });
 }
@@ -690,7 +708,8 @@ fn prepare(
 fn outer_forest(commands: &mut Commands, sim: &Sim, mat: &Handle<LeafMat>, plain: &Handle<StandardMaterial>, meshes: &mut Assets<Mesh>) {
     const AREA: i32 = 128;
     let play = sim.world.terrain.size as f32 / 4.0;
-    let h = |x: f32, z: f32| macro_at(&sim.feat.macro_h, x, z) / sim_core::METER as f32;
+    let land = crate::ground::far_land(sim);
+    let h = |x: f32, z: f32| macro_at(&land, x, z) / sim_core::METER as f32;
     let (lo, hi) = (-(FAR as i32) / AREA - 1, (play + FAR) as i32 / AREA + 1);
     let seed = sim.world.cfg.seed;
     for (az, ax) in (lo..=hi).flat_map(|z| (lo..=hi).map(move |x| (z, x))) {
@@ -737,11 +756,29 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, mat: &Handle<LeafMat>, plain
                 hulls.add(look, t);
             }
         }
+        // 遊ぶ範囲のすぐ外は、中から林の足もとが見えるので、低い木も茂らせる
+        if shade {
+            let k = (AREA as f32 / 3.2) as i32;
+            for (j, i) in (0..k).flat_map(|j| (0..k).map(move |i| (j, i))) {
+                let (gx, gz) = (ax * k + i, az * k + j);
+                let (x, z) = ((gx as f32 + rnd(gx, gz, 21)) * AREA as f32 / k as f32, (gz as f32 + rnd(gx, gz, 22)) * AREA as f32 / k as f32);
+                let d = (-x).max(x - play).max((-z).max(z - play));
+                if !(1.0..60.0).contains(&d) || rnd(gx, gz, 23) > 0.75 - d / 100.0 {
+                    continue;
+                }
+                // 田畑には生えない
+                if (h(x - 4.0, z) - h(x + 4.0, z)).hypot(h(x, z - 4.0) - h(x, z + 4.0)) < 0.8 && rnd(gx, gz, 27) < 0.94 {
+                    continue;
+                }
+                let (look, s) = (if rnd(gx, gz, 24) < 0.5 { 3 } else { 10 }, 0.6 + 0.9 * rnd(gx, gz, 25));
+                m.add(look, Vec3::new(x, h(x, z) - 0.15, z), rnd(gx, gz, 26) * std::f32::consts::TAU, s, 1.2);
+            }
+        }
         if m.is_empty() {
             continue;
         }
         commands.spawn(m.bundle(mat, meshes));
-        if shade {
+        if shade && !hulls.idx.is_empty() {
             commands.spawn((Mesh3d(meshes.add(hulls.mesh())), MeshMaterial3d(plain.clone()), Transform::default(), RenderLayers::layer(SHADOW_LAYER)));
         }
     }

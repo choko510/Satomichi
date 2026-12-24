@@ -784,3 +784,29 @@ fn 用水路は水が下り_壁が崩れず_歩いて出られる() {
         }
     }
 }
+
+#[test]
+fn 農道はなだらかで_木にふさがれない() {
+    use sim_core::worldgen::{Canal, farm_tracks};
+    let (w, f) = sim_core::worldgen::generate(Config::default());
+    let t = &w.terrain;
+    let (g, cm) = (METER_G as i64, METER as i64 / 100);
+    let tracks = farm_tracks(&f.canals, &f.roads);
+    assert_eq!(tracks.len(), 4);
+    for line in &tracks {
+        let mut last: Option<i64> = None;
+        for s in line.windows(2) {
+            // 1m ごとに進む
+            let n = ((s[1][0] - s[0][0]).abs().max((s[1][1] - s[0][1]).abs()) / g).max(1);
+            for k in 0..n {
+                let q = [0, 1].map(|i| s[0][i] + (s[1][i] - s[0][i]) * k / n);
+                assert!(f.trees.iter().all(|t| (t.x as i64 - q[0]).abs().max((t.z as i64 - q[1]).abs()) > g * 11 / 10), "木がある {q:?}");
+                // 水路の壁や水の上を通らない。暗渠の上だけを渡る
+                assert!(f.canals.iter().all(|c| c.near(q, Canal::HALF).is_none()), "水路の上 {q:?}");
+                let h = t.height(t.idx((q[0] / 256) as i32, (q[1] / 256) as i32)) as i64;
+                assert!(last.is_none_or(|l| (h - l).abs() < 15 * cm), "段がある {q:?} {}", h - last.unwrap());
+                last = Some(h);
+            }
+        }
+    }
+}

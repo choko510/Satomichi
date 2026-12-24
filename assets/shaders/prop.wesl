@@ -14,7 +14,7 @@ struct Prop {
     kind: vec4<f32>,
     base: vec4<f32>,
     // 貼る絵の番号（ground.wesl と同じ並び。負なら無し）、1枚の大きさ（m）、
-    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板）、色の残し方
+    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板、12 用水路の古いコンクリート）、色の残し方
     skin: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
@@ -54,6 +54,19 @@ fn skin(layer: u32, q: vec3<f32>, n: vec3<f32>) -> Skin {
     return o;
 }
 
+// 面にちらばる丸い粒。xy = 粒の中心からの向き（縁で1）、z = 粒の内側か、w = 粒ごとの乱数。q は1マスに1粒
+fn dots(q: vec2<f32>, fill: f32, small: f32, big: f32) -> vec4<f32> {
+    let i = floor(q);
+    let h = hash21(i + 0.5);
+    if (h > fill) { return vec4(0.0); }
+    let k = fract(h * 91.7 / fill);
+    let r = mix(small, big, k * k);
+    let c = vec2(hash21(i + 13.5), hash21(i + 31.5)) * (1.0 - 2.0 * r) + r;
+    let d = (q - i - c) / r;
+    let l = length(d * vec2(1.0, mix(0.75, 1.3, fract(k * 7.3))));
+    return vec4(d, 1.0 - smoothstep(0.75, 1.0, l), k);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
@@ -88,7 +101,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let close = 1.0 - smoothstep(12.0, 45.0, away);
     // 面に沿った横の位置。立った面を流れる雨だれに使う
     // 動かないコンクリートや石は、世界の座標で模様を付ける。となりの部品との境目で、汚れが切れない
-    let fixed_ = class_ == 1u;
+    let fixed_ = class_ == 1u || class_ == 12u;
     let mn = select(ln, gn, fixed_);
     // 座標が大きいと模様の計算が荒れて、四角い段が出る。64m ごとに折り返して小さく保つ（折り返しなので継ぎ目はない）
     let u = select(q, abs(fract(p / 64.0) * 64.0 - 32.0), fixed_);
@@ -121,6 +134,89 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let moss = smoothstep(0.5, 0.7, fbm3(u * 0.8 + 9.0) * 0.4 + fbm3(u * 2.7 + 19.0) * 0.17 + vnoise3(u * 11.0) * 0.18 + up * 0.22 + smoothstep(1.6, 0.0, q.y) * 0.13);
         base = vec4(mix(base.rgb, vec3(0.058, 0.072, 0.028), moss * 0.78), 1.0);
         pbr.material.perceptual_roughness = 0.93;
+    } else if (class_ == 12u) {
+        // 用水路：長く水と雨にさらされたコンクリート。頂点色は G 角、B 水ぎわの湿り。UV の y は、壁の上端から下がった長さ（m）
+        var fall = saturate(-q.y);
+        // 壁に沿った横の位置。面の向きから求めると、角の丸みで筋が曲がるので、壁では UV の x（100 + 距離）を使う
+        var side = select(u.x, u.z, abs(mn.x) > abs(mn.z));
+@if(VERTEX_UVS_A) {
+        if (in.uv.x > 50.0) {
+            fall = in.uv.y;
+            side = abs(fract(in.uv.x / 64.0) * 64.0 - 32.0);
+        }
+}
+        let drips = fbm2(vec2(side * 3.1, u.y * 0.28)) * 0.6 + vnoise2(vec2(side * 17.0, u.y * 0.7)) * 0.4;
+        let big = fbm3(u * 0.7);
+        let mid = fbm3(u * 3.1 + 7.0);
+        let fine = vnoise3(u * 37.0);
+        let clay = prop.base.rgb;
+        // 1. セメントの肌が洗われて、砂と砂利が出ている。上を向いた面と角ほど進む
+        let worn = smoothstep(0.44, 0.6, mid * 0.62 + big * 0.38 + up * 0.09 + c.g * 0.12);
+        let r = skin(12u, q / 0.62, ln);
+        let rg = dot(r.color, vec3(0.2126, 0.7152, 0.0722));
+        base = vec4(mix(base.rgb, clay * mix(vec3(1.0), r.color / max(rg, 0.02), 0.45) * clamp(rg / 0.33, 0.3, 1.7), worn * 0.85), 1.0);
+        bump = mix(bump, r.normal * 1.5, worn);
+        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(mix(1.0, r.ao, worn)));
+        // 面の上の2つの向き（世界の座標）
+        let flat_ = up > 0.7;
+        let tx = select(normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)), vec3(1.0, 0.0, 0.0), flat_);
+        let ty = select(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), flat_);
+        let f2 = select(vec2(side, u.y), u.xz, flat_);
+        var tilt = vec2(0.0);
+        if (close > 0.0) {
+            // 2. 出てきた砂利。色も明るさも1粒ずつ違う
+            let g1 = dots(f2 * 47.0, 0.62, 0.2, 0.47);
+            let g2 = dots(f2 * 83.0 + 5.3, 0.55, 0.22, 0.46);
+            let on = smoothstep(0.35, 0.75, worn) * close;
+            let s1 = g1.z * on;
+            let s2 = g2.z * on * (1.0 - g1.z);
+            base = vec4(mix(base.rgb, clay * mix(vec3(0.34, 0.34, 0.36), vec3(1.5, 1.42, 1.25), g1.w), s1 * 0.75), 1.0);
+            base = vec4(mix(base.rgb, clay * mix(vec3(0.42, 0.39, 0.36), vec3(1.35, 1.3, 1.2), g2.w), s2 * 0.6), 1.0);
+            tilt += g1.xy * s1 * 0.5 + g2.xy * s2 * 0.4;
+            // 3. 型枠の肌に残った気泡の穴
+            let hole = dots(f2 * vec2(29.0, 33.0) + 1.7, 0.2, 0.07, 0.24);
+            let h = hole.z * (1.0 - worn) * close * steep;
+            base = vec4(base.rgb * (1.0 - h * 0.72), 1.0);
+            tilt -= hole.xy * h * 0.6;
+            // 4. 細いひび
+            let way = fbm2(f2 * 0.8 + 40.0) + (vnoise2(f2 * 6.0) - 0.5) * 0.09 + (vnoise2(f2 * 23.0) - 0.5) * 0.03;
+            let crack = (1.0 - smoothstep(0.0, 0.004, abs(way - 0.5))) * smoothstep(0.54, 0.62, fbm2(f2 * 0.31 + 9.0)) * close;
+            base = vec4(base.rgb * (1.0 - crack * 0.7), 1.0);
+        }
+        base = vec4(base.rgb * mix(0.78, 1.14, big) * mix(0.9, 1.08, fine), 1.0);
+        // 5. 黒い汚れ：上を向いた面はまだらに、壁は上端から筋になって流れる
+        let soot = smoothstep(0.38, 0.66, mid * 0.5 + big * 0.3 + fine * 0.22) * smoothstep(0.35, 0.8, up) * 0.72;
+        let run_down = smoothstep(0.4, 0.66, drips + 0.1 * exp(-fall * 7.0)) * steep * mix(0.35, 0.86, exp(-fall * 2.2));
+        base = vec4(mix(base.rgb, vec3(0.03, 0.028, 0.022) * mix(0.8, 1.5, fine), max(soot, run_down)), 1.0);
+        // 6. すみの汚れ
+        base = vec4(base.rgb * mix(0.45, 1.0, smoothstep(0.15, 0.9, c.r + (mid - 0.5) * 0.4)), 1.0);
+        // 7. 水ぎわ：ぬれて黒く、藻で緑がかる。いちばん上には、水が乾いた白い筋が残る
+        let wetline = c.b + (mid - 0.5) * 0.42 + (fine - 0.5) * 0.12;
+        let soaked = smoothstep(0.42, 0.6, wetline);
+        let scale_ = smoothstep(0.26, 0.38, wetline) * (1.0 - smoothstep(0.4, 0.5, wetline)) * steep * smoothstep(0.35, 0.6, fbm2(vec2(side * 2.3, 3.0)));
+        base = vec4(mix(base.rgb, vec3(0.42, 0.4, 0.34), scale_ * 0.45), 1.0);
+        let algae = mix(vec3(0.03, 0.027, 0.017), vec3(0.036, 0.052, 0.014), smoothstep(0.35, 0.65, fbm2(vec2(side * 1.7, u.y * 6.0) + 21.0)));
+        base = vec4(mix(base.rgb, mix(base.rgb * 0.34, algae, 0.72), soaked), 1.0);
+        // 8. 地衣：灰緑と黄土色の、丸い斑点。日の当たる上の面と角に多い
+        let shell = max(smoothstep(0.3, 0.9, up), c.g) * (1.0 - soaked);
+        if (shell > 0.0) {
+            let w2 = f2 + (vec2(vnoise2(f2 * 42.0), vnoise2(f2 * 42.0 + 9.0)) - 0.5) * 0.022;
+            let l1 = dots(w2 * 11.0, 0.7, 0.1, 0.46);
+            let l2 = dots(w2 * 21.0 + 3.3, 0.55, 0.12, 0.46);
+            let where1 = smoothstep(0.47, 0.6, fbm2(f2 * 0.9 + 70.0));
+            let where2 = smoothstep(0.45, 0.58, fbm2(f2 * 1.4 + 33.0) + c.g * 0.06);
+            let ring = mix(0.72, 1.1, smoothstep(0.4, 0.9, length(l1.xy)));
+            base = vec4(mix(base.rgb, mix(vec3(0.18, 0.2, 0.15), vec3(0.28, 0.29, 0.235), l1.w) * ring, l1.z * where1 * shell * 0.75), 1.0);
+            base = vec4(mix(base.rgb, mix(vec3(0.17, 0.12, 0.035), vec3(0.24, 0.185, 0.07), l2.w), l2.z * where2 * shell * 0.7), 1.0);
+        }
+        // 9. 苔：角、継ぎ目、陰に、こんもりと付く
+        let tuft = vnoise3(u * 71.0);
+        let moss = smoothstep(0.56, 0.66, fbm3(u * 1.6 + 9.0) * 0.52 + vnoise3(u * 8.3) * 0.2 + tuft * 0.08 + c.g * 0.13 + (1.0 - c.r) * 0.22 + up * 0.05) * (1.0 - soaked * 0.7);
+        base = vec4(mix(base.rgb, mix(vec3(0.026, 0.042, 0.009), vec3(0.105, 0.125, 0.026), tuft * 0.75 + fine * 0.25), moss * 0.94), 1.0);
+        tilt = tilt * (1.0 - moss) + (vec2(tuft, vnoise3(u.zxy * 71.0 + 5.0)) - 0.5) * moss * 1.6 * close;
+        let world_tilt = tx * tilt.x + ty * tilt.y;
+        bump = bump * (1.0 - moss * 0.8) + vec3(dot(world_tilt, m[0].xyz), dot(world_tilt, m[1].xyz), dot(world_tilt, m[2].xyz)) / length(m[1].xyz);
+        pbr.material.perceptual_roughness = mix(mix(0.9, 0.97, moss), 0.3, soaked * (1.0 - moss));
     } else if (class_ == 4u) {
         // 瓦：1枚ごとに焼き色が違い、重なりの下に影が入る
         let tile = vec2(floor(run / 0.27), floor(q.y / 0.16));

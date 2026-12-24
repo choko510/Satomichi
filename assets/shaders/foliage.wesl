@@ -126,7 +126,7 @@ fn hue(code: u32, v: f32) -> vec3<f32> {
     if (code == 12u || code == 20u) { return mix(vec3(0.78, 0.86, 0.6), vec3(1.2, 1.05, 0.62), v); }
     let conifer = code <= 1u || code == 11u || code == 5u || code == 6u || code == 15u || code == 16u || code == 19u;
     if (conifer) { return mix(vec3(0.44, 0.58, 0.46), vec3(0.86, 0.86, 0.58), v); }
-    let broad = code == 2u || code == 3u || code == 4u || code == 10u || code >= 15u || code == 7u;
+    let broad = code == 2u || code == 3u || code == 4u || code == 10u || (code >= 15u && code <= 24u) || code == 7u;
     if (!broad) { return mix(vec3(0.7, 0.88, 0.78), vec3(1.32, 1.12, 0.78), v); }
     return mix(vec3(0.72, 0.88, 0.56), vec3(1.75, 1.46, 0.72), v) * mix(vec3(1.0), vec3(1.5, 1.32, 0.8), smoothstep(0.8, 0.95, fract(v * 13.7)));
 }
