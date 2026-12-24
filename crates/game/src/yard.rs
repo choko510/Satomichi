@@ -27,17 +27,24 @@ const fn kind(model: &'static str, label: &'static str, half: [f32; 3], hard: bo
 }
 
 /// 選べる小物。ホイールで選ぶ順。
-pub const KINDS: [Kind; 23] = [
+pub const KINDS: [Kind; 30] = [
     kind("cone", "カラーコーン", [0.2, 0.37, 0.2], false),
     kind("barricade", "バリケード", [0.6, 0.41, 0.27], false),
+    kind("pipe_guard", "単管バリケード", [0.9, 0.42, 0.28], false),
+    kind("drum_guard", "クッションドラム", [0.31, 0.43, 0.31], false),
     kind("animal", "タヌキのバリケード", [0.25, 0.47, 0.27], false),
     kind("barpipe", "バリケードの単管", [0.8, 0.3, 0.1], false),
     kind("conebar", "コーンバー", [0.99, 0.36, 0.12], false),
     kind("fence_safety", "安全フェンス", [0.96, 0.9, 0.3], false),
     kind("wall_panel", "仮囲い", [1.5, 1.5, 0.12], false),
     kind("gate", "ゲート", [2.26, 0.8, 0.1], false),
-    kind("sign_work", "お知らせの看板", [0.6, 0.92, 0.15], false),
-    kind("sign_stop", "止まれの看板", [0.35, 0.85, 0.15], false),
+    kind("sign_work", "お知らせの看板", [0.55, 0.87, 0.25], false),
+    kind("sign_keepout", "立入禁止の看板", [0.29, 0.8, 0.28], false),
+    kind("sign_vehicle", "工事用車両出入口の看板", [0.29, 0.8, 0.28], false),
+    kind("sign_slow", "徐行の看板", [0.29, 0.8, 0.28], false),
+    kind("arrow_red", "矢印板（赤）", [0.4, 0.24, 0.24], false),
+    kind("arrow_yellow", "矢印板（黄）", [0.4, 0.24, 0.24], false),
+    kind("sign_stop", "通行止めの看板", [0.35, 0.85, 0.15], false),
     kind("sign_arrow", "矢印の看板", [0.4, 0.62, 0.25], false),
     kind("sign_permit", "許可票", [0.52, 0.88, 0.15], false),
     kind("office", "現場事務所", [2.7, 1.5, 1.4], true),
@@ -296,7 +303,7 @@ fn layout(sim: &Sim) -> Vec<Thing> {
         let d = (branch[k + 1] - branch[k]).with_y(0.0).normalize();
         (branch[k] + d.cross(Vec3::Y) * side, f32::atan2(d.x, d.z))
     };
-    for (k, side, name) in [(6, 4.6, "sign_work"), (6, -4.3, "sign_stop"), (7, 5.4, "wall_panel"), (7, -5.4, "wall_panel")] {
+    for (k, side, name) in [(6, 4.6, "sign_work"), (6, -4.3, "sign_stop"), (7, 5.4, "wall_panel"), (7, -5.4, "wall_panel"), (4, 4.4, "sign_vehicle"), (6, -3.4, "sign_keepout"), (3, -4.0, "sign_slow"), (8, 4.3, "drum_guard"), (8, -1.0, "drum_guard")] {
         let (p, a) = on(k, side);
         put(name, p, a, UNTIL_OPEN);
     }
@@ -314,6 +321,10 @@ fn layout(sim: &Sim) -> Vec<Thing> {
     }
     let (p, a) = on(1, 6.0);
     put("sign_arrow", p, a + 0.3, UNTIL_OPEN);
+    for (k, side, name) in [(10, -4.6, "pipe_guard"), (12, -4.6, "pipe_guard")] {
+        let (p, a) = on(k, side);
+        put(name, p, a + FRAC_PI_2, UNTIL_OPEN);
+    }
     // 重機が通る道に敷いた鉄板
     for (x, z) in [(-9.0, 2.0), (-9.0, 3.6), (-2.9, 2.0), (-2.9, 3.6)] {
         put("plate_road", y(x, z), FRAC_PI_2, FLAT);
@@ -323,7 +334,7 @@ fn layout(sim: &Sim) -> Vec<Thing> {
     let v: Vec<Vec3> = sim.feat.roads[2].points.iter().map(|p| feature_point(*p)).collect();
     let d = (v[1] - v[0]).with_y(0.0).normalize();
     let (r, back) = (d.cross(Vec3::Y), f32::atan2(-d.x, -d.z));
-    for (s, side, name) in [(5.0, -1.7, "barricade"), (5.0, 0.0, "barricade"), (5.0, 1.7, "barricade"), (4.2, 3.1, "sign_stop"), (4.0, -3.6, "sign_work"), (6.2, -2.3, "cone"), (6.2, 2.3, "cone"), (6.2, 0.0, "cone")] {
+    for (s, side, name) in [(5.0, -1.7, "barricade"), (5.0, 0.0, "barricade"), (5.0, 1.7, "barricade"), (4.2, 3.1, "sign_stop"), (4.0, -3.6, "sign_work"), (6.2, -2.3, "cone"), (6.2, 2.3, "cone"), (6.2, 0.0, "cone"), (5.6, -0.85, "arrow_red"), (5.6, 0.85, "arrow_yellow"), (4.4, 4.2, "sign_keepout")] {
         put(name, goal + d * s + r * side, back + PI * f32::from(name == "none"), UNTIL_OPEN);
     }
     // 崖の2か所の置き場。奥の壁ぎわに、小さくまとめる

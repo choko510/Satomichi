@@ -69,7 +69,18 @@ pub fn views(sim: &Sim) -> Vec<View> {
         };
         v(name, p(a), p(b), hour, 0.0, 0.2)
     };
+    // 工事の入口：看板、仮囲い、ゲート
+    let way: Vec<Vec3> = sim.feat.roads[1].points.iter().map(|p| crate::sim::feature_point(*p)).collect();
+    let beside = |k: usize, side: f32, up: f32| way[k] + (way[k + 1] - way[k]).with_y(0.0).normalize().cross(Vec3::Y) * side + Vec3::Y * up;
+    // 集落の側の行き止まり
+    let goal = crate::sim::feature_point(sim.feat.places[0].goal);
+    let out = (crate::sim::feature_point(sim.feat.roads[2].points[1]) - crate::sim::feature_point(sim.feat.roads[2].points[0])).with_y(0.0).normalize();
     vec![
+        v("gate", beside(4, 3.4, 1.7), beside(7, 2.9, 1.3), 13.0, 0.0, 0.2),
+        v("signs", beside(2, 0.6, 1.6), beside(6, -0.6, 0.9), 11.0, 0.0, 0.2),
+        v("closed", goal + out * 10.5 + Vec3::Y * 1.7, goal + out * 4.0 + Vec3::Y * 0.6, 11.0, 0.0, 0.2),
+        v("fence", yard + Vec3::new(-8.6, 1.6, -9.0), yard + Vec3::new(-12.6, 0.9, -12.2), 13.0, 0.0, 0.2),
+        v("notice", beside(5, 4.4, 1.5), beside(6, 4.6, 1.05), 13.0, 0.0, 0.2),
         v("road", road[k] + Vec3::Y * 1.7, road[k + 4] + Vec3::Y * 5.0, 15.0, 0.0, 0.2),
         v("digger", l.at(face - 13.5) + Vec3::Y * 1.9 + r * 0.6, l.at(face - 4.0) + Vec3::Y * 1.9 - r * 0.8, 9.0, 0.0, 0.2),
         v("yard", l.at(20.0) + Vec3::Y * 2.4 + r * 6.0, l.at(33.0) + Vec3::Y * 1.2 - r * 1.0, 14.6, 0.0, 0.2),

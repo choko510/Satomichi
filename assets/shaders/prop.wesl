@@ -14,7 +14,7 @@ struct Prop {
     kind: vec4<f32>,
     base: vec4<f32>,
     // 貼る絵の番号（ground.wesl と同じ並び。負なら無し）、1枚の大きさ（m）、
-    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン）、色の残し方
+    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板）、色の残し方
     skin: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
@@ -96,7 +96,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う
     let own = select(m[3].xz, vec2(0.0), fixed_);
     var drips = 0.0;
-    if (steep > 0.0 && class_ != 3u && class_ != 4u && (class_ < 7u || class_ == 10u)) {
+    if (steep > 0.0 && class_ != 3u && class_ != 4u && (class_ < 7u || class_ >= 10u)) {
         drips = fbm2(vec2(run * 3.1, u.y * 0.28) + own) * 0.6 + vnoise2(vec2(run * 17.0, u.y * 0.7) + own.yx) * 0.4;
     }
     var bump = vec3(0.0);
@@ -154,8 +154,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     if (class_ == 10u) {
         // 看板：うすい雨だれと、日焼け
-        base = vec4(base.rgb * (1.0 - smoothstep(0.5, 0.75, drips) * steep * 0.3) * mix(0.8, 1.05, fbm3(q * 3.0)), 1.0);
+        base = vec4(base.rgb * (1.0 - smoothstep(0.5, 0.75, drips) * steep * 0.1) * mix(0.93, 1.03, fbm3(q * 3.0)), 1.0);
         pbr.material.perceptual_roughness = 0.5;
+    } else if (class_ == 11u) {
+        // 塗った板（仮囲い、看板の地、柵、標識の柱）：動かないので泥はかぶらない。手入れされた、ほぼきれいな面。
+        // 大きな1枚の面では、頂点色の角のはげが面いっぱいに広がるので使わない
+        let n = fbm3(q * 1.3);
+        base = vec4(base.rgb * mix(0.97, 1.01, n) * (1.0 - smoothstep(0.5, 0.78, drips) * steep * 0.03), 1.0);
+        // 地面から20cmほどに、うっすらと土ぼこり
+        let film = exp(-max(q.y, 0.0) / 0.08) * steep * mix(0.1, 0.25, n) * prop.kind.y;
+        base = vec4(mix(base.rgb, vec3(0.2, 0.165, 0.12), film), 1.0);
+        pbr.material.perceptual_roughness *= mix(0.9, 1.15, n);
     }
     if (kind == 0u && (class_ == 0u || class_ == 2u || class_ == 3u || class_ == 7u)) {
         let n = fbm3(q * 2.3);

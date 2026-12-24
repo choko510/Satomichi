@@ -45,6 +45,10 @@ pub struct PropExt {
 
 /// 素材の名前から、貼る絵と質感を決める。番号の意味は prop.wesl の `skin`。
 fn skin_of(name: &str) -> Vec4 {
+    skin_in("", name)
+}
+/// `file` のモデルの中での質感。動かない物の塗った板は、重機のように泥をかぶらない。
+fn skin_in(file: &str, name: &str) -> Vec4 {
     let (layer, size, class, keep) = match name {
         "concrete" | "ash" | "old" | "moss" => (18, 2.2, 1, 0.35),
         "stone" => (12, 1.4, 1, 0.3),
@@ -53,6 +57,7 @@ fn skin_of(name: &str) -> Vec4 {
         "plaster" | "cream" => (16, 1.6, 6, 0.0),
         "tin" | "tin_blue" => (-1, 1.0, 9, 0.0),
         "rock" => (0, 0.9, 8, 0.0),
+        "white" | "panel" | "blue" | "green" | "aqua" | "stripe" | "cone" if matches!(file, "props" | "site" | "works" | "village") => (-1, 1.0, 11, 0.0),
         "white" | "persimmon" | "ivory" | "stripe" | "frame" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
         "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
         "rubber" | "belt" | "dark" | "seat" => (-1, 1.0, 7, 0.0),
@@ -330,7 +335,7 @@ fn load(
                         params: PropParams {
                             kind: Vec4::new(kind, if machine { 1.0 } else if work { 0.85 } else { 0.5 }, if machine { 0.55 } else if work { 0.6 } else { 0.35 }, 0.0),
                             base: color.to_linear().to_vec4(),
-                            skin: skin_of(short),
+                            skin: skin_in(file, short),
                         },
                         light: ground.light.clone(),
                         info: info.clone(),
@@ -491,7 +496,21 @@ fn village(
     let mut poles: Vec<Vec<Transform>> = Vec::new();
     for (i, side) in [(0, -5.2), (2, -4.4)] {
         let mut row = Vec::new();
-        walk(&road(i), 34.0, side, &mut |_, p, d| {
+        walk(&road(i), 34.0, side, &mut |_, mut p, d| {
+            // 分かれ道の口に立たないよう、道に沿ってずらす
+            let on_road = |p: Vec3| {
+                sim.feat.roads.iter().enumerate().filter(|(k, _)| *k != i).any(|(_, r)| {
+                    let half = r.half as f32 / 1024.0 + 1.0;
+                    r.points.windows(2).any(|w| {
+                        let (a, b) = (crate::sim::feature_point(w[0]).xz(), crate::sim::feature_point(w[1]).xz());
+                        let t = ((p.xz() - a).dot(b - a) / (b - a).length_squared().max(1e-3)).clamp(0.0, 1.0);
+                        p.xz().distance(a.lerp(b, t)) < half
+                    })
+                })
+            };
+            if let Some(q) = [0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0].map(|s| p + d * s).into_iter().find(|q| !on_road(*q)) {
+                p = q;
+            }
             let t = Transform::from_xyz(p.x, sim.surface(p.x, p.z), p.z).looking_to(d, Vec3::Y);
             models.spawn(&mut commands, "pole", t);
             row.push(t);
