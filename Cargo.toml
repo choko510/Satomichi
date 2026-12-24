@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["reference"]
+exclude = ["reference", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,10 @@ publish = false
 [workspace.dependencies]
 sim_core = { path = "crates/sim_core" }
 sim_gpu = { path = "crates/sim_gpu" }
+
+# 1か所だけ直した写し。理由は vendor/sp-fidelity/Cargo.toml
+[patch.crates-io]
+sp-fidelity = { path = "vendor/sp-fidelity" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

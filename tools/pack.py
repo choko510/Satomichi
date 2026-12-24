@@ -13,7 +13,10 @@ out = root / "dist" / "SATOMICHI"
 home = Path.home()
 flags = ["-Ctarget-feature=+crt-static", f"--remap-path-prefix={home}=~", f"--remap-path-prefix={root}=."]
 env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
-subprocess.run(["cargo", "build", "--profile", "dist", "-p", "game", "--target-dir", "target/pack"], env=env, check=True)
+# DLSS は、SDK を手元に置いた人（規約に同意した人）の配布版にだけ入る
+sdk = root / "sdk/DLSS"
+dlss = (sdk / "lib/Windows_x86_64/rel/nvngx_dlss.dll").exists() and "--no-dlss" not in sys.argv
+subprocess.run(["cargo", "build", "--profile", "dist", "-p", "game", "--target-dir", "target/pack", *(["--features", "dlss"] if dlss else [])], env=env, check=True)
 
 version = re.search(r"const VERSION: u32 = (\d+)", (root / "crates/game/src/textures.rs").read_text("utf-8"))[1]
 baked = [f"{s}_{k}_v{version}.bc7" for s in ("ground", "foliage", "scan") for k in (0, 1)]
@@ -28,6 +31,8 @@ if out.exists():
     shutil.rmtree(out)
 (out / "assets/baked").mkdir(parents=True)
 shutil.copy2(root / "target/pack/dist/game.exe", out)
+if dlss:
+    shutil.copy2(sdk / "lib/Windows_x86_64/rel/nvngx_dlss.dll", out)
 for d in ("models", "shaders", "fonts"):
     shutil.copytree(root / "assets" / d, out / "assets" / d)
 shutil.copy2(root / "assets/LICENSES.md", out / "assets")
@@ -45,6 +50,20 @@ with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
             if t.is_file() and re.match(r"(?i)(licen[sc]e|copying|notice)", t.name):
                 f.write(f"\n--- {t.name}\n{t.read_text('utf-8', 'replace')}\n")
 
+    f.write(f"\n{'=' * 70}\nsp-fidelity 0.3.8（vendor/sp-fidelity）  MIT  https://github.com/stevepryde/sp-fidelity\n\n")
+    f.write((root / "vendor/sp-fidelity/LICENSE.txt").read_text("utf-8"))
+    if dlss:
+        # DLSS Programming Guide 9.5節の表記。DLL を配るときに添える決まり
+        f.write(f"\n{'=' * 70}\nNVIDIA DLSS SDK 310.9.16（nvngx_dlss.dll）  https://github.com/NVIDIA/DLSS\n\n"
+                "NVIDIA and the NVIDIA logo are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries. "
+                "Other company and product names may be trademarks of the respective companies with which they are associated.\n"
+                "© 2018-2020 NVIDIA Corporation. All rights reserved. www.nvidia.com\n\n"
+                "This DLL may be used only as part of this game.\n\n")
+        guide = root / "sdk/dlss_third_party.txt"
+        if not guide.exists():
+            sys.exit(f"{guide} がありません。DLSS Programming Guide の9.6節（中で使われている部品の規約）を、文字で写して置いてください")
+        f.write(guide.read_text("utf-8"))
+
 (out / "はじめに.txt").write_text(
     "里道 -SATOMICHI-\n\n"
     "1. zip を右クリックして「すべて展開」を選ぶ（zip の中から直接は開けません）\n"
@@ -52,7 +71,9 @@ with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
     "game.exe と assets フォルダは、いつも同じ場所に置いてください。\n"
     "保存は、同じ場所の saves フォルダに入ります。\n"
     "落ちたときは、同じ場所の error.txt に理由が残ります。\n\n"
-    "目安の環境：Windows 10 / 11（64bit）、RTX 4060 Ti（8GB）くらいのGPU。GPUのドライバーは新しいものにしてください。\n",
+    "目安の環境：Windows 10 / 11（64bit）、RTX 4060 Ti（8GB）くらいのGPU。GPUのドライバーは新しいものにしてください。\n"
+    "画面が粗い、または重いときは、設定の「拡大」を切り替えてください"
+    + ("（DLSS は NVIDIA RTX のGPUだけで選べます）。\n" if dlss else "。\n"),
     encoding="utf-8-sig")
 
 files = [p for p in out.rglob("*") if p.is_file()]

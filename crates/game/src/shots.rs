@@ -2,6 +2,7 @@
 
 use crate::demo;
 use crate::sim::Sim;
+use crate::ui::{Page, Ui};
 use crate::sky::{MainCamera, Sky};
 use crate::voxels::VoxelView;
 use bevy::{
@@ -108,6 +109,7 @@ fn run(
     voxels: Res<VoxelView>,
     warm: Res<crate::warm::Warm>,
     mut sky: ResMut<Sky>,
+    mut ui: ResMut<Ui>,
     mut cams: Query<&mut Transform, With<MainCamera>>,
     pending: Query<(), With<Screenshot>>,
     time: Res<Time<Real>>,
@@ -132,6 +134,10 @@ fn run(
             .into_iter()
             .filter(|v| only.as_ref().is_none_or(|o| o.split(',').any(|p| p == v.name)))
             .collect();
+        for v in &named {
+            // 「名前:座標」の形で、近くの場所を撮り直すときに使う
+            info!("視点 {} 目 {:.1} 先 {:.1}", v.name, v.eye, v.look);
+        }
         shots.views.extend(named);
     }
     if shots.i >= shots.views.len() {
@@ -169,6 +175,16 @@ fn run(
     sky.ev = v.ev;
     sky.instant = true;
     sky.mist = v.mist;
+    // 「settings:座標」のように名付けると、その場所を背にして、メニューを撮る
+    ui.page = match v.name {
+        "loading" => Page::Loading,
+        "title" => Page::Title,
+        "settings" => Page::Settings,
+        "about" => Page::About,
+        "help" => Page::Help,
+        _ => Page::Play,
+    };
+    ui.hidden = ui.page == Page::Play;
     if !voxels.is_idle() || !warm.ready {
         shots.frames = 0;
         shots.since = time.elapsed_secs();

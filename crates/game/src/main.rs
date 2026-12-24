@@ -28,6 +28,9 @@ mod tracks;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod upscaler;
+#[cfg(feature = "dlss")]
+mod dlss;
 mod voxels;
 mod warm;
 mod trouble;
@@ -62,6 +65,8 @@ pub struct Args {
     pub bench: Option<Option<String>>,
     /// 画質（0〜2）。設定より優先する
     pub quality: Option<u8>,
+    /// 拡大のしかた（upscaler::Way の番号）。設定より優先する
+    pub way: Option<u8>,
     /// 撮影や計測で、この保存ファイルの世界を使う
     world: Option<String>,
 }
@@ -89,6 +94,7 @@ fn parse() -> Args {
             "--bot" => a.bot = Some(value(i).unwrap_or_else(|| "all".into())),
             "--speed" => a.speed = value(i).and_then(|s| s.parse().ok()).unwrap_or(1.0),
             "--quality" => a.quality = value(i).and_then(|s| s.parse().ok()),
+            "--way" => a.way = value(i).and_then(|s| s.parse().ok()),
             "--record" => a.record = value(i),
             "--world" => a.world = value(i),
             "--replay" => a.replay = value(i),
@@ -114,6 +120,8 @@ fn main() {
         move || make(&a)
     })));
     let mut app = App::new();
+    #[cfg(feature = "dlss")]
+    app.add_plugins(dlss::InitPlugin);
     app.add_plugins(
         DefaultPlugins
             .set(AssetPlugin { file_path: textures::asset_dir().to_string_lossy().into_owned(), ..default() })

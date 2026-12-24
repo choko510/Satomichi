@@ -1,3 +1,9 @@
 # 組み立ての最後の工程を速くする
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
+
+# DLSS を組み込むとき（--features dlss）だけ使う。sdk/ の中身はリポジトリに入れない（README.md）
+[env]
+DLSS_SDK = { value = "sdk/DLSS", relative = true }
+VULKAN_SDK = { value = "sdk/vulkan", relative = true }
+LIBCLANG_PATH = { value = "sdk/clang/libclang-18.1.1.data/platlib/clang/native", relative = true }

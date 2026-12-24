@@ -9,6 +9,7 @@ use crate::player::{Local, Notice, Players, Tool};
 use crate::save::{Everything, dir, slot};
 use crate::sim::Sim;
 use crate::sky::{MainCamera, Sky};
+use crate::upscaler::Way;
 use bevy::{
     picking::hover::Hovered,
     prelude::*,
@@ -32,6 +33,7 @@ pub enum Page {
     Pause,
     Settings,
     Help,
+    About,
 }
 
 #[derive(Resource)]
@@ -49,7 +51,7 @@ impl Ui {
     pub fn over_title(&self) -> bool {
         match self.page {
             Page::Title | Page::Loading => true,
-            Page::Settings | Page::Help => self.back == Page::Title,
+            Page::Settings | Page::Help | Page::About => self.back == Page::Title,
             Page::Play | Page::Pause => false,
         }
     }
@@ -65,10 +67,12 @@ pub struct Settings {
     pub fullscreen: bool,
     pub hints: bool,
     pub quality: u8,
+    /// 拡大のしかた（upscaler::Way の番号）
+    pub way: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1 }
+        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1, way: 0 }
     }
 }
 impl Settings {
@@ -83,6 +87,7 @@ impl Settings {
         self.sensitivity = fix(self.sensitivity, 0.2, 3.0, d.sensitivity);
         self.fov = fix(self.fov, 50.0, 98.0, d.fov);
         self.quality = self.quality.min(2);
+        self.way = Way::of(self.way) as u8;
         self
     }
     fn save(&self) {
@@ -117,6 +122,7 @@ enum Item {
     Full,
     Hints,
     Quality,
+    Way,
     Hour,
     Mist,
 }
@@ -213,7 +219,7 @@ fn keys(
         ui.page = match ui.page {
             Page::Play => Page::Pause,
             Page::Pause => Page::Play,
-            Page::Settings | Page::Help => ui.back,
+            Page::Settings | Page::Help | Page::About => ui.back,
             p => p,
         };
     }
@@ -333,6 +339,7 @@ fn pressed(
                 Item::Full => set.fullscreen = d > 0,
                 Item::Hints => set.hints = d > 0,
                 Item::Quality => set.quality = (set.quality as i32 + d).clamp(0, 2) as u8,
+                Item::Way => set.way = Way::of(set.way).step(d) as u8,
                 Item::Hour => {
                     all.sky.speed = 0.0;
                     all.sky.hour = (all.sky.hour + d as f32 * 0.5).rem_euclid(24.0);
@@ -452,6 +459,7 @@ fn pages(
             Page::Loading => {
                 p.spawn(text(&h, 84.0, PAPER, "里道"));
                 p.spawn(text(&b, 22.0, DIM, "山を作っています"));
+                nvidia(p, &b);
             }
             Page::Title => {
                 p.spawn(text(&h, 128.0, PAPER, "里道"));
@@ -462,7 +470,9 @@ fn pages(
                 button(p, "新しく始める", Act::Start);
                 button(p, "設定", Act::Go(Page::Settings));
                 button(p, "操作のしかた", Act::Go(Page::Help));
+                button(p, "この作品について", Act::Go(Page::About));
                 button(p, "終わる", Act::Quit);
+                nvidia(p, &b);
             }
             Page::Pause => {
                 head(p, "一休み");
@@ -488,6 +498,7 @@ fn pages(
                     ("視点の速さ", format!("{:.1}", set.sensitivity), Item::Sensitivity),
                     ("視野の広さ", format!("{:.0}度", set.fov), Item::Fov),
                     ("画質", ["軽い", "標準", "高い"][set.quality as usize].into(), Item::Quality),
+                    ("拡大", Way::of(set.way).usable().name().into(), Item::Way),
                     ("全画面", if set.fullscreen { "入" } else { "切" }.into(), Item::Full),
                     ("操作の案内", if set.hints { "入" } else { "切" }.into(), Item::Hints),
                     (
@@ -564,9 +575,47 @@ fn pages(
                 p.spawn(Node { height: px(20), ..default() });
                 button(p, "戻る", Act::Back);
             }
+            Page::About => {
+                head(p, "この作品について");
+                let mut rows = vec![
+                    ("ゲームエンジン", "Bevy 0.20（MIT / Apache-2.0）"),
+                    ("画面の拡大", "AMD FidelityFX Super Resolution 3.1 の公開ソース（MIT）を Rust へ移した sp-fidelity"),
+                    ("岩と地面の素材", "Poly Haven（CC0）"),
+                    ("書体", "Zen Kaku Gothic New（SIL Open Font License 1.1）"),
+                ];
+                if cfg!(feature = "dlss") {
+                    rows.insert(2, ("DLSS", "NVIDIA DLSS SDK 310.9.16。© NVIDIA Corporation. All rights reserved."));
+                }
+                for (k, v) in rows {
+                    p.spawn(Node { align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                        r.spawn((text(&h, 21.0, PAPER, k), Node { width: px(210), ..default() }));
+                        r.spawn(text(&b, 21.0, DIM, v));
+                    });
+                }
+                p.spawn((
+                    text(&b, 17.0, DIM, "出てくる重機、看板、会社は、すべて架空のものです。使っている部品の規約は THIRD_PARTY.txt と assets/LICENSES.md にあります。"),
+                    Node { margin: UiRect::top(px(24)), ..default() },
+                ));
+                if cfg!(feature = "dlss") {
+                    p.spawn(text(&b, 15.0, DIM, "NVIDIA, the NVIDIA logo and NVIDIA RTX are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries."));
+                }
+                p.spawn(Node { height: px(20), ..default() });
+                button(p, "戻る", Act::Back);
+            }
             Page::Play => {}
         }
     });
+}
+
+/// DLSS を入れた版では、起動の画面と題字に NVIDIA の表記を載せる（NVIDIA RTX SDKs の規約、別紙の7.1）。
+fn nvidia(p: &mut ChildSpawnerCommands, font: &Handle<Font>) {
+    if cfg!(feature = "dlss") {
+        p.spawn((
+            Node { position_type: PositionType::Absolute, right: px(48), bottom: px(36), align_items: AlignItems::FlexStart, ..default() },
+            // 書体に ™ の字がないので、小さい TM で組む
+            children![text(font, 17.0, PAPER, "NVIDIA RTX"), text(font, 9.0, PAPER, "TM"), text(font, 17.0, DIM, "　Powered by NVIDIA DLSS")],
+        ));
+    }
 }
 
 fn looks(mut q: Query<(&Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor), With<Act>>) {

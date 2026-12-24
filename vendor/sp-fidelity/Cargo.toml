@@ -1,0 +1,14 @@
+# sp-fidelity 0.3.8（MIT、https://github.com/stevepryde/sp-fidelity）の写し。
+# 直したのは1か所：shaders/wgsl/fsr3upscaler/ffx_fsr3upscaler_upsample.wgsl の「SATOMICHI」の所。
+# 構造体の中を指すポインタを関数へ渡すと、naga 30 が Vulkan 用に変換できずに止まるため、写してから渡す。
+# 元の側で直ったら、この写しと、ルートの Cargo.toml の [patch.crates-io] を消す。
+[package]
+name = "sp-fidelity"
+version = "0.3.8"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+frame-generation = []

@@ -50,6 +50,9 @@ struct GroundParams {
 // 履帯の跡：進む向き、板の位相、中心からの横の距離、濃さ
 @group(constants::MATERIAL_BIND_GROUP) @binding(112) var tracks: texture_2d<f32>;
 
+// 直前のコマから、地表が上がった高さ（m）
+@group(constants::MATERIAL_BIND_GROUP) @binding(113) var moved: texture_2d<f32>;
+
 const CELLS_PER_M = 4.0;
 
 fn height_at(c: vec2<i32>) -> f32 {
@@ -114,8 +117,9 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     out.unclipped_depth = out.position.z;
     out.position.z = min(out.position.z, 1.0);
 }
+    // 土の模様は水平の位置に付いているので、崩れる土は「同じ所の高さが変わった」動きとして伝える
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS)
-    out.previous_world_position = out.world_position;
+    out.previous_world_position = vec4(p.x, p.y - textureLoad(moved, clamp(c, vec2(0), vec2<i32>(textureDimensions(moved)) - 1), 0).r, p.z, 1.0);
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = vertex_in.instance_index;
     return out;

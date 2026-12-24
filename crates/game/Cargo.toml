@@ -8,6 +8,10 @@ description = "里道 -SATOMICHI- 本体（Bevy）"
 [lints]
 workspace = true
 
+[features]
+# DLSS（NVIDIA RTX SDKs の規約に同意した人だけが組み立てる）。SDK は sdk/ に置く。README.md
+dlss = ["dep:dlss_wgpu", "dep:uuid", "bevy/raw_vulkan_init"]
+
 [dependencies]
 sim_core.workspace = true
 # 公式の土台。DESIGN.md 4章により 0.20 系に固定
@@ -21,3 +25,10 @@ intel_tex_2 = "0.5"
 # 命令の記録（replays/*.ron）と設定の読み書き。Bevy 本体も使っている版
 ron = "0.12"
 serde = { version = "1", features = ["derive"] }
+# FSR 3.1 の拡大。AMD の公開ソース（MIT）を Rust と WGSL に移したもの。DLL が要らず、どの GPU でも動く。
+# Bevy には依存せず、wgpu 30（Bevy 0.20 と同じ）で動く。版が変わると中の呼び方も変わりうるので固定
+sp-fidelity-wgpu = "=0.3.8"
+sp-fidelity = "=0.3.8"
+# DLSS の呼び出し。Bevy の組織が出しているもので、wgpu 30 用の版。既定では組み込まない
+dlss_wgpu = { version = "=6.0.1", optional = true }
+uuid = { version = "1", features = ["macro-diagnostics"], optional = true }

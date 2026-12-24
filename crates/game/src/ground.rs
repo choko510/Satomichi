@@ -112,6 +112,9 @@ pub struct GroundExt {
     /// 履帯の跡（tracks.rs）
     #[texture(112, sample_type = "float", filterable = false)]
     pub tracks: Handle<Image>,
+    /// 直前のコマから、地表が上がった高さ（m）。動きの情報（モーションベクター）に使う
+    #[texture(113, sample_type = "float", filterable = false, visibility(vertex))]
+    pub moved: Handle<Image>,
     pub mode: Mode,
 }
 
@@ -170,6 +173,7 @@ pub struct GroundMaterials {
     pub tracks: Handle<Image>,
     pub heights: Handle<Image>,
     pub cells: Handle<Image>,
+    moved: Handle<Image>,
     holes: Handle<Image>,
     pub light: Handle<Image>,
     pub tex_a: Handle<Image>,
@@ -363,6 +367,7 @@ pub fn setup(
         holes: images.add(data_image(blocks, blocks, TextureFormat::R8Uint, vec![0; blocks * blocks])),
         lines: images.add(data_image(n, n, TextureFormat::Rgba16Float, lines)),
         tracks: images.add(data_image(n, n, TextureFormat::Rgba8Unorm, vec![0; n * n * 4])),
+        moved: images.add(data_image(n, n, TextureFormat::R16Float, vec![0; n * n * 2])),
         mode: Mode::Height,
     };
     let mut mat = |mode: Mode| {
@@ -386,6 +391,7 @@ pub fn setup(
         tracks: ext.tracks.clone(),
         heights: ext.heights.clone(),
         cells: ext.cells.clone(),
+        moved: ext.moved.clone(),
         holes: ext.holes.clone(),
         light: ext.light.clone(),
         tex_a: ext.tex_a.clone(),
@@ -400,7 +406,8 @@ pub fn setup(
         NotShadowCaster,
     ));
     commands.insert_resource(m);
-    commands.insert_resource(Patches { tiles: t.tiles(), range, faced, ..default() });
+    let sent = (0..n * n).map(|i| height_m(t, i)).collect();
+    commands.insert_resource(Patches { tiles: t.tiles(), range, faced, sent, ..default() });
 }
 
 pub fn half(v: f32) -> u16 {
@@ -517,6 +524,10 @@ struct Patches {
     /// `range` を、区画の段ごと（1辺 16m、32m…）にまとめたもの。`rev` が変わったら作り直す
     wide: Vec<Vec<[f32; 2]>>,
     wide_rev: Option<u32>,
+    /// GPU に送ってある地表の高さ（m）。次に送る高さとの差が、土の動きになる
+    sent: Vec<f32>,
+    /// 直前のコマで土が動いたタイル。止まったら差を 0 に戻す
+    moving: BTreeSet<usize>,
 }
 impl Patches {
     fn gather(&mut self) {
@@ -565,7 +576,9 @@ fn upload_dirty(
     let (Some(mats), Some(mut patches)) = (mats, patches) else { return };
     let tiles = patches.tiles;
     let sim = &mut *sim;
-    if *epoch != sim.epoch {
+    let swapped = *epoch != sim.epoch;
+    let still = std::mem::take(&mut patches.moving);
+    if swapped {
         // 世界が入れ替わった。前の坑口の穴をふさぐ
         *epoch = sim.epoch;
         if sprayed.epoch != sim.epoch {
@@ -590,10 +603,17 @@ fn upload_dirty(
                 sim.dirty_tiles_for_voxels.push([tx as i16, tz as i16]);
                 let mut h = Vec::with_capacity(TILE * TILE * 4);
                 let mut c = Vec::with_capacity(TILE * TILE * 4);
+                let mut d = Vec::with_capacity(TILE * TILE * 2);
+                let mut moved = false;
                 for z in 0..TILE {
                     for x in 0..TILE {
                         let i = (tz * TILE + z) * t.size + tx * TILE + x;
-                        h.extend(height_m(t, i).to_le_bytes());
+                        let now = height_m(t, i);
+                        h.extend(now.to_le_bytes());
+                        let up = if swapped { 0.0 } else { now - patches.sent[i] };
+                        patches.sent[i] = now;
+                        moved |= up != 0.0;
+                        d.extend(half(up).to_le_bytes());
                         let faced = sprayed.cells.get(&(i as u32)).copied().or_else(|| patches.faced[i].then(|| sim.base.height(i)));
                         c.extend(cell_bytes(t, i, faced));
                     }
@@ -601,6 +621,10 @@ fn upload_dirty(
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
                 up.push(&mats.heights, o, s, TILE as u32 * 4, h);
                 up.push(&mats.cells, o, s, TILE as u32 * 4, c);
+                if moved {
+                    patches.moving.insert(tz * tiles + tx);
+                    up.push(&mats.moved, o, s, TILE as u32 * 2, d);
+                }
                 let r = tile_range(t, tx, tz);
                 if patches.range[tz * tiles + tx] != r {
                     patches.range[tz * tiles + tx] = r;
@@ -608,6 +632,10 @@ fn upload_dirty(
                 }
             }
         }
+    }
+    for k in still.difference(&patches.moving) {
+        let o = [(k % tiles * TILE) as u32, (k / tiles * TILE) as u32, 0];
+        up.push(&mats.moved, o, [TILE as u32, TILE as u32, 1], TILE as u32 * 2, vec![0; TILE * TILE * 2]);
     }
     for c in mask.0.drain(..) {
         if patches.holes.insert(c) && c[0] >= 0 && c[1] >= 0 {

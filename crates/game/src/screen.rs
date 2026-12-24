@@ -2,20 +2,22 @@
 //!
 //! Bevy の `MainPassResolutionOverride` を使わないのは、霧、SSAO、接触影が対応していないため。
 //! 3D のカメラを丸ごと別の画像へ向ければ、どれもそのまま正しく動く。
-//! DLSS と FSR 3.1 は、規約の確認が済んだらここに足す（PROGRESS.md）。
+//! FSR 3.1 か DLSS を選ぶと、TAA と輪郭に沿った拡大の代わりに、過去のコマから画面の細かさの絵を組み直す（upscaler.rs）。
 
 use crate::Args;
 use crate::sky::MainCamera;
 use crate::ui::Settings;
+use crate::upscaler::{Upscaler, Way};
 use bevy::{
-    anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening,
+    anti_alias::{contrast_adaptive_sharpening::ContrastAdaptiveSharpening, taa::TemporalAntiAliasing},
     camera::{RenderTarget, visibility::RenderLayers},
     light::{DirectionalLightShadowMap, VolumetricFog},
+    post_process::bloom::Bloom,
     pbr::{ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     prelude::*,
     render::{
         camera::MipBias,
-        render_resource::{AsBindGroup, TextureFormat},
+        render_resource::{AsBindGroup, TextureFormat, TextureUsages},
     },
     shader::ShaderRef,
     sprite_render::{Material2d, Material2dPlugin},
@@ -53,6 +55,26 @@ impl Material2d for Upscale {
     }
 }
 
+/// FSR が組み直した絵を、画面へ出す。
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Present {
+    #[texture(0, filterable = false, sample_type = "float")]
+    #[sampler(1)]
+    full: Handle<Image>,
+    #[texture(2)]
+    lit: Handle<Image>,
+    #[texture(3)]
+    keep: Handle<Image>,
+    /// にじみの強さ（Bloom の intensity）
+    #[uniform(4)]
+    bloom: f32,
+}
+impl Material2d for Present {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/present.wesl".into()
+    }
+}
+
 #[derive(Component)]
 struct Canvas;
 #[derive(Component)]
@@ -63,7 +85,7 @@ const LAYER: RenderLayers = RenderLayers::layer(1);
 pub struct ScreenPlugin;
 impl Plugin for ScreenPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(Material2dPlugin::<Upscale>::default()).add_systems(Startup, setup).add_systems(PreUpdate, fit);
+        app.add_plugins((Material2dPlugin::<Upscale>::default(), Material2dPlugin::<Present>::default(), crate::upscaler::UpscalerPlugin)).add_systems(Startup, setup).add_systems(PreUpdate, fit);
     }
 }
 
@@ -81,10 +103,11 @@ fn fit(
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<Upscale>>,
+    mut shows: ResMut<Assets<Present>>,
     mut cams: Query<(Entity, &mut VolumetricFog, &mut ScreenSpaceAmbientOcclusion), With<MainCamera>>,
     mut sharp: Query<&mut ContrastAdaptiveSharpening, With<ScreenCamera>>,
     mut canvas: Query<(Entity, &mut Transform), With<Canvas>>,
-    mut last: Local<(UVec2, UVec2, u8, f32)>,
+    mut last: Local<(UVec2, UVec2, u8, f32, Way)>,
 ) {
     let Some(mut w) = windows.iter_mut().next() else { return };
     // 表示倍率が 100% でない画面でも、撮影と計測はいつも同じ大きさにする
@@ -101,28 +124,56 @@ fn fit(
     let g = grade(quality);
     let all = (full.x * full.y) as f32;
     let s = if all <= g.pixels { g.scale } else { g.scale.min((g.pixels * g.over / all).sqrt()) };
+    if last.0 != full {
+        Way::retry();
+    }
+    let way = Way::of(args.way.unwrap_or(if args.auto() { 0 } else { set.way })).usable();
+    // 過去のコマから細かさを組み直せるので、描く画素は少なくてよい。拡大の手間の分が戻り、それでも標準より細かい。
+    // DLSS が受け取れるのは、画面の半分の大きさまで
+    let s = match way {
+        Way::Fsr | Way::Dlss if s >= 0.99 => s,
+        Way::Fsr => s * 8.0 / 9.0,
+        Way::Dlss => (s * 8.0 / 9.0).max(0.5),
+        Way::Plain => s,
+    };
     let size = (full.as_vec2() * s).round().as_uvec2().max(UVec2::splat(16));
     // 表示倍率だけが変わっても、絵を貼る板の大きさは変わる
-    let now = (full, size, quality, w.scale_factor());
+    let now = (full, size, quality, w.scale_factor(), way);
     if *last == now {
         return;
     }
     *last = now;
-    info!("画面 {}×{} を {}×{} で描く", full.x, full.y, size.x, size.y);
-    let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None));
+    info!("画面 {}×{} を {}×{} で描く（{}）", full.x, full.y, size.x, size.y, way.name());
+    let mut new = |v: UVec2, storage: bool| {
+        let mut i = Image::new_target_texture(v.x, v.y, TextureFormat::Rgba16Float, None);
+        if storage {
+            i.texture_descriptor.usage |= TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC;
+        }
+        images.add(i)
+    };
+    let image = new(size, false);
+    let pair = (way != Way::Plain).then(|| (new(full, true), new(size, false)));
     commands.insert_resource(DirectionalLightShadowMap { size: g.shadow });
     for (e, mut fog, mut ao) in &mut cams {
         // 素材は、拡大したあとの細かさに合わせて読む。何コマも重ねてならすので、さらに少し細かくできる
         commands.entity(e).insert((RenderTarget::Image(image.clone().into()), MipBias(s.log2() - 0.5)));
+        match &pair {
+            Some((full, small)) => commands.entity(e).remove::<TemporalAntiAliasing>().insert(Upscaler::new(way, full.clone(), small.clone())),
+            None => commands.entity(e).remove::<Upscaler>().insert(TemporalAntiAliasing::default()),
+        };
         fog.step_count = g.fog;
         ao.quality_level = g.ao;
     }
     for mut c in &mut sharp {
-        c.enabled = s < 0.99;
+        // FSR は自分で締める
+        c.enabled = s < 0.99 && pair.is_none();
         c.sharpening_strength = 0.45;
     }
     for (e, mut t) in &mut canvas {
         t.scale = Vec3::new(w.width(), w.height(), 1.0);
-        commands.entity(e).insert(MeshMaterial2d(mats.add(Upscale { screen: image.clone() })));
+        match &pair {
+            Some((full, keep)) => commands.entity(e).remove::<MeshMaterial2d<Upscale>>().insert(MeshMaterial2d(shows.add(Present { full: full.clone(), lit: image.clone(), keep: keep.clone(), bloom: Bloom::NATURAL.intensity }))),
+            None => commands.entity(e).remove::<MeshMaterial2d<Present>>().insert(MeshMaterial2d(mats.add(Upscale { screen: image.clone() }))),
+        };
     }
 }

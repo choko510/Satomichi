@@ -32,6 +32,14 @@ python tools/pack.py
 ```
 `dist/SATOMICHI.zip` ができる。Rust も Visual C++ ランタイムも要らない。`target/release/game.exe` だけを渡しても、素材がないので動かない。
 
+### DLSS を入れる
+FSR 3.1 は、いつでも設定の「拡大」で選べる。DLSS は、NVIDIA の SDK をリポジトリに置けないので、入れたい人が自分で足す。
+1. [NVIDIA RTX SDKs の規約](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt)を読み、同意できるか確かめる（成人だけが同意できる）
+2. `sdk/DLSS` に [DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16) を、`sdk/vulkan` に [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) を置き、`sdk/clang` に PyPI の `libclang` 18.1.1 を展開する。場所は `.cargo/config.toml` に書いてある
+3. `nvngx_dlss.dll` を `target/release/` に写し、`cargo run --release -p game --features dlss`
+
+`sdk/DLSS` があると、`tools/pack.py` は DLSS 入りの配布版を作る（`--no-dlss` で外せる）。`sdk/dlss_third_party.txt` に、SDK の手引きの9.6節を文字で写しておく。
+
 | 操作 | |
 |---|---|
 | W A S D / マウス | 歩く、走らせる / 見る、工具を向ける |
