@@ -315,7 +315,7 @@ fn load(
         return;
     }
     let info = images.add(Image::new_fill(
-        Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
+        Extent3d { width: 3, height: 1, depth_or_array_layers: 1 },
         TextureDimension::D2,
         &[0; 16],
         TextureFormat::Rgba32Float,
@@ -458,16 +458,25 @@ fn send_info(
     look: Res<GroundLook>,
     sky: Res<Sky>,
     life: Option<Res<VillageLight>>,
+    cams: Query<&Transform, With<crate::sky::MainCamera>>,
+    machines: Option<Res<crate::machines::Machines>>,
     mut up: ResMut<Uploads>,
-    mut last: Local<[f32; 8]>,
+    mut last: Local<[f32; 12]>,
 ) {
     let Some(info) = info else { return };
     let dusk = 1.0 - crate::cavelight::smooth(0.0, 0.16, sun_direction(sky.hour).y);
     let o = look.vol_origin;
-    let v = [o.x, o.y, o.z, look.sky_lux, dusk * life.map_or(0.35, |l| l.life), look.rain, VOL[0] as f32 * VOL_STEP, VOL[1] as f32 * VOL_STEP];
+    // 目が、どれかの運転席の中にあるか。窓ガラスの映り込みを変える
+    let seated = cams.iter().any(|c| {
+        machines.iter().flat_map(|m| &m.0).any(|m| {
+            let (q, b) = (m.pose.rot().inverse() * (c.translation - m.pose.pos), m.kind.body());
+            q.x.abs() < b.x + 0.1 && q.z.abs() < b.y && q.y > 0.5 && q.y < 3.2
+        })
+    });
+    let v = [o.x, o.y, o.z, look.sky_lux, dusk * life.map_or(0.35, |l| l.life), look.rain, VOL[0] as f32 * VOL_STEP, VOL[1] as f32 * VOL_STEP, seated as u8 as f32, 0.0, 0.0, 0.0];
     if *last != v {
         *last = v;
-        up.push(&info.0, [0; 3], [2, 1, 1], 32, v.iter().flat_map(|f| f.to_le_bytes()).collect());
+        up.push(&info.0, [0; 3], [3, 1, 1], 48, v.iter().flat_map(|f| f.to_le_bytes()).collect());
     }
 }
 

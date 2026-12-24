@@ -352,6 +352,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         base = vec4(base.rgb * 0.1, 1.0);
         clear = mix(alpha * 0.4, 0.6, edge);
         pbr.material.perceptual_roughness = 0.06;
+        if (textureLoad(info, vec2(2, 0), 0).x > 0.5 && distance(view.world_position.xyz, p) < 3.5) {
+            // 車内から見るガラスに映るのは、暗い車内だけ。空を映すと、外の景色が水色にかぶる
+            pbr.material.reflectance = vec3(0.0);
+            pbr.specular_occlusion = 0.0;
+            base = vec4(0.0, 0.0, 0.0, 1.0);
+            clear = 0.02 + 0.1 * edge;
+        }
     }
     // 細かい凹凸が1画素より小さくなる遠くでは、その分だけ粗い面とみなす。屋根や手すりの光のちらつきを防ぐ
     let dn = fwidth(pbr.N);
