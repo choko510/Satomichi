@@ -510,3 +510,83 @@ fn ベルトは離れた現場まで伸びない() {
     let b = w.resource::<Belt>();
     assert!(b.path.len() == 1 && b.home.is_none(), "通った跡がベルトになっている {:?}", b.path);
 }
+
+/// 掘削機に乗って別の現場の置き場に着くと、依頼、ベルトの出口、ほかの重機がその現場にそろう。戻ると、もとの出口と坑内のベルトに戻る。
+#[test]
+fn 掘削機で着いた現場に切り替わる() {
+    use crate::{mission::{Mission, Stage, nearest}, site::Belt};
+    use bevy::ecs::system::RunSystemOnce;
+    let sim = start();
+    let mut w = bevy::ecs::world::World::new();
+    w.init_resource::<Messages<crate::player::Notice>>();
+    let yards: Vec<Vec3> = sim.feat.places.iter().map(|p| feature_point(p.yard)).collect();
+    // 坑内まで伸びたベルトと、プレイヤーが決めた出口
+    let (a, b) = (feature_point(sim.feat.places[0].start), feature_point(sim.feat.places[0].goal));
+    let path: Vec<Vec3> = (22..30).map(|k| a.lerp(b, k as f32 / 50.0)).collect();
+    let mut placed = Placed::new(&sim, 0);
+    placed.outlets[0] += Vec3::Z * 3.0;
+    placed.lamps.push((a, 0.0));
+    let home = placed.clone();
+    w.init_resource::<Belt>();
+    w.resource_mut::<Belt>().path = path.clone();
+    w.insert_resource(Mission::new(&sim));
+    w.insert_resource(placed);
+    w.insert_resource(park(&sim, 0));
+    w.insert_resource(Players(vec![Player::new(0, yards[0], 0.0)]));
+    w.insert_resource(sim);
+    let mv = |w: &mut bevy::ecs::world::World, to: Vec3, on: Option<usize>| {
+        let to = to.with_y(w.resource::<Sim>().surface(to.x, to.z));
+        let mut m = w.resource_mut::<Machines>();
+        m.0.iter_mut().for_each(|m| m.driver = None);
+        if let Some(i) = on {
+            m.0[i].place(to, 1.0);
+            m.0[i].driver = Some(0);
+        }
+        let mut p = w.resource_mut::<Players>();
+        (p.0[0].pos, p.0[0].on) = (to, on);
+        w.run_system_once(nearest).unwrap();
+    };
+    let near = |w: &bevy::ecs::world::World, k: usize| w.resource::<Machines>().0.iter().filter(|m| m.kind != Kind::Truck && m.pose.pos.distance(yards[k]) < 30.0).count();
+    let all = near(&w, 0);
+    // 途中では替わらない
+    mv(&mut w, yards[0].lerp(yards[1], 0.5), Some(0));
+    assert_eq!(w.resource::<Mission>().now, 0);
+    // 置き場に着くと替わる。運んできた掘削機は動かさず、残りはその場所の置き場へそろう
+    let at = yards[1] + Vec3::new(2.0, 0.0, 1.0);
+    mv(&mut w, at, Some(0));
+    assert_eq!(w.resource::<Mission>().now, 1, "置き場に着いても切り替わらない");
+    assert!(w.resource::<Machines>().0[0].pose.pos.xz().distance(at.xz()) < 0.01, "運んできた掘削機が動いた");
+    assert_eq!(near(&w, 1), all, "ほかの重機がそろわない");
+    let m = &w.resource::<Machines>().0;
+    assert!(m[1..].iter().all(|o| o.pose.pos.distance(m[0].pose.pos) > 4.0), "重機が重なった");
+    let p = w.resource::<Placed>();
+    assert!(p.outlet_now().distance(yards[1]) < 60.0, "出口が前の現場のまま {}", p.outlet_now());
+    assert_eq!(p.lamps.len(), 1, "作業灯が消えた");
+    assert!(w.resource::<Belt>().path.is_empty(), "前の現場のベルトがつながったまま");
+    // どこに止めても、重機どうしは重ならない
+    for k in 0..64 {
+        mv(&mut w, yards[0], Some(0));
+        let to = yards[1] + Vec3::new((k % 8) as f32 * 2.0 - 7.0, 0.0, (k / 8) as f32 * 2.0 - 7.0);
+        mv(&mut w, to, Some(0));
+        let m = &w.resource::<Machines>().0;
+        for i in 0..m.len() {
+            for j in 0..i {
+                assert!(m[i].pose.pos.distance(m[j].pose.pos) > 4.0, "{to} で {:?} と {:?} が重なる", m[i].kind, m[j].kind);
+            }
+        }
+    }
+    // 戻ると、決めておいた出口と、坑内のベルトがそのまま
+    mv(&mut w, yards[0], Some(0));
+    assert_eq!(w.resource::<Mission>().now, 0);
+    assert_eq!(w.resource::<Placed>().outlet_now(), home.outlet_now());
+    assert_eq!(w.resource::<Belt>().path, path, "坑内のベルトが消えた");
+    assert_eq!(near(&w, 0), all);
+    // 歩いて行っただけなら、依頼は替わるが、重機は置いてきた所に残る
+    mv(&mut w, yards[1], None);
+    assert_eq!((w.resource::<Mission>().now, near(&w, 0)), (1, all));
+    // 開通した現場を掘削機で通っても、重機は動かない
+    mv(&mut w, yards[0], None);
+    w.resource_mut::<Mission>().jobs[1].done.insert(Stage::Bus);
+    mv(&mut w, yards[1], Some(0));
+    assert_eq!(near(&w, 0), all - 1);
+}

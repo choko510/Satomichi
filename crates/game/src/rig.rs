@@ -132,8 +132,10 @@ fn rig(
     let on = mission.kind.bore() && !mission.did(Stage::Pave);
     let digger = machines.0.iter().find(|m| m.kind == Kind::Digger).map(|m| m.pose.pos);
     let floors: &[Vec3] = if on { belt.works() } else { &[] };
-    if rig.spots.len() > floors.len() {
-        rig.spots.truncate(floors.len());
+    // 道筋が短くなった所や、別の現場に替わった所からは、調べ直す
+    let same = rig.spots.iter().zip(floors).take_while(|(s, p)| s.0 == **p).count();
+    if rig.spots.len() > same {
+        rig.spots.truncate(same);
         rig.stale = true;
     }
     let look = |i: usize| {

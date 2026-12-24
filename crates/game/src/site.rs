@@ -6,6 +6,7 @@ use crate::player::{Notice, Placed};
 use crate::props::Models;
 use crate::sim::{Sim, from_g};
 use bevy::prelude::*;
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sim_core::EditKind;
 
@@ -163,6 +164,8 @@ pub struct Belt {
     pub path: Vec<Vec3>,
     /// 離れた場所で掘っている間だけある、もとの現場のベルト
     pub home: Option<Home>,
+    /// 今いない現場の、ベルトと出口。戻ったときに、そのまま使う
+    pub kept: BTreeMap<usize, Home>,
     /// 掘っていない間に、ベルトに残っていた土。移った先で掘り始めた分と区別する
     rest: u64,
     /// 描いたときの道と出口
@@ -402,10 +405,24 @@ fn belt(
 
 /// ベルトの上を流れる土の位置を求めるための、道の長さと進み。
 impl Belt {
-    /// 何もつながっていない状態に戻す。
+    /// どの現場にもつながっていない状態に戻す。
     pub fn clear(&mut self) {
         self.path.clear();
         self.home = None;
+        self.kept.clear();
+    }
+    /// 今の現場を `from` から `to` に替える。ベルトに残った土は前の現場に落とし、前の現場の出口と坑内の道筋は取っておく。
+    pub fn change(&mut self, sim: &mut Sim, placed: &mut Placed, from: usize, to: usize) {
+        flush(sim, placed.by);
+        let (lamps, by) = (std::mem::take(&mut placed.lamps), placed.by);
+        let mut old = self.home.take().unwrap_or_else(|| Home { path: std::mem::take(&mut self.path), placed: placed.clone() });
+        while old.path.last().is_some_and(|p| sim.surface(p.x, p.z) < p.y + 2.0) {
+            old.path.pop();
+        }
+        self.kept.insert(from, old);
+        let new = self.kept.remove(&to).unwrap_or_else(|| Home { path: Vec::new(), placed: Placed::new(sim, to) });
+        *placed = Placed { lamps, by, ..new.placed };
+        self.path = new.path;
     }
     /// 前の版の保存には、地上をどこまでも伸びたベルトが残っていることがある。先のほうの、出口から離れた地上の分を外す。
     pub fn tidy(&mut self, sim: &Sim) {

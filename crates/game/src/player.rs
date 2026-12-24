@@ -411,16 +411,11 @@ fn travel(mut sim: ResMut<Sim>, mut local: ResMut<Local>, mut mission: ResMut<cr
     let Some(k) = local.go.take().filter(|k| *k < mission.jobs.len()) else { return };
     let now = local.fly.map(|f| f.view());
     local.fly = None;
-    mission.now = k;
-    // ベルトに残っている土は、前の現場に落としていく
-    if sim.world.conveyor.queue > 0 {
-        sim.push(placed.by, 200, EditKind::Flush);
+    if k != mission.now {
+        belt.change(&mut sim, &mut placed, mission.now, k);
     }
-    let by = placed.by;
+    mission.now = k;
     *machines = crate::machines::park(&sim, k);
-    let lamps = std::mem::take(&mut placed.lamps);
-    *placed = Placed { lamps, by, ..Placed::new(&sim, k) };
-    belt.clear();
     let (at, yaw) = crate::save::spawn_point(&sim, k);
     for (i, p) in players.0.iter_mut().enumerate() {
         (p.on, p.push) = (None, None);

@@ -25,6 +25,9 @@ struct Meta {
     /// 離れた場所で掘っている間の、もとの現場のベルト
     #[serde(default)]
     home: Option<crate::site::Home>,
+    /// 今いない現場のベルト
+    #[serde(default)]
+    kept: std::collections::BTreeMap<usize, crate::site::Home>,
     /// 現場の小物。無い保存（古い版）では、はじめの並べ方にする
     #[serde(default)]
     yard: Option<std::collections::BTreeMap<u32, crate::yard::Thing>>,
@@ -84,6 +87,7 @@ impl Everything<'_> {
             mist: self.sky.mist,
             belt: self.belt.path.clone(),
             home: self.belt.home.clone(),
+            kept: self.belt.kept.clone(),
             yard: Some(self.yard.things.clone()),
             fallen: Vec::new(),
             felled: self.sim.trees.fallen(),
@@ -129,7 +133,7 @@ impl Everything<'_> {
         // 開通のあとの、時刻が進む途中だったかもしれない
         (self.sky.hour, self.sky.speed) = (meta.hour, 0.0);
         self.sky.mist = meta.mist;
-        (self.belt.path, self.belt.home) = (meta.belt, meta.home);
+        (self.belt.path, self.belt.home, self.belt.kept) = (meta.belt, meta.home, meta.kept);
         self.belt.tidy(&self.sim);
         *self.machines = crate::machines::park(&self.sim, self.mission.now);
         for (m, (pos, yaw, a, lights)) in self.machines.0.iter_mut().zip(meta.machines) {

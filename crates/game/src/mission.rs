@@ -4,6 +4,7 @@
 //! 進み具合は全員で一致させるものなので、判定は整数と刻み番号だけで行う。
 
 use crate::cliff::Cliff;
+use crate::machines::{Kind, Machines};
 use crate::finish::{Cart, Cue, Dir2Bits, Finish, Sfx};
 use crate::player::{Notice, Players, Site};
 use crate::props::{Models, VillageLight};
@@ -514,21 +515,53 @@ impl Plugin for MissionPlugin {
     }
 }
 
-/// ほかの場所へ歩いたり走ったりして行ったら、その場所の依頼に切り替える。
+/// ほかの場所へ歩いたり走ったりして行ったら、その場所の依頼と、ベルトの出口に切り替える。
+/// 掘削機を運転して着いたときは、そこで工事を始めるとみなし、だれも乗っていない重機をその置き場へそろえる。
 /// 進み具合は全員で一致させるので、どのPCでも同じ答えになるよう、全員が今の場所を離れたときだけ替える。
-fn nearest(sim: Res<Sim>, mut m: ResMut<Mission>, players: Res<Players>) {
+pub fn nearest(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, players: Res<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<crate::player::Placed>, mut belt: ResMut<crate::site::Belt>, mut say: MessageWriter<Notice>) {
     if !sim.world.tick.is_multiple_of(40) {
         return;
     }
     if players.0.is_empty() || players.0.iter().any(|p| p.push.is_some()) {
         return;
     }
-    let far = |j: &Job| players.0.iter().flat_map(|p| j.cliff.plan.iter().map(|s| s.p.distance(p.pos))).fold(f32::MAX, f32::min);
+    // 工事の道筋か、重機置き場までの近さ
+    let yards: Vec<Vec3> = sim.feat.places.iter().map(|p| feature_point(p.yard)).collect();
+    let far = |j: &Job| players.0.iter().flat_map(|p| j.cliff.plan.iter().map(|s| s.p).chain([yards[j.place]]).map(|q| q.distance(p.pos))).fold(f32::MAX, f32::min);
     let here = far(&m.jobs[m.now]);
     if here > 70.0
         && let Some((k, _)) = m.jobs.iter().enumerate().map(|(k, j)| (k, far(j))).filter(|(k, d)| *k != m.now && *d < 35.0).min_by(|a, b| a.1.total_cmp(&b.1))
     {
+        belt.change(&mut sim, &mut placed, m.now, k);
         m.now = k;
+        let name = sim.feat.places[k].name;
+        let came = machines.0.iter().find(|m| m.kind == Kind::Digger && m.driver.is_some()).map(|m| m.pose.pos);
+        let Some(at) = came.filter(|_| !m.did(Stage::Bus)) else {
+            say.write(Notice(name.into()));
+            return;
+        };
+        let park = crate::machines::park(&sim, k).0;
+        // 掘削機が止まっている所とは重ねない。空いている掘削機の場所か、少し離れた平らな所に置く
+        let slots: Vec<Vec3> = park.iter().map(|p| p.pose.pos).collect();
+        let mut taken: Vec<Vec3> = Vec::new();
+        for (m, p) in machines.0.iter_mut().zip(&park) {
+            // 先に運んであった重機は、そのまま
+            if m.kind == Kind::Digger || m.driver.is_some() || m.pose.pos.distance(p.pose.pos) < 40.0 {
+                continue;
+            }
+            let own = p.pose.pos;
+            let clear = |q: &Vec3| {
+                let (q, others) = (q.with_y(0.0), slots.iter().skip(1).filter(|s| **s != own).chain(&taken));
+                q.distance(at.with_y(0.0)) > 7.0 && others.into_iter().all(|o| o.with_y(0.0).distance(q) > 5.5)
+            };
+            let ring = [8.0f32, 11.0, 14.0].into_iter().flat_map(|r| (0..8).map(move |k| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_4) * Vec3::X * r));
+            let ring = ring.map(|d| own + d).map(|q| q.with_y(sim.surface(q.x, q.z)));
+            let flat = |q: &Vec3| (q.y - own.y).abs() < 0.5 && sim.solids.iter().all(|s| s.at.xz().distance(q.xz()) > s.half.xz().length() + 3.0);
+            let pos = if own.distance(at) > 7.0 { own } else { slots.iter().take(1).copied().chain(ring.filter(flat)).find(clear).unwrap_or(own) };
+            taken.push(pos);
+            m.place(pos, p.pose.yaw);
+        }
+        say.write(Notice(format!("{name}に着きました。ほかの重機も置き場へそろえました")));
     }
 }
 
