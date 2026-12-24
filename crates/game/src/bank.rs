@@ -45,12 +45,12 @@ impl MaterialExtension for ScanExt {
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         let prepass = d.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into());
+        // Bevy 標準頂点シェーダーには @invariant がないため Reverse-Z の GreaterEqual を維持し、深度書き込みのみ省く
         if !prepass
             && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
             && let Some(ds) = &mut d.depth_stencil
             && ds.depth_write_enabled == Some(true)
         {
-            ds.depth_compare = Some(CompareFunction::Equal);
             ds.depth_write_enabled = Some(false);
         }
         Ok(())

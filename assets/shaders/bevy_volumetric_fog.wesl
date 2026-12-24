@@ -173,7 +173,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         scattering * density_factor * step_size_world * light_intensity * exposure;
 }
 
-    // 1. 平行光源ループ（大気透過率はレイ中点で1回計算して巻き上げ）
+    // 1. 平行光源ループ（大気透過率はレイ中点で1回計算して巻き上げ。ValleyFog は約 260m 規模のため中点評価で十分正確だが、km 級の霧ボリュームを追加する場合は注意）
     let directional_light_count = lights.n_directional_lights;
 @if(ATMOSPHERE) {
     let mid_as = (atmosphere.world_to_atmosphere * vec4(Ro_world + Rd_world * (ray_length_view * 0.5), 1.0)).xyz;

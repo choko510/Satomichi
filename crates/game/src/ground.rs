@@ -169,6 +169,7 @@ impl MaterialExtension for GroundExt {
         if !prepass
             && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
             && let Some(ds) = &mut d.depth_stencil
+            && ds.depth_write_enabled == Some(true)
         {
             ds.depth_compare = Some(CompareFunction::Equal);
             ds.depth_write_enabled = Some(false);
@@ -602,7 +603,7 @@ pub fn setup(
     }
     commands.insert_resource(m);
     commands.insert_resource(growth);
-    commands.insert_resource(Patches { tiles: t.tiles(), size: n, range, faced, sent: heights_m, cells_cache, ..default() });
+    commands.insert_resource(Patches { tiles: t.tiles(), size: n, range, faced, sent: heights_m, cells_cache, plant_accum: vec![0.0; t.tiles() * t.tiles()], ..default() });
 }
 
 pub fn half(v: f32) -> u16 {
@@ -787,7 +788,7 @@ pub struct Patches {
     size: usize,
     /// タイルごとの高さの範囲（m）
     range: Vec<[f32; 2]>,
-    shown: BTreeMap<(u8, u16, u16), (Entity, bool, bool)>,
+    shown: BTreeMap<(u8, u16, u16), (Entity, bool)>,
     holes: BTreeSet<[i16; 2]>,
     /// コンクリートを吹き付けたマス
     faced: Vec<bool>,
@@ -797,6 +798,8 @@ pub struct Patches {
     pub cell_rev: u32,
     /// 直近で書き換わった 8m タイル（tx, tz）の集合
     pub dirty_tiles: BTreeSet<(usize, usize)>,
+    /// タイルごとの草関連セルの累積高さ変位（m）。微細な整地でも累積で確実に追従しつつ微小揺らぎでの過剰再ベイクを防ぐ
+    plant_accum: Vec<f32>,
     /// `range` を、区画の段ごと（1辺 16m、32m…）にまとめたもの。`rev` が変わったら作り直す
     wide: Vec<Vec<[f32; 2]>>,
     wide_rev: Option<u32>,
@@ -912,10 +915,15 @@ fn upload_dirty(
                 let mut c = Vec::with_capacity(TILE * TILE * 4);
                 let mut d = Vec::with_capacity(TILE * TILE * 2);
                 let mut moved = false;
-                let mut plant_dirty = swapped;
+                let mut plant_dirty = false;
+                let mut max_plant_up = 0.0f32;
+                let mut touched: Vec<(usize, usize, f32)> = Vec::new();
+                let plant_kind = |k: u8| matches!(k, 0 | 1 | 5 | 8 | 9);
                 for z in 0..TILE {
                     for x in 0..TILE {
-                        let i = (tz * TILE + z) * t.size + tx * TILE + x;
+                        let gx = tx * TILE + x;
+                        let gz = tz * TILE + z;
+                        let i = gz * t.size + gx;
                         let now = height_m(t, i);
                         h.extend(now.to_le_bytes());
                         let up = if swapped { 0.0 } else { now - patches.sent[i] };
@@ -924,18 +932,49 @@ fn upload_dirty(
                         d.extend(half(up).to_le_bytes());
                         let faced = sprayed.cells.get(&(i as u32)).copied().or_else(|| patches.faced[i].then(|| sim.base.height(i)));
                         let cb = cell_bytes(t, i, faced);
-                        let old_cb = &patches.cells_cache[i * 4..i * 4 + 4];
-                        // 草・稲が生えうるマス（0,1,5,8,9）の前後どちらかが変化したときだけ草チャンクを再ベイクする
-                        let plant_kind = |k: u8| matches!(k, 0 | 1 | 5 | 8 | 9);
-                        if !plant_dirty && (plant_kind(old_cb[0]) || plant_kind(cb[0])) && (old_cb != cb || up.abs() > 0.005) {
-                            plant_dirty = true;
+                        if !swapped {
+                            let old_cb = &patches.cells_cache[i * 4..i * 4 + 4];
+                            let cell_changed = old_cb != cb;
+                            if cell_changed || up != 0.0 {
+                                if plant_kind(old_cb[0]) || plant_kind(cb[0]) {
+                                    if cell_changed {
+                                        plant_dirty = true;
+                                    } else {
+                                        max_plant_up = max_plant_up.max(up.abs());
+                                    }
+                                } else if !plant_dirty && up.abs() > 0.01 {
+                                    touched.push((gx, gz, up.abs()));
+                                }
+                            }
                         }
                         patches.cells_cache[i * 4..i * 4 + 4].copy_from_slice(&cb);
                         c.extend(cb);
                     }
                 }
-                if plant_dirty {
-                    patches.dirty_tiles.insert((tx, tz));
+                // 草の生えないマスが変わった場合も、隣接 ±1 マスに草・稲があれば累積変位へ反映する
+                if !swapped && !plant_dirty && !touched.is_empty() {
+                    for &(gx, gz, du) in &touched {
+                        let x0 = gx.saturating_sub(1);
+                        let x1 = (gx + 1).min(size - 1);
+                        let z0 = gz.saturating_sub(1);
+                        let z1 = (gz + 1).min(size - 1);
+                        'near: for nz in z0..=z1 {
+                            for nx in x0..=x1 {
+                                if plant_kind(patches.cells_cache[(nz * size + nx) * 4]) {
+                                    max_plant_up = max_plant_up.max(du);
+                                    break 'near;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !swapped {
+                    let acc = &mut patches.plant_accum[tz * tiles + tx];
+                    *acc += max_plant_up;
+                    if plant_dirty || *acc >= 0.03 {
+                        *acc = 0.0;
+                        patches.dirty_tiles.insert((tx, tz));
+                    }
                 }
                 growth.renew(tx, tz, &c);
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
@@ -952,23 +991,39 @@ fn upload_dirty(
                 }
             }
         }
-        // 変わったタイルの周囲マージン込みで法線とセル補助表を部分更新する
+        // 変わったタイルの周囲マージン込みで法線とセル補助表を更新する
         if !changed_tiles.is_empty() {
             patches.cell_rev = patches.cell_rev.wrapping_add(1);
         }
-        for (tx, tz) in changed_tiles {
-            let nx0 = (tx * TILE).saturating_sub(1);
-            let nz0 = (tz * TILE).saturating_sub(1);
-            let nx1 = ((tx + 1) * TILE + 1).min(size);
-            let nz1 = ((tz + 1) * TILE + 1).min(size);
-            let (nw, nh) = (nx1 - nx0, nz1 - nz0);
-            up.push(&mats.normals, [nx0 as u32, nz0 as u32, 0], [nw as u32, nh as u32, 1], nw as u32 * 4, bake_normals(&patches.sent, size, nx0, nz0, nw, nh));
-            let ax0 = (tx * TILE).saturating_sub(2);
-            let az0 = (tz * TILE).saturating_sub(2);
-            let ax1 = ((tx + 1) * TILE + 2).min(size);
-            let az1 = ((tz + 1) * TILE + 2).min(size);
-            let (aw, ah) = (ax1 - ax0, az1 - az0);
-            up.push(&mats.cell_aux, [ax0 as u32, az0 as u32, 0], [aw as u32, ah as u32, 1], aw as u32 * 2, bake_cell_aux(&patches.cells_cache, size, ax0, az0, aw, ah));
+        if swapped {
+            // ワールド入れ替え時は全草を foliage::reset_trees 側で一括再ベイクするため個別キューは不要
+            patches.dirty_tiles.clear();
+            patches.plant_accum.fill(0.0);
+        }
+        if swapped || changed_tiles.len() > 64 {
+            // 大量タイル変更・ワールド読み込み時は1回で全画面を並列再計算して送信する
+            let (norm_buf, aux_buf) = std::thread::scope(|s| {
+                let n_job = s.spawn(|| bake_normals(&patches.sent, size, 0, 0, size, size));
+                let a_job = s.spawn(|| bake_cell_aux(&patches.cells_cache, size, 0, 0, size, size));
+                (n_job.join().unwrap(), a_job.join().unwrap())
+            });
+            up.push(&mats.normals, [0, 0, 0], [size as u32, size as u32, 1], size as u32 * 4, norm_buf);
+            up.push(&mats.cell_aux, [0, 0, 0], [size as u32, size as u32, 1], size as u32 * 2, aux_buf);
+        } else {
+            for (tx, tz) in changed_tiles {
+                let nx0 = (tx * TILE).saturating_sub(1);
+                let nz0 = (tz * TILE).saturating_sub(1);
+                let nx1 = ((tx + 1) * TILE + 1).min(size);
+                let nz1 = ((tz + 1) * TILE + 1).min(size);
+                let (nw, nh) = (nx1 - nx0, nz1 - nz0);
+                up.push(&mats.normals, [nx0 as u32, nz0 as u32, 0], [nw as u32, nh as u32, 1], nw as u32 * 4, bake_normals(&patches.sent, size, nx0, nz0, nw, nh));
+                let ax0 = (tx * TILE).saturating_sub(2);
+                let az0 = (tz * TILE).saturating_sub(2);
+                let ax1 = ((tx + 1) * TILE + 2).min(size);
+                let az1 = ((tz + 1) * TILE + 2).min(size);
+                let (aw, ah) = (ax1 - ax0, az1 - az0);
+                up.push(&mats.cell_aux, [ax0 as u32, az0 as u32, 0], [aw as u32, ah as u32, 1], aw as u32 * 2, bake_cell_aux(&patches.cells_cache, size, ax0, az0, aw, ah));
+            }
         }
     }
     for k in still.difference(&patches.moving) {
@@ -1001,7 +1056,7 @@ fn select_patches(
     let p = &mut *p;
     p.gather();
     let top = (p.tiles as f32 * 8.0 / LOD0).log2() as u8;
-    let mut want: BTreeMap<(u8, u16, u16), (bool, bool, [f32; 2])> = BTreeMap::new();
+    let mut want: BTreeMap<(u8, u16, u16), (bool, [f32; 2])> = BTreeMap::new();
     let mut stack = vec![(top, 0u16, 0u16)];
     while let Some((lod, x, z)) = stack.pop() {
         let size = LOD0 * (1 << lod) as f32;
@@ -1019,21 +1074,21 @@ fn select_patches(
                 stack.push((lod - 1, x * 2 + (k & 1), z * 2 + (k >> 1)));
             }
         } else {
-            want.insert((lod, x, z), (holed, d > 440.0, r));
+            want.insert((lod, x, z), (holed, r));
         }
     }
-    p.shown.retain(|k, (e, h, no_sh)| {
-        let keep = want.get(k).is_some_and(|w| w.0 == *h && w.1 == *no_sh);
+    p.shown.retain(|k, (e, h)| {
+        let keep = want.get(k).is_some_and(|w| w.0 == *h);
         if !keep {
             commands.entity(*e).despawn();
         }
         keep
     });
-    for (k, (holed, no_sh, r)) in want {
+    for (k, (holed, r)) in want {
         let size = LOD0 * (1 << k.0) as f32;
         let aabb = Aabb::from_min_max(Vec3::new(0.0, r[0] - size * 0.05, 0.0), Vec3::new(1.0, r[1], 1.0));
         match p.shown.get(&k) {
-            Some((e, _, _)) => {
+            Some((e, _)) => {
                 if let Ok(mut b) = boxes.get_mut(*e)
                     && (b.center != aabb.center || b.half_extents != aabb.half_extents)
                 {
@@ -1041,19 +1096,17 @@ fn select_patches(
                 }
             }
             None => {
-                let mut ec = commands.spawn((
-                    Mesh3d(mats.patch.clone()),
-                    MeshMaterial3d(if holed { mats.holed.clone() } else { mats.height.clone() }),
-                    Transform::from_xyz(k.1 as f32 * size, 0.0, k.2 as f32 * size)
-                        .with_scale(Vec3::new(size, 1.0, size)),
-                    aabb,
-                    NoAutoAabb,
-                ));
-                if no_sh {
-                    ec.insert(NotShadowCaster);
-                }
-                let e = ec.id();
-                p.shown.insert(k, (e, holed, no_sh));
+                let e = commands
+                    .spawn((
+                        Mesh3d(mats.patch.clone()),
+                        MeshMaterial3d(if holed { mats.holed.clone() } else { mats.height.clone() }),
+                        Transform::from_xyz(k.1 as f32 * size, 0.0, k.2 as f32 * size)
+                            .with_scale(Vec3::new(size, 1.0, size)),
+                        aabb,
+                        NoAutoAabb,
+                    ))
+                    .id();
+                p.shown.insert(k, (e, holed));
             }
         }
     }

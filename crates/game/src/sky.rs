@@ -114,16 +114,17 @@ impl ProbeKey {
 
 /// 空の映り込みの画像と大気のLUTは、もとが変わったときだけ作り直す。
 /// 毎回作ると映り込みだけで約0.6ms、大気LUTで約0.28msかかる。
+/// ビューごと・ビューポート解像度・アクティブビュー数ごとに準備状態を管理し、カメラ追加やリサイズによる再割当でも未初期化を防ぐ。
 #[allow(clippy::too_many_arguments)]
 fn rest_probe(
     mut commands: Commands,
     key: Res<ProbeKey>,
     pipes: Res<PipelineCache>,
     probes: Query<Entity, With<bevy::pbr::generate::GeneratorBindGroups>>,
-    mut atmo_luts: Query<&mut bevy::pbr::GpuAtmosphereSettings>,
+    mut atmo_luts: Query<(Entity, &mut bevy::pbr::GpuAtmosphereSettings, Option<&bevy::render::view::ExtractedView>)>,
     mut n: Local<u32>,
     mut made: Local<(u32, ProbeKey, u8)>,
-    mut lut_ready: Local<u8>,
+    mut lut_state: Local<(usize, std::collections::HashMap<Entity, (u8, UVec2)>)>,
 ) {
     *n = n.wrapping_add(1);
     let waiting = pipes.waiting_pipelines().next().is_some();
@@ -133,21 +134,34 @@ fn rest_probe(
         // シェーダーの準備が終わる前に作ると真っ黒になるので、待ちがあるあいだも続ける
         (made.1, made.2) = (*key, 4);
     }
-    // 大気の透過率・多重散乱LUTは大気組成が固定なので、準備完了後に数コマ焼いたら不変
-    if !waiting && !atmo_luts.is_empty() {
-        *lut_ready = lut_ready.saturating_add(1);
+    let need_sky_global = changed || made.2 > 0;
+    let count = atmo_luts.iter().len();
+    // ビュー数が変わると TextureCache の割当順が変わりうるため全ビューを再焼きする
+    if lut_state.0 != count {
+        lut_state.0 = count;
+        lut_state.1.clear();
     }
-    let static_done = *lut_ready > 8;
-    let need_sky = !static_done || changed || made.2 > 0;
-    if static_done {
-        for mut s in &mut atmo_luts {
+    let mut alive: Vec<Entity> = Vec::with_capacity(count);
+    for (e, mut s, view) in &mut atmo_luts {
+        alive.push(e);
+        let vp = view.map_or(UVec2::ZERO, |v| v.viewport.zw());
+        let entry = lut_state.1.entry(e).or_insert((0, UVec2::ZERO));
+        // 新規カメラやリサイズ時は必ず再焼きする
+        if entry.1 != vp || vp == UVec2::ZERO {
+            *entry = (0, vp);
+        } else if !waiting {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        let static_done = entry.0 > 8;
+        if static_done {
             s.transmittance_lut_size = UVec2::ZERO;
             s.multiscattering_lut_size = UVec2::ZERO;
-            if !need_sky {
+            if !need_sky_global {
                 s.sky_view_lut_size = UVec2::ZERO;
             }
         }
     }
+    lut_state.1.retain(|e, _| alive.contains(e));
     let since = n.wrapping_sub(made.0);
     // 始めのうちと、もとが変わった直後だけ作り直す（変化がないのに定期再焼きしない）
     if *n <= 30 || waiting || (since >= 4 && made.2 > 0) {

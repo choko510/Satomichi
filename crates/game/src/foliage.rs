@@ -1,7 +1,7 @@
 //! 森と下草。
 //!
 //! 木は、近くだけ1本ずつ置き（GPUでまとめて描かれる）、遠くは 32m 四方ごとに1つのメッシュにまとめる。
-//! 下草は、株を並べた 4m 四方の敷物を並べるだけ。高さと生える場所はシェーダーが地形から決める。
+//! 下草と稲は、実際に生える株だけを地形からチャンク単位（8〜32m）で事前ベイクして並べる。
 
 use crate::ground::{FAR, GroundMaterials, OUTER};
 use crate::sim::Sim;
@@ -39,10 +39,6 @@ pub struct LeafExt {
     bark_a: Handle<Image>,
     #[texture(105, dimension = "2d_array")]
     bark_b: Handle<Image>,
-    #[texture(106, sample_type = "float", filterable = false, visibility(vertex, fragment))]
-    heights: Handle<Image>,
-    #[texture(107, sample_type = "u_int", visibility(vertex, fragment))]
-    cells: Handle<Image>,
 }
 const SHADER: &str = "shaders/foliage.wesl";
 impl MaterialExtension for LeafExt {
@@ -606,7 +602,7 @@ fn bake_carpet_chunk(
     let side = ct as f32 * 4.0;
     let ox = (cx * ct) as f32 * 4.0;
     let oz = (cz * ct) as f32 * 4.0;
-    // 1株の全頂点で同一の根元座標を color.a (24bit: Y8|X8|Z8) に詰める
+    // 1株の全頂点で同一の根元座標を color.a (24bit: Y8|X8|Z8) に詰める（標高は 0..=510m を 2m 刻みで表現する前提）
     let pack_base = |base: Vec3| -> f32 {
         let bx = (((base.x - ox) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
         let bz = (((base.z - oz) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
@@ -783,7 +779,7 @@ fn bake_carpet_chunk(
                     let mut remap = vec![u32::MAX; nv];
                     for &[a, b, c_i] in pdata.idx.as_chunks::<3>().0 {
                         let (a, b, c_i) = (a as usize, b as usize, c_i as usize);
-                        if !(v_ok[a] || v_ok[b] || v_ok[c_i]) {
+                        if !(v_ok[a] && v_ok[b] && v_ok[c_i]) {
                             continue;
                         }
                         if skip_plume && (pdata.uv[a][0] > 0.49 && pdata.uv[b][0] > 0.49 && pdata.uv[c_i][0] > 0.49) {
@@ -889,7 +885,7 @@ fn bake_carpet_chunk(
                     let mut remap = vec![u32::MAX; nv];
                     for &[a, b, c_i] in rice_tpl.idx.as_chunks::<3>().0 {
                         let (a, b, c_i) = (a as usize, b as usize, c_i as usize);
-                        if !(v_ok[a] || v_ok[b] || v_ok[c_i]) {
+                        if !(v_ok[a] && v_ok[b] && v_ok[c_i]) {
                             continue;
                         }
                         for &vi in &[a, b, c_i] {
@@ -1016,8 +1012,6 @@ fn prepare(
             leaf_b: images.reserve_handle(),
             bark_a: ground.tex_a.clone(),
             bark_b: ground.tex_b.clone(),
-            heights: ground.heights.clone(),
-            cells: ground.cells.clone(),
         },
     });
     let [a, b] = std::mem::take(&mut tex.0);
@@ -1059,20 +1053,7 @@ fn prepare(
             });
         }
     }
-    let paddy = sim
-        .feat
-        .paddies
-        .iter()
-        .flat_map(|p| {
-            let (x, z, hx, hz) = (p.at[0] as f32 / g, p.at[1] as f32 / g, p.half[0] as f32 / g, p.half[1] as f32 / g);
-            let r = |v: f32| (v / 4.0).floor() as i32;
-            let inside = move |i: i32, c: f32, h: f32| i as f32 * 4.0 > c - h + 0.75 && (i + 1) as f32 * 4.0 < c + h - 0.75;
-            (r(z - hz)..=r(z + hz)).flat_map(move |j| (r(x - hx)..=r(x + hx)).map(move |i| ((i, j), inside(i, x, hx) && inside(j, z, hz))))
-        })
-        .fold(BTreeMap::new(), |mut m, (k, v)| {
-            *m.entry(k).or_insert(false) |= v;
-            m
-        });
+    let paddy = build_paddy(&sim);
     commands.insert_resource(Forest {
         mat,
         trunk_mat,
@@ -1174,7 +1155,25 @@ fn outer_forest(commands: &mut Commands, sim: &Sim, mat: &Handle<LeafMat>, plain
     }
 }
 
-/// 世界が入れ替わったら（読み込み、やり直し）、立ち木の表示を作り直す。
+/// 田にかかる 4m 四方の表（畔を含まず全部が泥か）を作る。
+fn build_paddy(sim: &Sim) -> BTreeMap<(i32, i32), bool> {
+    let g = sim_core::METER_G as f32;
+    sim.feat
+        .paddies
+        .iter()
+        .flat_map(|p| {
+            let (x, z, hx, hz) = (p.at[0] as f32 / g, p.at[1] as f32 / g, p.half[0] as f32 / g, p.half[1] as f32 / g);
+            let r = |v: f32| (v / 4.0).floor() as i32;
+            let inside = move |i: i32, c: f32, h: f32| i as f32 * 4.0 > c - h + 0.75 && (i + 1) as f32 * 4.0 < c + h - 0.75;
+            (r(z - hz)..=r(z + hz)).flat_map(move |j| (r(x - hx)..=r(x + hx)).map(move |i| ((i, j), inside(i, x, hx) && inside(j, z, hz))))
+        })
+        .fold(BTreeMap::new(), |mut m, (k, v)| {
+            *m.entry(k).or_insert(false) |= v;
+            m
+        })
+}
+
+/// 世界が入れ替わったら（読み込み、やり直し）、立ち木と下草・稲の表示を作り直す。
 fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<ResMut<Forest>>, down: Query<Entity, With<Falling>>, mut epoch: Local<u32>) {
     let (Some(sim), Some(mut f)) = (sim, forest) else { return };
     if *epoch == sim.epoch {
@@ -1193,6 +1192,14 @@ fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<Res
         }
         c.dirty = true;
     }
+    // 前のワールドの下草・稲チャンクをすべて破棄し、直後の carpet() で全リングを一括並列再ベイクさせる
+    for e in f.shown.values().flatten().copied() {
+        commands.entity(e).despawn();
+    }
+    f.shown.clear();
+    f.dirty_queue.clear();
+    f.laid = (Vec3::MAX, 0);
+    f.paddy = build_paddy(&sim);
 }
 
 /// 根元の土が大きく動いた木や、重機に押された木を倒す。
@@ -1346,7 +1353,7 @@ fn stream_trees(
     }
 }
 
-/// カメラのまわりに下草と稲を敷く。実際に生える株だけをチャンク単位（8〜64m）に並列事前ベイクして描く。
+/// カメラのまわりに下草と稲を敷く。実際に生える株だけをチャンク単位（8〜32m）に並列事前ベイクして描く。
 #[allow(clippy::too_many_arguments)]
 fn carpet(
     mut commands: Commands,
@@ -1380,9 +1387,9 @@ fn carpet(
         }
     }
     let moved = eye.distance(f.laid.0) >= 1.5;
-    let has_near_dirty = f.dirty_queue.iter().any(|&(k, _, _)| k == 0);
-    let do_far_dirty = !f.dirty_queue.is_empty() && turn.is_multiple_of(6);
-    if !moved && !has_near_dirty && !do_far_dirty {
+    let do_near_dirty = f.dirty_queue.iter().any(|&(k, _, _)| k == 0) && turn.is_multiple_of(4);
+    let do_far_dirty = !f.dirty_queue.is_empty() && turn.is_multiple_of(8);
+    if !moved && !do_near_dirty && !do_far_dirty {
         return;
     }
     let mut to_bake: Vec<(usize, i32, i32)> = Vec::new();
@@ -1427,15 +1434,17 @@ fn carpet(
             }
         }
     }
-    // カメラすぐ近く（ring 0）の地形変更は移動中でも遅延ゼロで即時反映する
-    let near_dirty: Vec<(usize, i32, i32)> = f.dirty_queue.iter().copied().take_while(|&(k, _, _)| k == 0).collect();
-    for key in near_dirty {
-        f.dirty_queue.remove(&key);
-        if let Some(ent) = f.shown.remove(&key) {
-            if let Some(e) = ent {
-                commands.entity(e).despawn();
+    // カメラすぐ近く（ring 0）の地形変更は移動中でも短周期（4フレーム=約66ms）で即時反映する
+    if do_near_dirty {
+        let near_dirty: Vec<(usize, i32, i32)> = f.dirty_queue.iter().copied().take_while(|&(k, _, _)| k == 0).collect();
+        for key in near_dirty {
+            f.dirty_queue.remove(&key);
+            if let Some(ent) = f.shown.remove(&key) {
+                if let Some(e) = ent {
+                    commands.entity(e).despawn();
+                }
+                to_bake.push(key);
             }
-            to_bake.push(key);
         }
     }
     // 遠距離リング（ring >= 1）の地形変更は数フレームに1チャンクずつ分散してスパイクを防ぐ

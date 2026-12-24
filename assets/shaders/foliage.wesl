@@ -1,4 +1,4 @@
-// 木と下草。下草は地形の高さと土の種類を直接読むので、掘られたり踏まれたりすると自分で消える。
+// 木と下草。下草と稲は CPU 側でチャンク単位に事前ベイク済み（bit 11 = 2048）で、ここでは風揺れと距離フェードを行う。
 
 import super::common::{hash21, vnoise2, fbm2};
 import bevy_pbr::render::{
@@ -36,18 +36,6 @@ import bevy_render::maths::{PI, quat_rotate};
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var leaf_b: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var bark_a: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var bark_b: texture_2d_array<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(106) var heights: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(107) var cells: texture_2d<u32>;
-
-fn height_lerp(xz: vec2<f32>) -> f32 {
-    let g = xz * 4.0;
-    let m = vec2<i32>(textureDimensions(heights)) - 2;
-    let i = clamp(vec2<i32>(floor(g)), vec2(0), m);
-    let f = g - floor(g);
-    let a = mix(textureLoad(heights, i, 0).r, textureLoad(heights, i + vec2(1, 0), 0).r, f.x);
-    let b = mix(textureLoad(heights, i + vec2(0, 1), 0).r, textureLoad(heights, i + vec2(1, 1), 0).r, f.x);
-    return mix(a, b, f.y);
-}
 
 // 風。大きなうねりと、枝ごとの細かなふるえ
 fn sway(p: vec3<f32>, amount: f32, phase: f32, t: f32) -> vec3<f32> {
@@ -133,18 +121,17 @@ fn hue(code: u32, v: f32) -> vec3<f32> {
     return mix(vec3(0.72, 0.88, 0.56), vec3(1.75, 1.46, 0.72), v) * mix(vec3(1.0), vec3(1.5, 1.32, 0.8), smoothstep(0.8, 0.95, fract(v * 13.7)));
 }
 
-struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32, show: f32, grow: f32 }
+struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32, show: f32 }
 
-fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume: bool, instance: u32) -> Placed {
+fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, instance: u32) -> Placed {
     let m = mesh_functions::get_world_from_local(instance);
     let code = u32(uv1.x + 0.5);
-    let kind = (code >> 5u) & 7u;
     var o: Placed;
     o.p = (m * vec4(pos, 1.0)).xyz;
     o.n = normalize((m * vec4(nor, 0.0)).xyz);
     o.tint = saturate(hash21(m[3].xz * 1.37) + (color.b - 0.5) * 0.2);
     o.show = 1.0;
-    // 事前ベイク済みの下草（bit 11 = 2048）：cells/heights/fbm2 の計算を完全に省き、距離フェードだけを行う
+    // 事前ベイク済みの下草・稲（bit 11 = 2048）：距離フェードだけを行う
     if ((code & 2048u) != 0u) {
         let pack = u32(uv1.y + 0.5);
         o.tint = f32((pack >> 16u) & 255u) / 255.0;
@@ -161,65 +148,7 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
             base = vec3(m[3].x + rx, ry, m[3].z + rz);
         }
         o.show = reach(ring, (code & 1024u) != 0u, distance(view.lod_view_world_position, base), r_fade);
-        o.grow = 1.0;
-        return o;
     }
-    if (kind == 0u) { return o; }
-    // 下草：株の根元が立つマスを調べ、生えない場所なら点につぶす
-    let q = u32(uv1.y + 0.5);
-    let local = vec3(f32(q >> 8u) / 64.0, 0.0, f32(q & 255u) / 64.0);
-    let root = (m * vec4(local, 1.0)).xz;
-    let c = vec2<i32>(floor(root * 4.0 + 0.5));
-    let dim = vec2<i32>(textureDimensions(cells));
-    let cell = textureLoad(cells, clamp(c, vec2(0), dim - 1), 0);
-    // 見えない株は、ここで1点につぶして終える。生え方のむらの計算は重い
-    let base = vec3(root.x, height_lerp(root), root.y);
-    o.show = reach((code >> 8u) & 3u, code >= 1024u, distance(view.lod_view_world_position, base), hash21(root * 5.3));
-    let wall = cell.r == 8u || cell.r == 9u;
-    let here = (wall && (kind == 1u || kind == 6u || kind == 7u)) || (cell.r == 1u && (kind == 1u || kind == 5u || kind == 6u))
-        || (cell.r == 0u && (kind == 2u || kind == 3u || kind == 6u || kind == 7u)) || (cell.r == 5u && kind == 4u);
-    if (o.show <= 0.0 || !here) {
-        o.p = base;
-        return o;
-    }
-    let r = hash21(root * 3.1);
-    let big = fbm2(root * 0.11);
-    var grow = 0.0;
-    if (kind == 1u) { grow = f32(cell.r == 1u) * mix(0.55, 1.15, big) * mix(0.75, 1.2, r); }
-    if (kind == 2u) { grow = f32(cell.r == 0u) * smoothstep(0.50, 0.58, big + (r - 0.5) * 0.25) * mix(0.75, 1.2, r); }
-    if (kind == 3u) { grow = f32(cell.r == 0u) * smoothstep(0.47, 0.41, big + (r - 0.5) * 0.2) * mix(0.7, 1.25, r); }
-    if (kind == 4u) { grow = f32(cell.r == 5u) * mix(0.9, 1.1, r); }
-    if (kind == 5u) { grow = f32(cell.r == 1u) * step(0.63, fbm2(root * 0.075 + 40.0) + (r - 0.5) * 0.2) * mix(0.75, 1.2, fract(r * 7.0)); }
-    // 穂の出た株は、いくつかに1つ
-    if (kind == 5u && plume && fract(r * 23.0) > 0.16) { grow = 0.0; }
-    if (kind == 6u) { grow = f32(cell.r <= 1u) * step(select(0.62, 0.735, cell.r == 1u), fbm2(root * 0.21 + 80.0) + (r - 0.5) * 0.24) * mix(0.7, 1.25, fract(r * 7.0)); }
-    if (kind == 7u) { grow = f32(cell.r == 0u) * step(r, 0.42) * mix(0.6, 1.5, r * 2.0); }
-    // 岩や吹き付けの斜面：割れ目や継ぎ目にたまった土から、まばらに生える
-    // 坑口の上のように、ほとんど垂直な所には生えない
-    if (wall && (kind == 1u || kind == 6u || kind == 7u)) {
-        let rise = max(abs(textureLoad(heights, clamp(c + vec2(1, 0), vec2(0), dim - 1), 0).r - textureLoad(heights, clamp(c - vec2(1, 0), vec2(0), dim - 1), 0).r),
-            abs(textureLoad(heights, clamp(c + vec2(0, 1), vec2(0), dim - 1), 0).r - textureLoad(heights, clamp(c - vec2(0, 1), vec2(0), dim - 1), 0).r));
-        let need = select(0.6, 0.7, cell.r == 9u) + 0.05 * f32(kind != 1u);
-        if (rise < 2.3) { grow = step(need, fbm2(root * 0.55 + 70.0) * 0.75 + fract(r * 11.0) * 0.36) * mix(0.55, 1.25, fract(r * 5.0)); }
-    }
-    // 新しい土と踏み固めた土には生えない
-    if (cell.r != 9u) { grow *= 1.0 - smoothstep(0.25, 0.5, max(f32(cell.a), f32(cell.b)) / 255.0); }
-    if (any(c < vec2(1)) || any(c >= dim - 1)) { grow = 0.0; }
-    o.grow = grow;
-    if (grow <= 0.0) {
-        o.p = base;
-        return o;
-    }
-    let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
-    o.p = base + off;
-    // 斜面に沿って根元をずらす
-    let dip = height_lerp(o.p.xz) - base.y;
-    o.p.y += dip * saturate(1.0 - pos.y * 2.0) * step(0.01, grow);
-    // 株の端が、溝や崖の下まで落ちる葉は描かない（用水路の水の中から草が生えて見える）
-    if (dip < -0.4) { o.show = 0.0; }
-    o.tint = saturate(big + (r - 0.5) * 0.5);
-    // 枯れた株が混じる。すすきは穂の色があるので、葉だけ少し
-    if (kind == 1u) { o.dry = smoothstep(0.62, 1.05, hash21(root * 7.7) * 0.75 + fbm2(root * 0.3 + 5.0) * 0.5); }
     return o;
 }
 
@@ -266,7 +195,7 @@ fn vertex(vertex_in: Vertex) -> Vary {
     let nor = vec3(0.0, 1.0, 0.0);
 @else
     let nor = v.normal;
-    var q = place(v.position, nor, v.uv_b, v.color, v.uv.x > 0.49, vertex_in.instance_index);
+    var q = place(v.position, nor, v.uv_b, v.color, vertex_in.instance_index);
     var color = v.color;
     let raw_code = u32(v.uv_b.x + 0.5);
     let baked = (raw_code & 2048u) != 0u;
@@ -278,22 +207,10 @@ fn vertex(vertex_in: Vertex) -> Vary {
         return out;
     }
     if (tree) {
-        // color は幅、高さ、木の向き。点はどれも木の根元にあるので、目を向いた板に広げる。草むらは、生え方に合わせて大きさを変える
+        // color は幅、高さ、木の向き。点はどれも木の根元にあるので、目を向いた板に広げる
         let grass = code >= 23u;
-        var root = select(v.position, q.p, grass);
-        var size = color.rg * select(1.0, q.grow, grass);
-        if (code == 23u && !baked) {
-            // 草むらは、同じ並びのくり返しが見えないよう、世界の位置でずらす。よく茂る所とまばらな所を作り、壁には出さない
-            let w = root.xz;
-            let r = vec3(hash21(w * 5.7), hash21(w * 9.1 + 3.0), hash21(w * 2.3 + 8.0));
-            let thick = smoothstep(0.32, 0.66, fbm2(w * 0.09 + 60.0));
-            size *= step(r.z, 0.3 + 0.7 * thick) * mix(0.45, 1.25, r.x * r.x) * vec2(1.0, mix(0.7, 1.5, thick));
-            let at = w + (r.xy - 0.5) * 3.2;
-            let c = vec2<i32>(floor(at * 4.0 + 0.5));
-            let cell = textureLoad(cells, clamp(c, vec2(0), vec2<i32>(textureDimensions(cells)) - 1), 0);
-            if (cell.r != 1u || max(cell.a, cell.b) > 90u) { size = vec2(0.0); }
-            root = vec3(at.x, height_lerp(at), at.y);
-        }
+        let root = select(v.position, q.p, grass);
+        let size = color.rg;
         let c = root + vec3(0.0, size.y * 0.5, 0.0);
         let b = board(c);
         let d = view.world_position.xyz - c;
