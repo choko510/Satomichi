@@ -32,3 +32,5 @@ sp-fidelity = "=0.3.8"
 # DLSS の呼び出し。Bevy の組織が出しているもので、wgpu 30 用の版。既定では組み込まない
 dlss_wgpu = { version = "=6.0.1", optional = true }
 uuid = { version = "1", features = ["macro-diagnostics"], optional = true }
+# 模型から、離れて見るときの軽い形を作る（lod.rs）。Bevy の meshlet も使っている版。Bevy には依存しない
+meshopt = "0.6.2"

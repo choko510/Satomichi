@@ -288,10 +288,79 @@ fn height_m(t: &sim_core::Terrain, i: usize) -> f32 {
     t.height(i) as f32 / METER as f32
 }
 
+/// 草の生える所の表。1つの値は 4m 四方で、中身は [`foliage::sprouts`](crate::foliage::sprouts) の印。
+/// 株の根元は境目のマスにも立つので、手前の列、手前の行、角のマスだけの値も別に持つ：[全体, 列, 行, 角]
+#[derive(Resource, Clone)]
+pub struct Growth {
+    /// 1辺の数
+    n: usize,
+    at: Vec<[u8; 4]>,
+    /// むらの模様で決まる、生えうる草。地形が変わっても変わらない
+    may: Vec<u8>,
+    /// 変わるたびに増える
+    pub rev: u32,
+}
+impl Growth {
+    const SIDE: usize = 16;
+    /// `cell(x, z)` は、そのマスの [`cell_bytes`]。
+    fn block(cell: impl Fn(usize, usize) -> [u8; 4]) -> [u8; 4] {
+        let mut m = [0; 4];
+        for (z, x) in (0..Self::SIDE).flat_map(|z| (0..Self::SIDE).map(move |x| (z, x))) {
+            let k = crate::foliage::sprouts(cell(x, z));
+            m[0] |= k;
+            m[1] |= if x == 0 { k } else { 0 };
+            m[2] |= if z == 0 { k } else { 0 };
+            m[3] |= if x + z == 0 { k } else { 0 };
+        }
+        m
+    }
+    /// `size` マス四方の、[`cell_bytes`] を並べた表から作る。
+    fn new(cells: &[u8], size: usize) -> Self {
+        let n = size / Self::SIDE;
+        let at = (0..n * n)
+            .map(|b| {
+                Self::block(|x, z| {
+                    let i = ((b / n * Self::SIDE + z) * size + b % n * Self::SIDE + x) * 4;
+                    [cells[i], cells[i + 1], cells[i + 2], cells[i + 3]]
+                })
+            })
+            .collect();
+        let may = std::thread::scope(|s| {
+            let part = n.div_ceil(6);
+            let jobs: Vec<_> = (0..n).step_by(part).map(|a| s.spawn(move || (a * n..(a + part).min(n) * n).map(|b| crate::foliage::patchy(b % n, b / n)).collect::<Vec<_>>())).collect();
+            jobs.into_iter().flat_map(|j| j.join().expect("草の表")).collect()
+        });
+        Self { n, at, may, rev: 0 }
+    }
+    /// タイル（8m 四方）が変わった。`c` は、その [`cell_bytes`] の並び。
+    fn renew(&mut self, tx: usize, tz: usize, c: &[u8]) {
+        for (bz, bx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let m = Self::block(|x, z| {
+                let i = ((bz * Self::SIDE + z) * TILE + bx * Self::SIDE + x) * 4;
+                [c[i], c[i + 1], c[i + 2], c[i + 3]]
+            });
+            let k = (tz * 2 + bz) * self.n + tx * 2 + bx;
+            if self.at[k] != m {
+                self.at[k] = m;
+                self.rev += 1;
+            }
+        }
+    }
+    /// 4m 四方の区画（x, z）に送る草の組（[`foliage::grown`](crate::foliage::grown)）。
+    pub fn get(&self, x: usize, z: usize) -> u8 {
+        let g = |x: usize, z: usize, k: usize| if x < self.n && z < self.n { self.at[z * self.n + x][k] } else { 0 };
+        if x >= self.n || z >= self.n {
+            return 0;
+        }
+        crate::foliage::grown(g(x, z, 0) | g(x + 1, z, 1) | g(x, z + 1, 2) | g(x + 1, z + 1, 3), self.may[z * self.n + x])
+    }
+}
+
 /// 地面を描くための表。時間がかかるので、画面とは別のスレッドで作る。
 pub struct Prepared {
     heights: Vec<u8>,
     cells: Vec<u8>,
+    growth: Growth,
     lines: Vec<u8>,
     faced: Vec<bool>,
     range: Vec<[f32; 2]>,
@@ -302,16 +371,19 @@ impl Prepared {
         let t = &sim.world.terrain;
         let (n, tiles) = (t.size, t.tiles());
         let faced = crate::works::facing(sim);
-        let (heights, cells, lines, distant) = std::thread::scope(|s| {
+        let (heights, (growth, cells), lines, distant) = std::thread::scope(|s| {
             let heights = s.spawn(|| (0..n * n).flat_map(|i| height_m(t, i).to_le_bytes()).collect());
-            let cells = s.spawn(|| (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect());
+            let cells = s.spawn(|| {
+                let c: Vec<u8> = (0..n * n).flat_map(|i| cell_bytes(t, i, faced[i].then(|| sim.base.height(i)))).collect();
+                (Growth::new(&c, n), c)
+            });
             let lines = s.spawn(|| crate::works::LineMap::whole(sim));
             let distant = macro_mesh(sim);
             let why = "地面の表";
             (heights.join().expect(why), cells.join().expect(why), lines.join().expect(why), distant)
         });
         let range = (0..tiles * tiles).map(|i| tile_range(t, i % tiles, i / tiles)).collect();
-        Self { heights, cells, lines, faced, range, distant }
+        Self { heights, cells, growth, lines, faced, range, distant }
     }
 }
 
@@ -327,7 +399,7 @@ pub fn setup(
 ) {
     let t = &sim.world.terrain;
     let n = t.size;
-    let Prepared { heights, cells, lines, faced, range, distant } = look;
+    let Prepared { heights, cells, growth, lines, faced, range, distant } = look;
     let g = &sim.world.geology;
     let gm = |v: i32| v as f32 / METER_G as f32;
     let warp: Vec<u8> = g.warp.iter().flat_map(|v| gm(*v).to_le_bytes()).collect();
@@ -406,6 +478,7 @@ pub fn setup(
         NotShadowCaster,
     ));
     commands.insert_resource(m);
+    commands.insert_resource(growth);
     let sent = (0..n * n).map(|i| height_m(t, i)).collect();
     commands.insert_resource(Patches { tiles: t.tiles(), range, faced, sent, ..default() });
 }
@@ -571,9 +644,10 @@ fn upload_dirty(
     mut mask: ResMut<HoleMask>,
     mut up: ResMut<Uploads>,
     mut sprayed: ResMut<Sprayed>,
+    growth: Option<ResMut<Growth>>,
     mut epoch: Local<u32>,
 ) {
-    let (Some(mats), Some(mut patches)) = (mats, patches) else { return };
+    let (Some(mats), Some(mut patches), Some(mut growth)) = (mats, patches, growth) else { return };
     let tiles = patches.tiles;
     let sim = &mut *sim;
     let swapped = *epoch != sim.epoch;
@@ -618,6 +692,7 @@ fn upload_dirty(
                         c.extend(cell_bytes(t, i, faced));
                     }
                 }
+                growth.renew(tx, tz, &c);
                 let (o, s) = ([(tx * TILE) as u32, (tz * TILE) as u32, 0], [TILE as u32, TILE as u32, 1]);
                 up.push(&mats.heights, o, s, TILE as u32 * 4, h);
                 up.push(&mats.cells, o, s, TILE as u32 * 4, c);

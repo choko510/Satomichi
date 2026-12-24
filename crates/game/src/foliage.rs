@@ -150,12 +150,13 @@ pub struct Forest {
     chunks: Vec<Chunk>,
     n: i32,
     lods: BTreeMap<u8, [Handle<Mesh>; 2]>,
-    carpets: [Handle<Mesh>; 4],
+    /// 段ごと、[`GROUPS`] ごと。その段に出さない組は `None`
+    carpets: [[Option<Handle<Mesh>>; GROUPS.len()]; 4],
     rice: [Handle<Mesh>; 4],
-    /// 敷いた草のタイル。（段、横、縦、稲か）
-    shown: BTreeMap<(usize, i32, i32, bool), Entity>,
-    /// 前に敷き直したときの目の位置
-    laid: Vec3,
+    /// 敷いた草のタイル。（段、横、縦、組）
+    shown: BTreeMap<(usize, i32, i32, usize), Entity>,
+    /// 前に敷き直したときの、目の位置と [`Growth::rev`](crate::ground::Growth::rev)
+    laid: (Vec3, u32),
     /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
     paddy: BTreeMap<(i32, i32), bool>,
     /// 法面の割れ目に生える草（シダ、笹、草、若木）
@@ -410,6 +411,79 @@ struct Plant {
     /// いちばん遠い段で葉の代わりに立てる、目を向いた1枚の絵：`textures::FOLIAGE` の番号、枠の高さと幅（m）。`tools/blender/trees.py` の CARDS と同じ
     card: Option<(u32, f32, f32)>,
 }
+/// 草の敷物は、種類（[`Plant::class`]）ごとに分ける。生えない草は `foliage.wesl` が1点につぶすので、送るだけ無駄になる
+const GROUPS: [u32; 6] = [1, 2, 3, 5, 6, 7];
+/// 稲の番号。[`GROUPS`] の次
+const RICE: usize = GROUPS.len();
+/// 草地に出る野の花（林床の花とは、出やすさが違う）と、岩や吹き付けの割れ目の印。ほかのビットは [`GROUPS`] の番号
+const MEADOW_HERB: u8 = 1 << 6;
+const CRACK: u8 = 1 << 7;
+
+/// マス（`ground.rs` の `cell_bytes`）に生えうる草の印。`foliage.wesl` の `place` と合わせる
+pub fn sprouts([kind, _, packed, fresh]: [u8; 4]) -> u8 {
+    // 新しい土と踏み固めた土には生えない。吹き付けた面（9）は別
+    if kind != 9 && packed.max(fresh) > 127 {
+        return 0;
+    }
+    match kind {
+        0 => 0b11_0110,
+        1 => 0b00_1001 | MEADOW_HERB,
+        8 | 9 => CRACK,
+        _ => 0,
+    }
+}
+/// 生えうる草の印と、むらの模様（[`patchy`]）から、送る組を決める。
+pub fn grown(cells: u8, may: u8) -> u8 {
+    let k = cells & may | cells & 1;
+    // 割れ目の草の出方は別の決まりなので、いつも送る
+    (k & 0x3F) | if k & MEADOW_HERB != 0 { 1 << 4 } else { 0 } | if cells & CRACK != 0 { 0b11_0001 } else { 0 }
+}
+
+/// `common.wesl` の `fbm2` がとりうる範囲。乱数は、計算の誤差で 0 と 1 の境をまたぐことがあるので、境に近い値は両方とみなす。
+fn fbm2_range(p: Vec2) -> [f32; 2] {
+    let noise = |p: Vec2| {
+        let (i, f) = (p.floor(), p - p.floor());
+        let u = f * f * (3.0 - 2.0 * f);
+        let (a, b) = ((i * 0.1031).fract_gl(), ((i + 1.0) * 0.1031).fract_gl());
+        let h = |x: f32, y: f32| {
+            let d = x * (2.0 * y + x) + 33.33 * (2.0 * x + y);
+            let h = ((x + y + 2.0 * d) * (x + d)).fract();
+            if (0.05..0.95).contains(&h) { [h, h] } else { [0.0, 1.0] }
+        };
+        let c = [h(a.x, a.y), h(b.x, a.y), h(a.x, b.y), h(b.x, b.y)];
+        [0, 1].map(|k| {
+            let (lo, hi) = (c[0][k] + (c[1][k] - c[0][k]) * u.x, c[2][k] + (c[3][k] - c[2][k]) * u.x);
+            lo + (hi - lo) * u.y
+        })
+    };
+    let (a, b, c) = (noise(p), noise(p * 2.03 + 17.1), noise(p * 4.11 + 5.3));
+    [a[0] * 0.53 + b[0] * 0.27 + c[0] * 0.2 - 0.03, a[1] * 0.53 + b[1] * 0.27 + c[1] * 0.2 + 0.03]
+}
+
+/// 4m 四方の区画（x, z）で、むらの模様に合って生えうる草の印。どの段の株も、いちばん近い段の株の一部なので、そこだけ見る。
+/// 値は `foliage.wesl` の `place` の条件に、株ごとの乱数の分だけ余裕を持たせたもの
+pub fn patchy(x: usize, z: usize) -> u8 {
+    let at = Vec2::new(x as f32, z as f32) * 4.0;
+    let mut m = 1;
+    for (k, plant) in PLANTS.iter().enumerate() {
+        for root in (0..plant.n[0]).map(|i| at + sprout(k, i)) {
+            m |= match plant.class {
+                2 if fbm2_range(root * 0.11)[1] > 0.375 => 1 << 1,
+                3 if fbm2_range(root * 0.11)[0] < 0.57 => 1 << 2,
+                5 if fbm2_range(root * 0.075 + 40.0)[1] > 0.53 => 1 << 3,
+                6 => match fbm2_range(root * 0.21 + 80.0)[1] {
+                    v if v > 0.615 => 1 << 4 | MEADOW_HERB,
+                    v if v > 0.5 => 1 << 4,
+                    _ => 0,
+                },
+                7 => 1 << 5,
+                _ => 0,
+            };
+        }
+    }
+    m
+}
+
 /// 並びは `prepare` で読む形と同じ：短い草、長い草、シダ、笹、すすき、野の花、若木
 const PLANTS: [Plant; 7] = [
     Plant { class: 1, n: [100, 48, 24, 16], every: [1, 2, 4, 8], wide: [1.0, 1.35, 2.2, 3.8], spread: [1.0, 1.2, 1.5, 1.0], card: Some((23, 0.8, 2.4)) },
@@ -430,13 +504,13 @@ fn sprout(kind: usize, i: usize) -> Vec2 {
     Vec2::new(at(0.754_877_666_246_692_8, 1), at(0.569_840_290_998_053_3, 2))
 }
 
-/// 草の敷物。`models` は [`PLANTS`] と同じ並びの株。`ring` は [`RINGS`] の番号。
+/// 草の敷物。`group` は [`GROUPS`] の番号。`models` は [`PLANTS`] と同じ並びの株。`ring` は [`RINGS`] の番号。
 /// 株の根元は 4m 四方の中の位置で持ち、大きいタイルは置くときに横へ引き伸ばす。そのぶん、株の横幅は縮めておく。
-fn carpet_mesh(models: &[&Mesh; PLANTS.len()], ring: usize) -> Mesh {
+fn carpet_mesh(models: &[&Mesh; PLANTS.len()], ring: usize, group: usize) -> Mesh {
     let mut out = Merge::default();
     let tiles = RINGS[ring].0;
     let big = tiles as f32;
-    for (k, (m, plant)) in models.iter().zip(&PLANTS).enumerate() {
+    for (k, (m, plant)) in models.iter().zip(&PLANTS).enumerate().filter(|(_, (_, p))| GROUPS[group] == p.class) {
         let m = thin(m, plant.every[ring], plant.wide[ring]);
         for i in 0..plant.n[ring] {
             // 次の段にない株は、手前から少しずつ消えていく
@@ -533,7 +607,7 @@ fn prepare(
     else {
         return;
     };
-    let carpets = [0, 1, 2, 3].map(|k| carpet_mesh(&[&gr, &gr2, &fern, &sasa, &tall, &herb, &young], k));
+    let carpets = [0, 1, 2, 3].map(|k| std::array::from_fn(|g| carpet_mesh(&[&gr, &gr2, &fern, &sasa, &tall, &herb, &young], k, g)));
     let rice_m = [0, 1, 2, 3].map(|k| rice_mesh(&thin(&rice, [2, 3, 4, 6][k], [1.25, 1.9, 2.5, 3.2][k]), k));
     let mat = mats.add(LeafMat {
         base: StandardMaterial {
@@ -602,10 +676,10 @@ fn prepare(
         chunks,
         n,
         lods: lod_meshes.into_iter().map(|(k, m)| (k, m.map(|m| meshes.add(m)))).collect(),
-        carpets: carpets.map(|m| meshes.add(m)),
+        carpets: carpets.map(|c: [Mesh; GROUPS.len()]| c.map(|m| (m.count_vertices() > 0).then(|| meshes.add(m)))),
         rice: rice_m.map(|m| meshes.add(m)),
         shown: BTreeMap::new(),
-        laid: Vec3::MAX,
+        laid: (Vec3::MAX, 0),
         paddy,
         weeds: [fern, sasa, gr2, young],
         ready: false,
@@ -840,15 +914,17 @@ fn stream_trees(
 }
 
 /// カメラのまわりに下草の敷物を敷く。近いほど細かい。どの段でも同じ株が同じ所に立ち、数だけが違う。
-fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>, mut mats: ResMut<Assets<LeafMat>>) {
-    let (Some(mut f), Some(eye), Some(sim)) = (forest, cams.iter().next(), sim) else { return };
+fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&Transform, With<MainCamera>>, sim: Option<Res<Sim>>, growth: Option<Res<crate::ground::Growth>>, mut mats: ResMut<Assets<LeafMat>>, mut turn: Local<u32>) {
+    let (Some(mut f), Some(eye), Some(sim), Some(growth)) = (forest, cams.iter().next(), sim, growth) else { return };
     let eye = eye.translation;
     // 1m 動くごとに敷き直す。その分は、範囲を広げておく
-    if eye.distance(f.laid) < 1.0 {
+    // 掘ったり積んだりして生える草が変わったときも、数コマに1回だけ直す
+    *turn += 1;
+    if eye.distance(f.laid.0) < 1.0 && (f.laid.1 == growth.rev || !turn.is_multiple_of(6)) {
         return;
     }
     let f = &mut *f;
-    f.laid = eye;
+    f.laid = (eye, growth.rev);
     let t = &sim.world.terrain;
     let max = t.size as i32 / 16;
     // 高さに合わせて少しずつ広げる。株が消える距離も、同じ値をシェーダーへ渡してそろえる
@@ -856,7 +932,7 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
     if mats.get(&f.mat).is_some_and(|m| (m.extension.wind.w - far).abs() > 0.5) && let Some(mut m) = mats.get_mut(&f.mat) {
         m.extension.wind.w = far;
     }
-    let mut want: BTreeSet<(usize, i32, i32, bool)> = BTreeSet::new();
+    let mut want: BTreeSet<(usize, i32, i32, usize)> = BTreeSet::new();
     for (k, (big, lo, hi)) in RINGS.iter().enumerate() {
         let hi = if k == 3 { &far } else { hi };
         let side = *big as f32 * 4.0;
@@ -871,18 +947,19 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
             if d - half > *hi || d + half < *lo {
                 continue;
             }
-            let (mut wet, mut mud) = (false, true);
+            let (mut wet, mut mud, mut grows) = (false, true, 0);
             for (i, j) in (0..*big).flat_map(|j| (0..*big).map(move |i| (i, j))) {
                 let q = f.paddy.get(&(x * big + i, z * big + j));
                 wet |= q.is_some();
                 mud &= q == Some(&true);
+                grows |= growth.get((x * big + i) as usize, (z * big + j) as usize);
             }
             if wet {
-                want.insert((k, x, z, true));
+                want.insert((k, x, z, RICE));
             }
             // 田にかかる区画でも、畔には草が生える
             if !mud {
-                want.insert((k, x, z, false));
+                want.extend((0..GROUPS.len()).filter(|g| grows >> g & 1 == 1 && f.carpets[k][*g].is_some()).map(|g| (k, x, z, g)));
             }
         }
     }
@@ -897,9 +974,9 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
         if f.shown.contains_key(&key) {
             continue;
         }
-        let (k, x, z, rice) = key;
+        let (k, x, z, group) = key;
         let big = RINGS[k].0 as f32;
-        let m = if rice { &f.rice[k] } else { &f.carpets[k] };
+        let Some(m) = (if group == RICE { Some(&f.rice[k]) } else { f.carpets[k][group].as_ref() }) else { continue };
         let (x, z) = (x as f32 * big * 4.0, z as f32 * big * 4.0);
         let y = sim.surface(x + 2.0 * big, z + 2.0 * big);
         // 斜面では、タイルの中の高低差がタイルの幅と同じくらいになる
@@ -915,5 +992,46 @@ fn carpet(mut commands: Commands, forest: Option<ResMut<Forest>>, cams: Query<&T
             ))
             .id();
         f.shown.insert(key, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 生える草だけを送っても、`foliage.wesl` が生やす草は1つも欠けない。
+    #[test]
+    fn grass_groups_cover_the_shader() {
+        // foliage.wesl の place の `here`：土の種類ごとに、生えうる草の種類
+        for kind in 0..=9u8 {
+            let grows: &[u32] = match kind {
+                0 => &[2, 3, 6, 7],
+                1 => &[1, 5, 6],
+                8 | 9 => &[1, 6, 7],
+                _ => &[],
+            };
+            let sent = grown(sprouts([kind, 0, 0, 0]), 0xFF);
+            for (k, class) in GROUPS.iter().enumerate() {
+                assert_eq!(sent >> k & 1 == 1, grows.contains(class), "土 {kind} 草 {class}");
+            }
+        }
+        assert_eq!(sprouts([1, 0, 200, 0]), 0, "踏み固めた所");
+        assert_ne!(sprouts([9, 70, 255, 0]), 0, "吹き付けた面は別");
+    }
+
+    /// むらの模様の計算は、`foliage.wesl` と同じ値を、範囲の中に含む。
+    #[test]
+    fn patches_are_bounded() {
+        for i in 0..4000 {
+            let p = Vec2::new(rnd(i, 1, 5), rnd(i, 2, 5)) * 110.0;
+            let [lo, hi] = fbm2_range(p);
+            assert!(lo < hi && lo > -0.1 && hi < 1.1);
+        }
+        // 模様で決まる草は、出る区画と出ない区画の両方がある
+        let all: Vec<u8> = (0..64 * 64).map(|i| patchy(i % 64, i / 64)).collect();
+        for k in 1..5 {
+            let n = all.iter().filter(|m| **m >> k & 1 == 1).count();
+            assert!(n > 0 && n < all.len(), "{k}: {n}");
+        }
     }
 }

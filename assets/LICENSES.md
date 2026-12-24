@@ -24,6 +24,7 @@
 | 場所 | 内容 | 規約 |
 |---|---|---|
 | `vendor/sp-fidelity` | FSR 3.1。AMD FidelityFX SDK を Rust と WGSL に移したもの（1か所だけ修正） | MIT（`vendor/sp-fidelity/LICENSE.txt`） |
+| `vendor/dlss_wgpu` | DLSS の呼び出し（モデルを選ぶ口を足した）。NVIDIA の SDK は含まない | MIT または Apache-2.0（同じフォルダーの LICENSE） |
 | `nvngx_dlss.dll`（配布版だけ。リポジトリには入れない） | NVIDIA DLSS 310.9.16 | NVIDIA RTX SDKs LICENSE。表記は配布版の `THIRD_PARTY.txt` |
 
 ## 書体

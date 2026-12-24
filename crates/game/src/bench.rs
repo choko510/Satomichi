@@ -12,6 +12,8 @@ use std::fmt::Write;
 
 const SETTLE: f32 = 1.5;
 const MEASURE: f32 = 4.0;
+/// 時間ではなく、計算した頂点の数
+const VERTS: &str = "頂点:";
 
 pub struct BenchPlugin(pub Option<String>);
 impl Plugin for BenchPlugin {
@@ -119,7 +121,7 @@ fn run(
     b.steps.push(sim.step_ms);
     for d in store.iter() {
         let p = d.path().as_str();
-        if let Some(name) = p.strip_prefix("render/").and_then(|p| p.strip_suffix("/elapsed_gpu").map(str::to_string).or_else(|| p.strip_suffix("/elapsed_cpu").map(|p| format!("cpu:{p}"))))
+        if let Some(name) = p.strip_prefix("render/").and_then(|p| p.strip_suffix("/elapsed_gpu").map(str::to_string).or_else(|| p.strip_suffix("/elapsed_cpu").map(|p| format!("cpu:{p}"))).or_else(|| p.strip_suffix("/vertex_shader_invocations").map(|p| format!("{VERTS}{p}"))))
             && let Some(m) = d.measurement()
         {
             for map in [&mut b.passes, &mut b.all] {
@@ -137,13 +139,13 @@ fn run(
         };
         let mean = b.frames.iter().sum::<f32>() / b.frames.len() as f32;
         let step = b.steps.iter().sum::<f32>() / b.steps.len() as f32;
-        let gpu = b.passes.iter().filter(|(n, _)| !n.starts_with("cpu:")).map(|(_, v)| v).map(|(s, n)| s / *n as f64).sum::<f64>().max(0.0) as f32;
+        let gpu = b.passes.iter().filter(|(n, _)| !n.starts_with("cpu:") && !n.starts_with(VERTS)).map(|(_, v)| v).map(|(s, n)| s / *n as f64).sum::<f64>().max(0.0) as f32;
         let row = [mean, worst(&mut b.frames), step, worst(&mut b.steps), gpu];
         info!("計測 {} 平均{:.1}ms 遅い1%{:.1}ms", v.name, row[0], row[1]);
-        let mut top: Vec<_> = b.passes.iter().map(|(n, (s, c))| (s / *c as f64, n)).filter(|(ms, _)| *ms > 0.15).collect();
+        let mut top: Vec<_> = b.passes.iter().map(|(n, (s, c))| (s / *c as f64, n)).filter(|(v, n)| *v > if n.starts_with(VERTS) { 1e5 } else { 0.05 }).collect();
         top.sort_by(|a, b| b.0.total_cmp(&a.0));
         if !top.is_empty() {
-            let list: Vec<String> = top.iter().map(|(ms, n)| format!("{n} {ms:.2}")).collect();
+            let list: Vec<String> = top.iter().map(|(v, n)| if n.starts_with(VERTS) { format!("{n} {:.1}M", v / 1e6) } else { format!("{n} {v:.2}") }).collect();
             b.detail += &format!("\n- {}: {}", v.name, list.join("、"));
         }
         b.rows.push((v.name.to_string(), row));
@@ -168,7 +170,7 @@ fn report(b: &Bench, gpu: &str, size: UVec2) -> String {
     if b.all.is_empty() {
         return s;
     }
-    let mut v: Vec<_> = b.all.iter().map(|(n, (s, c))| (n, s / (*c).max(1) as f64)).collect();
+    let mut v: Vec<_> = b.all.iter().filter(|(n, _)| !n.starts_with(VERTS)).map(|(n, (s, c))| (n, s / (*c).max(1) as f64)).collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     let _ = writeln!(s, "\n| 描画の段（全視点の平均） | ms |\n|---|---|");
     for (n, ms) in v.iter().take(24) {

@@ -53,6 +53,8 @@ with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
     f.write(f"\n{'=' * 70}\nsp-fidelity 0.3.8（vendor/sp-fidelity）  MIT  https://github.com/stevepryde/sp-fidelity\n\n")
     f.write((root / "vendor/sp-fidelity/LICENSE.txt").read_text("utf-8"))
     if dlss:
+        f.write(f"\n{'=' * 70}\ndlss_wgpu 6.0.1（vendor/dlss_wgpu）  MIT OR Apache-2.0  https://github.com/bevyengine/dlss_wgpu\n\n")
+        f.write((root / "vendor/dlss_wgpu/LICENSE-MIT").read_text("utf-8"))
         # DLSS Programming Guide 9.5節の表記。DLL を配るときに添える決まり
         f.write(f"\n{'=' * 70}\nNVIDIA DLSS SDK 310.9.16（nvngx_dlss.dll）  https://github.com/NVIDIA/DLSS\n\n"
                 "NVIDIA and the NVIDIA logo are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries. "
@@ -72,7 +74,7 @@ with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
     "保存は、同じ場所の saves フォルダに入ります。\n"
     "落ちたときは、同じ場所の error.txt に理由が残ります。\n\n"
     "目安の環境：Windows 10 / 11（64bit）、RTX 4060 Ti（8GB）くらいのGPU。GPUのドライバーは新しいものにしてください。\n"
-    "画面が粗い、または重いときは、設定の「拡大」を切り替えてください"
+    "画面が粗い、または重いときは、設定の「拡大」と「描く細かさ」を切り替えてください"
     + ("（DLSS は NVIDIA RTX のGPUだけで選べます）。\n" if dlss else "。\n"),
     encoding="utf-8-sig")
 

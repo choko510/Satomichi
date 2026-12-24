@@ -12,9 +12,10 @@ publish = false
 sim_core = { path = "crates/sim_core" }
 sim_gpu = { path = "crates/sim_gpu" }
 
-# 1か所だけ直した写し。理由は vendor/sp-fidelity/Cargo.toml
+# 1か所ずつ直した写し。理由は、それぞれの Cargo.toml
 [patch.crates-io]
 sp-fidelity = { path = "vendor/sp-fidelity" }
+dlss_wgpu = { path = "vendor/dlss_wgpu" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

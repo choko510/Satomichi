@@ -65,15 +65,18 @@ struct Present {
     lit: Handle<Image>,
     #[texture(3)]
     keep: Handle<Image>,
-    /// にじみの強さ（Bloom の intensity）
+    /// にじみの強さ（Bloom の intensity）と、鮮鋭化の強さ
     #[uniform(4)]
-    bloom: f32,
+    look: Vec4,
 }
 impl Material2d for Present {
     fn fragment_shader() -> ShaderRef {
         "shaders/present.wesl".into()
     }
 }
+
+/// FSR の絵を締める強さ（0〜1）
+const SHARP: f32 = 0.2;
 
 #[derive(Component)]
 struct Canvas;
@@ -107,7 +110,7 @@ fn fit(
     mut cams: Query<(Entity, &mut VolumetricFog, &mut ScreenSpaceAmbientOcclusion), With<MainCamera>>,
     mut sharp: Query<&mut ContrastAdaptiveSharpening, With<ScreenCamera>>,
     mut canvas: Query<(Entity, &mut Transform), With<Canvas>>,
-    mut last: Local<(UVec2, UVec2, u8, f32, Way)>,
+    mut last: Local<(UVec2, UVec2, u8, f32, Way, u8)>,
 ) {
     let Some(mut w) = windows.iter_mut().next() else { return };
     // 表示倍率が 100% でない画面でも、撮影と計測はいつも同じ大きさにする
@@ -130,6 +133,12 @@ fn fit(
     let way = Way::of(args.way.unwrap_or(if args.auto() { 0 } else { set.way })).usable();
     // 過去のコマから細かさを組み直せるので、描く画素は少なくてよい。拡大の手間の分が戻り、それでも標準より細かい。
     // DLSS が受け取れるのは、画面の半分の大きさまで
+    // 速さ優先では、さらに描く画素を減らす。過去のコマを使わない標準は、減らすとすぐ粗く見えるので控えめに
+    let s = match way {
+        _ if !args.fast.unwrap_or(!args.auto() && set.fast) => s,
+        Way::Plain => s * 0.8,
+        _ => (s * 0.75).max(0.5),
+    };
     let s = match way {
         Way::Fsr | Way::Dlss if s >= 0.99 => s,
         Way::Fsr => s * 8.0 / 9.0,
@@ -138,7 +147,8 @@ fn fit(
     };
     let size = (full.as_vec2() * s).round().as_uvec2().max(UVec2::splat(16));
     // 表示倍率だけが変わっても、絵を貼る板の大きさは変わる
-    let now = (full, size, quality, w.scale_factor(), way);
+    let model = args.model.unwrap_or(set.model);
+    let now = (full, size, quality, w.scale_factor(), way, model);
     if *last == now {
         return;
     }
@@ -158,21 +168,21 @@ fn fit(
         // 素材は、拡大したあとの細かさに合わせて読む。何コマも重ねてならすので、さらに少し細かくできる
         commands.entity(e).insert((RenderTarget::Image(image.clone().into()), MipBias(s.log2() - 0.5)));
         match &pair {
-            Some((full, small)) => commands.entity(e).remove::<TemporalAntiAliasing>().insert(Upscaler::new(way, full.clone(), small.clone())),
+            Some((full, small)) => commands.entity(e).remove::<TemporalAntiAliasing>().insert(Upscaler::new(way, model, full.clone(), small.clone())),
             None => commands.entity(e).remove::<Upscaler>().insert(TemporalAntiAliasing::default()),
         };
         fog.step_count = g.fog;
         ao.quality_level = g.ao;
     }
     for mut c in &mut sharp {
-        // FSR は自分で締める
+        // FSR は present.wesl で締める
         c.enabled = s < 0.99 && pair.is_none();
         c.sharpening_strength = 0.45;
     }
     for (e, mut t) in &mut canvas {
         t.scale = Vec3::new(w.width(), w.height(), 1.0);
         match &pair {
-            Some((full, keep)) => commands.entity(e).remove::<MeshMaterial2d<Upscale>>().insert(MeshMaterial2d(shows.add(Present { full: full.clone(), lit: image.clone(), keep: keep.clone(), bloom: Bloom::NATURAL.intensity }))),
+            Some((full, keep)) => commands.entity(e).remove::<MeshMaterial2d<Upscale>>().insert(MeshMaterial2d(shows.add(Present { full: full.clone(), lit: image.clone(), keep: keep.clone(), look: Vec4::new(Bloom::NATURAL.intensity, if way == Way::Fsr { SHARP } else { 0.0 }, 0.0, 0.0) }))),
             None => commands.entity(e).remove::<MeshMaterial2d<Present>>().insert(MeshMaterial2d(mats.add(Upscale { screen: image.clone() }))),
         };
     }

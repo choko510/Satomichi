@@ -69,10 +69,14 @@ pub struct Settings {
     pub quality: u8,
     /// 拡大のしかた（upscaler::Way の番号）
     pub way: u8,
+    /// DLSS のモデル（upscaler::MODELS の番号）
+    pub model: u8,
+    /// 描く画素を減らして、速さを優先する
+    pub fast: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1, way: 0 }
+        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1, way: 0, model: 2, fast: false }
     }
 }
 impl Settings {
@@ -88,6 +92,7 @@ impl Settings {
         self.fov = fix(self.fov, 50.0, 98.0, d.fov);
         self.quality = self.quality.min(2);
         self.way = Way::of(self.way) as u8;
+        self.model = self.model.min(2);
         self
     }
     fn save(&self) {
@@ -123,6 +128,8 @@ enum Item {
     Hints,
     Quality,
     Way,
+    Model,
+    Fast,
     Hour,
     Mist,
 }
@@ -340,6 +347,8 @@ fn pressed(
                 Item::Hints => set.hints = d > 0,
                 Item::Quality => set.quality = (set.quality as i32 + d).clamp(0, 2) as u8,
                 Item::Way => set.way = Way::of(set.way).step(d) as u8,
+                Item::Model => set.model = (set.model as i32 + d).clamp(0, 2) as u8,
+                Item::Fast => set.fast = d > 0,
                 Item::Hour => {
                     all.sky.speed = 0.0;
                     all.sky.hour = (all.sky.hour + d as f32 * 0.5).rem_euclid(24.0);
@@ -499,6 +508,8 @@ fn pages(
                     ("視野の広さ", format!("{:.0}度", set.fov), Item::Fov),
                     ("画質", ["軽い", "標準", "高い"][set.quality as usize].into(), Item::Quality),
                     ("拡大", Way::of(set.way).usable().name().into(), Item::Way),
+                    ("DLSSのモデル", crate::upscaler::MODELS[set.model as usize].0.into(), Item::Model),
+                    ("描く細かさ", if set.fast { "速さ優先" } else { "画質優先" }.into(), Item::Fast),
                     ("全画面", if set.fullscreen { "入" } else { "切" }.into(), Item::Full),
                     ("操作の案内", if set.hints { "入" } else { "切" }.into(), Item::Hints),
                     (
@@ -514,7 +525,7 @@ fn pages(
                     ("時刻", h2(sky.hour), Item::Hour),
                     ("霧", format!("{:.0}", sky.mist * 100.0), Item::Mist),
                 ];
-                for (name, value, item) in rows {
+                for (name, value, item) in rows.into_iter().filter(|r| r.2 != Item::Model || Way::of(set.way).usable() == Way::Dlss) {
                     p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|r| {
                         r.spawn((text(&b, 22.0, DIM, name), Node { width: px(210), ..default() }));
                         let small = |r: &mut ChildSpawnerCommands, s: &str, d: i32| {

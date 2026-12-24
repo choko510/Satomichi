@@ -15,7 +15,7 @@ use bevy::{
     diagnostic::FrameCount,
     prelude::*,
     render::{
-        Render, RenderApp, RenderStartup, RenderSystems,
+        Render, RenderApp, RenderStartup, RenderSystems, diagnostic::RecordDiagnostics,
         camera::TemporalJitter,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         render_asset::RenderAssets,
@@ -97,11 +97,19 @@ impl Way {
     }
 }
 
+/// DLSS で選べるモデル：名前と、SDK の番号（`NVSDK_NGX_DLSS_Hint_Render_Preset`）。どれも Transformer 方式。
+/// K は SDK の既定で、いちばん軽い。L と M は、動いているときの地面や葉がくっきりし、点も少ないが、1440p で約1.5〜2ms重い。
+/// L と M は見分けがつかず、M のほうが軽い。E と F はずっと軽いが、廃止が決まっているので使わない
+pub const MODELS: [(&str, u32); 3] = [("K", 11), ("L", 12), ("M", 13)];
+
 /// 3D のカメラに付けると、TAA の代わりに働く。
 #[derive(Component, Clone, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct Upscaler {
     pub way: Way,
+    /// DLSS のモデル（[`MODELS`] の番号）
+    #[cfg_attr(not(feature = "dlss"), allow(dead_code))]
+    pub model: u8,
     /// できあがりの絵（画面と同じ大きさ）
     pub full: Handle<Image>,
     /// それを、描く大きさへ縮めたもの。光のにじみを掛ける前の絵
@@ -114,8 +122,8 @@ pub struct Upscaler {
     pub epoch: u32,
 }
 impl Upscaler {
-    pub fn new(way: Way, full: Handle<Image>, small: Handle<Image>) -> Self {
-        Self { way, full, small, near: 0.1, fov: 1.0, dt: 16.7, epoch: 0 }
+    pub fn new(way: Way, model: u8, full: Handle<Image>, small: Handle<Image>) -> Self {
+        Self { way, model, full, small, near: 0.1, fov: 1.0, dt: 16.7, epoch: 0 }
     }
 }
 
@@ -249,8 +257,8 @@ impl Fsr {
                 motion_vector_scale: FfxFloatCoords2D { x: -(small.x as f32), y: -(small.y as f32) },
                 render_size: FfxDimensions2D { width: small.x, height: small.y },
                 upscale_size: FfxDimensions2D { width: full.x, height: full.y },
-                enable_sharpening: true,
-                sharpness: 0.35,
+                // 輪郭は、画面へ出すときに締める（present.wesl）
+                enable_sharpening: false,
                 frame_time_delta: u.dt,
                 pre_exposure: 1.0,
                 reset,
@@ -330,17 +338,20 @@ fn upscale(
         out: &full.texture_view,
         jitter: jitter.offset,
     };
+    let clock = ctx.diagnostic_recorder();
+    let clock = clock.as_deref();
+    let span = clock.time_span(ctx.command_encoder(), "upscale");
     let slot = &mut *slot;
     let done = match u.way {
         #[cfg(feature = "dlss")]
         Way::Dlss => {
             slot.fsr = None;
-            if slot.dlss.as_ref().is_none_or(|d| d.size != size) {
+            if slot.dlss.as_ref().is_none_or(|d| d.size != size || d.model != u.model) {
                 slot.dlss = None;
             }
             match &mut slot.dlss {
                 Some(d) => Ok(d),
-                none => crate::dlss::Dlss::new(&kit, &device, size).map(|d| none.insert(d)),
+                none => crate::dlss::Dlss::new(&kit, &device, size, u.model).map(|d| none.insert(d)),
             }
             .and_then(|d| d.run(&kit, &mut ctx, u, &inputs, reset))
         }
@@ -359,6 +370,7 @@ fn upscale(
             .and_then(|f| f.run(&mut ctx, u, &inputs, reset))
         }
     };
+    span.end(ctx.command_encoder());
     if let Err(e) = done {
         error!("{} が使えません：{e}", u.way.name());
         u.way.give_up();
@@ -367,8 +379,11 @@ fn upscale(
     let write = target.post_process_write();
     let group = device.create_bind_group("shrink", &cache.get_bind_group_layout(&shrink.layout), &BindGroupEntries::sequential((&full.texture_view, &shrink.sampler)));
     let to = |view| Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations::default() });
+    let span = clock.time_span(ctx.command_encoder(), "shrink");
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor { label: Some("shrink"), color_attachments: &[to(write.destination), to(&small.texture_view)], ..default() });
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &group, &[]);
     pass.draw(0..3, 0..1);
+    drop(pass);
+    span.end(ctx.command_encoder());
 }

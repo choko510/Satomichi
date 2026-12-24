@@ -4,7 +4,7 @@
 //! ここでは FSR と同じ差し込み口（upscaler.rs）から直接呼ぶ。
 //! NVIDIA の GPU でないとき、ドライバーや DLL が無いときは、`READY` が立たず、選べないだけで済む。
 
-use crate::upscaler::{Inputs, Upscaler};
+use crate::upscaler::{Inputs, MODELS, Upscaler};
 use bevy::{
     ecs::system::SystemParam,
     prelude::*,
@@ -90,25 +90,28 @@ pub struct Kit<'w> {
     queue: Res<'w, RenderQueue>,
 }
 
-/// DLSS の本体。1つの大きさの組に1つ。
+/// DLSS の本体。大きさの組とモデルが変わったら作り直す。
 pub struct Dlss {
     context: DlssSuperResolution,
     pub size: [UVec2; 2],
+    pub model: u8,
 }
 impl Dlss {
-    pub fn new(kit: &Kit, device: &RenderDevice, size: [UVec2; 2]) -> Result<Self, String> {
+    pub fn new(kit: &Kit, device: &RenderDevice, size: [UVec2; 2], model: u8) -> Result<Self, String> {
         let sdk = kit.sdk.as_ref().ok_or("DLSS が用意できていません")?;
         // 同じ細かさなら輪郭をならすだけ。それ以外は、画質優先の設定のまま、描く大きさだけをこちらで決める
         let mode = if size[0] == size[1] { DlssPerfQualityMode::Dlaa } else { DlssPerfQualityMode::Quality };
         let flags = DlssFeatureFlags::LowResolutionMotionVectors | DlssFeatureFlags::InvertedDepth | DlssFeatureFlags::HighDynamicRange | DlssFeatureFlags::AutoExposure;
+        let (name, preset) = MODELS[model as usize % MODELS.len()];
+        sdk.0.lock().unwrap_or_else(|e| e.into_inner()).set_render_preset(preset);
         let context = DlssSuperResolution::new(size[1].to_array(), mode, flags, Arc::clone(&sdk.0), device.wgpu_device(), &kit.queue).map_err(|e| e.to_string())?;
         let range = context.render_resolution_range();
         let (lo, hi) = (UVec2::from(*range.start()), UVec2::from(*range.end()));
-        info!("DLSS：{}→{}（受け取れる大きさ {lo}〜{hi}）", size[0], size[1]);
+        info!("DLSS：{}→{}、モデル {name}（受け取れる大きさ {lo}〜{hi}）", size[0], size[1]);
         if size[0].cmplt(lo).any() || size[0].cmpgt(hi).any() {
             return Err(format!("{} は DLSS が受け取れる大きさの外です", size[0]));
         }
-        Ok(Self { context, size })
+        Ok(Self { context, size, model })
     }
 
     pub fn run(&mut self, kit: &Kit, ctx: &mut RenderContext, _: &Upscaler, i: &Inputs, reset: bool) -> Result<(), String> {

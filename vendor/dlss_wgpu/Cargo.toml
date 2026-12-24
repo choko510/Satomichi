@@ -1,0 +1,25 @@
+# dlss_wgpu 6.0.1（MIT または Apache-2.0、https://github.com/bevyengine/dlss_wgpu）の写し。NVIDIA の SDK は入っていない。
+# 直したのは1か所：src/sdk.rs に、DLSS のモデル（プリセット）を選ぶ set_render_preset を足した。「SATOMICHI」の所。
+# 元の側で選べるようになったら、この写しと、ルートの Cargo.toml の [patch.crates-io] を消す。
+[package]
+name = "dlss_wgpu"
+version = "6.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "build.rs"
+
+[features]
+debug_overlay = []
+mock = []
+
+[dependencies]
+ash = "0.38"
+bitflags = "2"
+thiserror = "2"
+uuid = "1"
+wgpu = { version = "30", features = ["vulkan"], default-features = false }
+
+[build-dependencies]
+bindgen = "0.73"
+cc = "1"

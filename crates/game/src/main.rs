@@ -11,6 +11,7 @@ mod finish;
 mod foliage;
 mod fx;
 mod ground;
+mod lod;
 mod machines;
 mod mesher;
 mod mission;
@@ -67,6 +68,9 @@ pub struct Args {
     pub quality: Option<u8>,
     /// 拡大のしかた（upscaler::Way の番号）。設定より優先する
     pub way: Option<u8>,
+    /// DLSS のモデル（`upscaler::MODELS` の番号）と、速さ優先か。設定より優先する
+    pub model: Option<u8>,
+    pub fast: Option<bool>,
     /// 撮影や計測で、この保存ファイルの世界を使う
     world: Option<String>,
 }
@@ -95,6 +99,8 @@ fn parse() -> Args {
             "--speed" => a.speed = value(i).and_then(|s| s.parse().ok()).unwrap_or(1.0),
             "--quality" => a.quality = value(i).and_then(|s| s.parse().ok()),
             "--way" => a.way = value(i).and_then(|s| s.parse().ok()),
+            "--model" => a.model = value(i).and_then(|s| s.parse().ok()),
+            "--fast" => a.fast = Some(true),
             "--record" => a.record = value(i),
             "--world" => a.world = value(i),
             "--replay" => a.replay = value(i),

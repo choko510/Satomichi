@@ -1,5 +1,6 @@
 //! モデルの読み込みと、里に置くもの（家、電柱、ガードレールなど）。
 
+use crate::lod::{self, Light};
 use crate::ground::{GroundLook, GroundMaterials, Uploads, VOL, VOL_STEP};
 use crate::sim::Sim;
 use crate::sky::{Sky, sun_direction};
@@ -77,12 +78,16 @@ struct PartDef {
     name: String,
     parent: Option<usize>,
     at: Transform,
-    prims: Vec<(Handle<Mesh>, Handle<PropMat>, bool)>,
+    prims: Vec<(Handle<Mesh>, Handle<PropMat>, bool, Vec<Light>)>,
     extras: Option<String>,
 }
 
 /// これより遠くでは、影は軽い形だけが落とす（m）。
 const FAR_SHADE: f32 = 74.0;
+
+/// 部品の形の、何段目か（0 がもとの形、ほかは `lod.rs` の軽い形）。
+#[derive(Component)]
+struct Step(usize);
 
 /// 影を落とす部品の、大きさ（m）と真ん中。
 #[derive(Component)]
@@ -94,13 +99,13 @@ struct Casts(f32, Vec3);
 fn small_shadows(
     mut commands: Commands,
     cams: Query<&GlobalTransform, With<crate::sky::MainCamera>>,
-    fresh: Query<(Entity, &Aabb, &GlobalTransform, Option<&VisibilityRange>), (With<MeshMaterial3d<PropMat>>, Without<Casts>, Without<NotShadowCaster>)>,
+    fresh: Query<(Entity, &Aabb, &GlobalTransform, Option<&VisibilityRange>, Option<&Step>), (With<MeshMaterial3d<PropMat>>, Without<Casts>, Without<NotShadowCaster>)>,
     all: Query<(Entity, &Casts, &GlobalTransform, Has<NotShadowCaster>)>,
     mut turn: Local<u64>,
 ) {
-    for (e, b, t, r) in &fresh {
+    for (e, b, t, r, step) in &fresh {
         // 離れたときだけ現れる軽い形は、遠くの影を受け持つ
-        if r.is_some_and(|r| r.start_margin.end > 0.0) {
+        if step.is_none_or(|s| s.0 == 0) && r.is_some_and(|r| r.start_margin.end > 0.0) {
             continue;
         }
         commands.entity(e).try_insert(Casts(t.radius_vec3a(b.half_extents), b.center.into()));
@@ -137,16 +142,11 @@ impl Models {
         let mut ids: Vec<Entity> = Vec::new();
         for (i, p) in def.iter().enumerate() {
             let e = commands.spawn((if i == 0 { at } else { p.at }, Visibility::Inherited)).id();
-            for (mesh, mat, glass) in &p.prims {
-                let k = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), ChildOf(e))).id();
-                if *glass {
-                    commands.entity(k).insert(NotShadowCaster);
-                }
+            for (mesh, mat, glass, light) in &p.prims {
                 // ボルトやホースなどの細部は、見分けられる距離だけで描く。影は大きな部品に任せる。
                 // 瓦の1枚ずつなどは、離れると軽い形へ入れ替える
                 let part = p.name.as_str();
                 let reach = if part.starts_with("fine_") {
-                    commands.entity(k).insert(NotShadowCaster);
                     Some((0.0..0.0, 34.0..42.0))
                 } else if part.starts_with("near_") {
                     Some((0.0..0.0, 62.0..76.0))
@@ -155,8 +155,14 @@ impl Models {
                 } else {
                     None
                 };
-                if let Some((start_margin, end_margin)) = reach {
-                    commands.entity(k).insert(VisibilityRange { start_margin, end_margin, use_aabb: false });
+                for (k, (lighter, range)) in lod::spans(reach, light).into_iter().enumerate() {
+                    let mut k = commands.spawn((Mesh3d(lighter.unwrap_or(mesh.clone())), MeshMaterial3d(mat.clone()), ChildOf(e), Step(k)));
+                    if *glass || part.starts_with("fine_") {
+                        k.insert(NotShadowCaster);
+                    }
+                    if let Some(r) = range {
+                        k.insert(r);
+                    }
                 }
             }
             if let Some(q) = p.parent {
@@ -272,6 +278,7 @@ fn load(
     nodes: Res<Assets<GltfNode>>,
     gmeshes: Res<Assets<GltfMesh>>,
     gmats: Res<Assets<GltfMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<PropMat>>,
     mut images: ResMut<Assets<Image>>,
     ground: Option<Res<GroundMaterials>>,
@@ -353,7 +360,7 @@ fn load(
                             .iter()
                             .map(|p| {
                                 let k = p.material.as_ref().and_then(name_of).unwrap_or("");
-                                (p.mesh.clone(), table[k].clone(), k.ends_with("glass"))
+                                (p.mesh.clone(), table[k].clone(), k.ends_with("glass"), vec![])
                             })
                             .collect()
                     })
@@ -372,6 +379,23 @@ fn load(
             out.defs.insert(list[0].name.clone(), list);
         }
     }
+    // 軽い形は、並列にまとめて作る
+    let t = std::time::Instant::now();
+    let mut kinds: Vec<Handle<Mesh>> = out.defs.values().flatten().flat_map(|p| p.prims.iter().map(|p| p.0.clone())).collect();
+    kinds.sort_by_key(|h| h.id());
+    kinds.dedup();
+    kinds.sort_by_key(|h| std::cmp::Reverse(meshes.get(h).map_or(0, |m| m.count_vertices())));
+    let all = &*meshes;
+    let made = bevy::tasks::ComputeTaskPool::get().scope(|s| {
+        for h in &kinds {
+            s.spawn(async move { (h.id(), all.get(h).map(lod::lighter).unwrap_or_default()) });
+        }
+    });
+    let made: BTreeMap<AssetId<Mesh>, Vec<Light>> = made.into_iter().map(|(h, l)| (h, l.into_iter().map(|(m, from)| Light { mesh: meshes.add(m), from }).collect())).collect();
+    for p in out.defs.values_mut().flatten().flat_map(|p| &mut p.prims) {
+        p.3 = made.get(&p.0.id()).cloned().unwrap_or_default();
+    }
+    info!("離れて見る形 {:.2}秒", t.elapsed().as_secs_f32());
     commands.insert_resource(Info(info));
     commands.insert_resource(out);
     commands.remove_resource::<Loading>();
