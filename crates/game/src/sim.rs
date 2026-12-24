@@ -153,10 +153,12 @@ impl Trees {
         }
     }
     /// 番号で残していた、前の版の保存を読む。崖の置き場を直したときに木が1本増え、そこから先は番号が1つずれている。
+    /// さらに用水路を作ったときに `GONE` の木がなくなり、その分だけ前へ詰まった。
     pub fn lay_old(&mut self, ids: &[u32]) {
         const NEW: u32 = 27455;
-        for id in ids {
-            if let Some(t) = self.list.get_mut((id + u32::from(*id >= NEW)) as usize) {
+        const GONE: [u32; 11] = [38253, 38371, 38732, 38852, 40009, 40010, 42529, 42639, 44235, 44236, 44376];
+        for id in ids.iter().map(|id| id + u32::from(*id >= NEW)).filter(|id| !GONE.contains(id)) {
+            if let Some(t) = self.list.get_mut(id as usize - GONE.partition_point(|g| *g < id)) {
                 t.up = false;
             }
         }
@@ -318,6 +320,10 @@ impl Sim {
 
     /// 川や支流の中なら、その水面の高さ（m）。
     pub fn water(&self, p: Vec3) -> Option<f32> {
+        let at = [p.x, p.z].map(|v| (v * METER_G as f32) as i64);
+        if let Some(q) = self.feat.canals.iter().find_map(|c| c.near(at, sim_core::worldgen::Canal::HALF)) {
+            return Some(q.1 as f32 / METER as f32);
+        }
         [(&self.feat.river, self.feat.river_half), (&self.feat.stream, self.feat.stream_half)].into_iter().find_map(|(line, half)| {
             let q = line.iter().map(|q| feature_point(*q)).min_by(|a, b| a.xz().distance_squared(p.xz()).total_cmp(&b.xz().distance_squared(p.xz())))?;
             (q.xz().distance(p.xz()) < half as f32 / METER_G as f32 + 2.0).then_some(q.y)

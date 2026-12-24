@@ -90,8 +90,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // 動かないコンクリートや石は、世界の座標で模様を付ける。となりの部品との境目で、汚れが切れない
     let fixed_ = class_ == 1u;
     let mn = select(ln, gn, fixed_);
-    let u = select(q, p, fixed_);
-    let run = dot(u, normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)));
+    // 座標が大きいと模様の計算が荒れて、四角い段が出る。64m ごとに折り返して小さく保つ（折り返しなので継ぎ目はない）
+    let u = select(q, abs(fract(p / 64.0) * 64.0 - 32.0), fixed_);
+    let across = dot(select(q, p, fixed_), normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)));
+    let run = select(across, abs(fract(across / 64.0) * 64.0 - 32.0), fixed_);
     let steep = 1.0 - up;
     // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う
     let own = select(m[3].xz, vec2(0.0), fixed_);

@@ -578,7 +578,7 @@ fn sense(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
     }
 }
 
-fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
+pub(crate) fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
     for p in &mut players.0 {
         p.prev = p.pos;
         if let Some(m) = p.on.and_then(|i| machines.0.get(i)) {

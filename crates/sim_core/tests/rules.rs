@@ -689,8 +689,8 @@ fn とっておいた地形は作り直したものと同じ() {
     assert!(t.bedrock == u.bedrock && t.soil == u.soil && t.meta == u.meta && t.bed == u.bed);
     assert!(t.active == u.active && t.touched == u.touched && t.dirty == u.dirty);
     let show = |f: &Features| {
-        let Features { macro_h, roads, river, river_half, trees, houses, paddies, places, stream, stream_half } = f;
-        format!("{macro_h:?} {roads:?} {river:?} {river_half} {trees:?} {houses:?} {paddies:?} {places:?} {stream:?} {stream_half}")
+        let Features { macro_h, roads, river, river_half, trees, houses, paddies, places, stream, stream_half, canals } = f;
+        format!("{macro_h:?} {roads:?} {river:?} {river_half} {trees:?} {houses:?} {paddies:?} {places:?} {stream:?} {stream_half} {canals:?}")
     };
     assert!(show(&fa) == show(&fb), "置くものが違う");
     let at = fa.places[1].line[2];
@@ -746,4 +746,41 @@ fn ふさがった坑道を掘り抜いても土の量が合う() {
         }
     }
     assert!(w.ledger.rubble < full * 2 / 3, "掘り抜いた：{full} → {}", w.ledger.rubble);
+}
+
+#[test]
+fn 用水路は水が下り_壁が崩れず_歩いて出られる() {
+    use sim_core::worldgen::Canal;
+    let (w, f) = sim_core::worldgen::generate(Config::default());
+    let t = &w.terrain;
+    let cm = METER as i64 / 100;
+    assert_eq!(f.canals.len(), 3);
+    let mut last = i64::MAX;
+    for c in &f.canals {
+        for (q, top) in c.points.iter().zip(&c.top) {
+            assert!(q[2] <= last, "水が上っている");
+            last = q[2];
+            assert!((20 * cm..=70 * cm).contains(&(top - q[2])), "岸の高さ {}", top - q[2]);
+            // 底は水の下にあり、土で埋まっていない
+            let (i, j) = (q[0] / 256, q[1] / 256);
+            // 端の点では、マスの角が壁の側へ出ることがある
+            let Some((_, water, _)) = c.near([i * 256, j * 256], Canal::HALF) else { continue };
+            let h = t.height(t.idx(i as i32, j as i32)) as i64;
+            assert!(h < water - 15 * cm && h > water - 80 * cm, "底 {h} 水面 {water}");
+        }
+        // どの続きにも、跳んで出られる低い所がある（跳べる高さは約90cm）
+        assert!(c.points.iter().zip(&c.top).any(|(q, top)| top - q[2] + Canal::DEEP < 80 * cm));
+    }
+    // 田と道は削っていない
+    for p in &f.paddies {
+        for (a, b) in [(-1, -1), (1, -1), (-1, 1), (1, 1), (1, 0), (0, 1)] {
+            let q = [p.at[0] + a * p.half[0], p.at[1] + b * p.half[1]];
+            assert!(f.canals.iter().all(|c| c.near(q, 2 * METER_G as i64).is_none()), "田に近すぎる {q:?}");
+        }
+    }
+    for r in &f.roads {
+        for q in &r.points {
+            assert!(f.canals.iter().all(|c| c.near([q[0], q[1]], r.half + METER_G as i64 / 2).is_none()), "道に近すぎる {q:?}");
+        }
+    }
 }

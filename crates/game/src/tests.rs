@@ -146,8 +146,9 @@ fn 重機が抜け出せない姿勢がない() {
     let mut sim = start();
     let yard = feature_point(sim.feat.places[0].yard);
     let road = feature_point(sim.feat.places[0].start);
-    // 岩壁のそばの作業場、起点の道ばた、沢の斜面
-    for near in [yard + Vec3::X * 8.0, road, yard.lerp(road, 0.6)] {
+    let ditch = |i: usize| feature_point(sim.feat.canals[i].points[sim.feat.canals[i].points.len() / 2]);
+    // 岩壁のそばの作業場、起点の道ばた、沢の斜面、用水路のそば
+    for near in [yard + Vec3::X * 8.0, road, yard.lerp(road, 0.6), ditch(0), ditch(1)] {
         let (n, stuck) = crate::machines::stuck_poses(&mut sim, near, 1.0);
         assert!(n > 1000, "試せた姿勢が少なすぎる：{n}");
         assert!(stuck.is_empty(), "{n} 通りのうち {} 通りで動けない：{:?}", stuck.len(), &stuck[..stuck.len().min(5)]);
@@ -183,6 +184,9 @@ fn 前の版の保存でも同じ木が倒れる() {
         assert!(now.contains(&at), "{id} 番の木 {at:?}");
     }
     assert_eq!(now.len(), first.len() + old.iter().filter(|q| !first.contains(&q.1)).count());
+    // 用水路を通してなくなった木の番号では、となりの木を倒さない
+    sim.trees.lay_old(&[38252, 44375]);
+    assert_eq!(sim.trees.fallen(), now);
 }
 
 /// 最初の車が着いて開通するのは、画面や模型がなくても、刻みの中だけで決まる。
@@ -405,4 +409,41 @@ fn 小物を置いて動かして消せる() {
     hand(&mut app, b + Vec3::Y * 0.6, |p| p.input.remove = true);
     assert_eq!(count(&app), n);
     assert!(!blocked(&app, b), "消したものにぶつかる");
+}
+
+/// 用水路に落ちても、どこからでも跳んで出られる。
+#[test]
+fn 用水路から出られる() {
+    let sim = start();
+    let mut spots = Vec::new();
+    for c in &sim.feat.canals {
+        for w in c.points.windows(2) {
+            let (a, b) = (feature_point(w[0]), feature_point(w[1]));
+            let d = (b - a).with_y(0.0).normalize();
+            let p = a.lerp(b, 0.5);
+            for side in [d.cross(Vec3::Y), Vec3::Y.cross(d)] {
+                spots.push((p.with_y(sim.surface(p.x, p.z)), side));
+            }
+        }
+    }
+    assert!(spots.len() > 60);
+    let list = spots
+        .iter()
+        .enumerate()
+        .map(|(i, (p, side))| {
+            let mut q = Player::new(i as u8, *p, (-side.x).atan2(-side.z));
+            q.input.go = Vec2::Y;
+            q
+        })
+        .collect();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).insert_resource(Players(list)).insert_resource(Machines::default()).insert_resource(sim).add_systems(Update, crate::player::walk);
+    for t in 0..240 {
+        for p in &mut app.world_mut().resource_mut::<Players>().0 {
+            p.input.jump = t % 60 > 20;
+        }
+        app.update();
+    }
+    let bad: Vec<_> = app.world().resource::<Players>().0.iter().zip(&spots).filter(|(p, (from, side))| (p.pos - from).dot(*side) < 1.5).map(|(p, (from, _))| (*from, p.pos)).collect();
+    assert!(bad.is_empty(), "{} か所のうち {} か所で出られない：{:?}", spots.len(), bad.len(), &bad[..bad.len().min(6)]);
 }

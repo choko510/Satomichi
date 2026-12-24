@@ -535,6 +535,42 @@ def smalls():
     p = new("cone")  # 赤い三角コーン 高さ70cm と、黒いゴムの重し
     f = p.f; p.prism([(x * 0.2, y * 0.2) if q else (x * 0.2 - dx, y * 0.2 - dy) for x, y, dx, dy, q in ((1, -1, 0.03, 0, 0), (1, -1, 0, -0.03, 0), (1, 1, 0, 0.03, 0), (1, 1, 0.03, 0, 0), (-1, 1, -0.03, 0, 0), (-1, 1, 0, 0.03, 0), (-1, -1, 0, -0.03, 0), (-1, -1, -0.03, 0, 0))], 0.0, 0.05, "rubber", axis="z", bevel=0.008)
     p.lathe([(0.04, 0.175), (0.052, 0.176), (0.058, 0.172), (0.061, 0.15), (0.068, 0.139), (0.08, 0.134), (0.66, 0.0365), (0.695, 0.0325), (0.703, 0.028), (0.705, 0.02), (0.66, 0.018)], (0, 0, 0), (0, 0, 1), "conered", 40)
+    # 用水路。原点は、壁の上端の高さで、水路の中心線の上（culvert）
+    for name in ("culvert", "culvert_grate"):
+        p = new(name); f = p.f  # 暗渠の口。前（y の正の向き）が土の中、後ろが水路
+        t = bmesh.new(); N = 40; R = 0.36; C = -0.5; X, Z0, Z1 = 1.3, -1.05, 0.06  # 丸い穴のあいた壁
+        ring = [t.verts.new((R * math.cos(a), 0.0, C + R * math.sin(a))) for a in [i * math.tau / N for i in range(N)]]
+        box = []
+        for i in range(N):
+            c, s_ = math.cos(i * math.tau / N), math.sin(i * math.tau / N); k = min(X / abs(c) if abs(c) > 1e-6 else 1e9, ((Z1 - C) if s_ > 0 else (C - Z0)) / abs(s_) if abs(s_) > 1e-6 else 1e9); box.append(t.verts.new((c * k, 0.0, C + s_ * k)))
+        for x, z in ((-X, Z0), (X, Z0), (X, Z1), (-X, Z1)): min(box, key=lambda v: (v.co.x - x) ** 2 + (v.co.z - z) ** 2).co = (x, 0, z)
+        rows = [ring] + [[t.verts.new(a.co.lerp(b.co, k)) for a, b in zip(ring, box)] for k in (0.12, 0.3, 0.52, 0.76)] + [box]
+        for a, b in zip(rows, rows[1:]):
+            for i in range(N): t.faces.new((a[i], a[(i + 1) % N], b[(i + 1) % N], b[i]))
+        bmesh.ops.recalc_face_normals(t, faces=t.faces); t.normal_update()
+        if sum(q.normal.y for q in t.faces) > 0: bmesh.ops.reverse_faces(t, faces=t.faces)
+        p._take(t, "concrete")
+        p.box((0, 0.29, 0.1), (2.66, 0.64, 0.12), "concrete", 0.012); [p.box((s * 1.24, 0.3, -0.4), (0.12, 0.6, 1.0), "concrete", 0.01) for s in (-1, 1)]; p.box((0, 0.72, -0.45), (2.5, 0.03, 1.0), "concrete", 0)
+        t = bmesh.new(); A = [[t.verts.new((r * math.cos(i * math.tau / N), y, C + r * math.sin(i * math.tau / N))) for i in range(N)] for y, r in ((-0.05, R + 0.045), (-0.05, R), (0.9, R))]
+        for a, b in zip(A, A[1:]):
+            for i in range(N): t.faces.new((a[i], a[(i + 1) % N], b[(i + 1) % N], b[i]))
+        bmesh.ops.recalc_face_normals(t, faces=t.faces); q = max(t.faces, key=lambda g: g.calc_center_median().y); c = q.calc_center_median(); out = Vector((c.x, 0, c.z - C))
+        if q.normal.dot(out) > 0: bmesh.ops.reverse_faces(t, faces=t.faces)
+        p._take(t, "concrete"); f.cyl((0, 0.66, C), (0, 0.662, C), R - 0.002, "rubber", n=32)
+        if name.endswith("grate"):  # ごみよけの格子
+            for i in range(13): x = -0.66 + i * 0.11; p.cyl((x, -0.42, -0.98), (x, -0.06, 0.06), 0.009, "worn", n=8)
+            for z, y in ((-0.03, -0.09), (-0.5, -0.25)): p.box((0, y, z), (1.46, 0.02, 0.045), "worn", 0.003)
+    p = new("weir")  # 角落とし。両わきの鉄の溝に、板を積む。原点は水面の高さ
+    for k in range(3): p.box((0, 0, -0.075 - k * 0.125), (1.48, 0.05, 0.12), "plank", 0.006)
+    for s in (-1, 1): p.box((s * 0.735, 0, 0.0), (0.03, 0.09, 0.78), "worn", 0.003)
+    p = new("sluice"); f = p.f  # 水門。前が田。原点は壁の内側の面の上端
+    for s in (-1, 1): p.box((s * 0.2, -0.015, 0.1), (0.04, 0.03, 1.0), "galva", 0.003)
+    p.box((0, -0.015, 0.585), (0.48, 0.05, 0.05), "galva", 0.004); p.box((0, -0.012, -0.12), (0.37, 0.012, 0.42), "worn", 0.002); [p.box((0, -0.022, z), (0.37, 0.012, 0.03), "worn", 0.002) for z in (-0.02, -0.22)]
+    p.cyl((0, -0.022, -0.02), (0, -0.022, 0.78), 0.011, "steel", n=10); p.f.tube([(0.11 * math.cos(i * math.tau / 20), -0.022 + 0.11 * math.sin(i * math.tau / 20), 0.7) for i in range(21)], 0.009, "vermilion", 8); [p.cyl((0, -0.022, 0.7), (0.105 * math.cos(a), -0.022 + 0.105 * math.sin(a), 0.7), 0.006, "vermilion", n=6) for a in (0.4, 2.5, 4.6)]; p.lathe([(0, 0.022), (0.04, 0.02)], (0, -0.022, 0.685), (0, 0, 1), "vermilion", 14)
+    p.box((0, 0.35, -0.02), (0.5, 0.7, 0.07), "concrete", 0.008); p.box((-0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "concrete", 0.006); p.box((0.22, 0.95, -0.05), (0.07, 0.6, 0.14), "concrete", 0.006)
+    p = new("canal_rail")  # 転落防止の柵 2m。x の向き
+    for x in (-0.95, 0.95): p.cyl((x, 0, -0.35), (x, 0, 0.9), 0.0303, "galva", n=16); p.lathe([(0, 0.0303), (0.012, 0.027), (0.016, 0.004)], (x, 0, 0.9), (0, 0, 1), "galva", 16)
+    for z in (0.42, 0.82): p.cyl((-1.0, 0.035, z), (1.0, 0.035, z), 0.0213, "galva", n=14); [p.f.lathe([(-0.02, 0.0213), (-0.02, 0.026), (0.02, 0.026), (0.02, 0.0213)], (x, 0.035, z), (1, 0, 0), "galva", 14) for x in (-0.95, 0.95)]
     p = new("worklight"); f = p.f  # 三脚つきの作業灯
     for k in range(3):
         a = k * math.tau / 3 + 0.5; u = Vector((math.cos(a), math.sin(a), 0)); p.cyl(u * 0.55 + Vector((0, 0, 0.02)), u * 0.05 + Vector((0, 0, 0.98)), 0.0155, "stripe", n=12); p.cyl(u * 0.3 + Vector((0, 0, 0.5)), u * 0.04 + Vector((0, 0, 0.42)), 0.008, "steel", n=8); p.lathe([(-0.02, 0.024), (0.05, 0.022), (0.06, 0.016)], u * 0.56, -u * 0.5 + Vector((0, 0, 0.96)), "rubber", 14); p.box(u * 0.055 + Vector((0, 0, 0.97)), (0.05, 0.05, 0.06), "dark", 0.008); p.bolts([u * 0.3 + Vector((0, 0, 0.5)) + Vector((-u.y, u.x, 0)) * 0.016], (-u.y, u.x, 0), 0.008, "steel")

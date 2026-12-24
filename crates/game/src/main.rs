@@ -4,6 +4,7 @@ mod audio;
 mod bank;
 mod bench;
 mod bot;
+mod canal;
 mod cavelight;
 mod cliff;
 mod demo;
@@ -155,7 +156,7 @@ fn main() {
         sky::SkyPlugin,
         foliage::FoliagePlugin,
         cavelight::CaveLightPlugin,
-        (water::WaterPlugin, stones::StonesPlugin, bank::BankPlugin, rig::RigPlugin),
+        (water::WaterPlugin, canal::CanalPlugin, stones::StonesPlugin, bank::BankPlugin, rig::RigPlugin),
         props::PropsPlugin,
         machines::MachinesPlugin,
         player::PlayerPlugin,

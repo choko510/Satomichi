@@ -77,6 +77,10 @@ pub fn views(sim: &Sim) -> Vec<View> {
     let out = (crate::sim::feature_point(sim.feat.roads[2].points[1]) - crate::sim::feature_point(sim.feat.roads[2].points[0])).with_y(0.0).normalize();
     vec![
         v("gate", beside(4, 3.4, 1.7), beside(7, 2.9, 1.3), 13.0, 0.0, 0.2),
+        // 用水路：道の側から、角の柵、暗渠の口
+        v("canal", g(376.2, 866.0, 1.9), g(374.2, 800.0, 0.0), 10.0, 0.0, 0.2),
+        v("canal_end", g(376.9, 893.0, 1.7), g(376.6, 885.0, -0.4), 14.0, 0.0, 0.2),
+        v("canal_turn", g(372.0, 936.5, 2.2), g(380.0, 926.0, 0.0), 10.0, 0.0, 0.2),
         v("signs", beside(2, 0.6, 1.6), beside(6, -0.6, 0.9), 11.0, 0.0, 0.2),
         v("closed", goal + out * 10.5 + Vec3::Y * 1.7, goal + out * 4.0 + Vec3::Y * 0.6, 11.0, 0.0, 0.2),
         v("fence", yard + Vec3::new(-8.6, 1.6, -9.0), yard + Vec3::new(-12.6, 0.9, -12.2), 13.0, 0.0, 0.2),

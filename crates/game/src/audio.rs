@@ -586,6 +586,8 @@ fn listen(
         .step_by(3)
         .chain(sim.feat.stream.iter().step_by(3))
         .map(|r| Vec3::new(q(r[0]), r[2] as f32 / 1e5, q(r[1])).distance(eye))
+        // 用水路はずっと静か
+        .chain(sim.feat.canals.iter().flat_map(|c| c.points.iter()).map(|r| Vec3::new(q(r[0]), r[2] as f32 / 1e5, q(r[1])).distance(eye) + 14.0))
         .fold(400.0f32, f32::min);
     d.set(K::Water, 0.55 / (1.0 + (river / 16.0).powi(2)) + 0.02);
     let day = crate::cavelight::smooth(-0.02, 0.2, crate::sky::sun_direction(sky.hour).y);

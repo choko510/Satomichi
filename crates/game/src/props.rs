@@ -497,8 +497,12 @@ fn village(
     for (i, side) in [(0, -5.2), (2, -4.4)] {
         let mut row = Vec::new();
         walk(&road(i), 34.0, side, &mut |_, mut p, d| {
-            // 分かれ道の口に立たないよう、道に沿ってずらす
+            // 分かれ道の口や用水路に立たないよう、道に沿ってずらす
             let on_road = |p: Vec3| {
+                let at = [p.x, p.z].map(|v| (v * 1024.0) as i64);
+                if sim.feat.canals.iter().any(|c| c.near(at, 1500).is_some()) {
+                    return true;
+                }
                 sim.feat.roads.iter().enumerate().filter(|(k, _)| *k != i).any(|(_, r)| {
                     let half = r.half as f32 / 1024.0 + 1.0;
                     r.points.windows(2).any(|w| {
@@ -508,7 +512,7 @@ fn village(
                     })
                 })
             };
-            if let Some(q) = [0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0].map(|s| p + d * s).into_iter().find(|q| !on_road(*q)) {
+            if let Some(q) = [0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0, 12.0, -12.0].map(|s| p + d * s).into_iter().find(|q| !on_road(*q)) {
                 p = q;
             }
             let t = Transform::from_xyz(p.x, sim.surface(p.x, p.z), p.z).looking_to(d, Vec3::Y);

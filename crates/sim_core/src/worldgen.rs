@@ -100,6 +100,117 @@ impl Place {
     }
 }
 
+/// 田のまわりの用水路のひと続き。両端は暗渠の口。
+#[derive(Clone, Debug, Default)]
+pub struct Canal {
+    /// 中心線（x, z, 水面の高さ）
+    pub points: Vec<[i64; 3]>,
+    /// 点ごとの、岸と壁の上端の高さ
+    pub top: Vec<i64>,
+}
+impl Canal {
+    /// 水のある幅の半分と、壁の厚み
+    pub const HALF: i64 = 3 * MG / 4;
+    pub const WALL: i64 = MG * 32 / 100;
+    /// 底までの深さ
+    pub const DEEP: i64 = MH * 35 / 100;
+
+    /// 中心線からの離れと、いちばん近い所の水面、岸の高さ。端は、まっすぐな壁で閉じる。`pad` より遠ければ None。
+    pub fn near(&self, q: [i64; 2], pad: i64) -> Option<(i64, i64, i64)> {
+        let mut best = (i64::MAX, 0, 0);
+        let last = self.points.len().saturating_sub(2);
+        for (k, s) in self.points.windows(2).enumerate() {
+            let (a, b) = (s[0], s[1]);
+            if q[0] < a[0].min(b[0]) - pad || q[0] > a[0].max(b[0]) + pad || q[1] < a[1].min(b[1]) - pad || q[1] > a[1].max(b[1]) + pad {
+                continue;
+            }
+            let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = (dx * dx + dz * dz).max(1);
+            let run = ((q[0] - a[0]) * dx + (q[1] - a[1]) * dz) * 4096 / len2;
+            let t = run.clamp(0, 4096);
+            let (ex, ez) = (q[0] - a[0] - dx * t / 4096, q[1] - a[1] - dz * t / 4096);
+            let mut d = isqrt64(ex * ex + ez * ez);
+            if k == 0 && run < 0 || k == last && run > 4096 {
+                let len = isqrt64(len2);
+                let side = ((q[0] - a[0]) * dz - (q[1] - a[1]) * dx).abs() / len;
+                // 暗渠の口の壁（厚さ60cm）の下まで掘っておく
+                d = side.max((run - t).abs() * len / 4096 + Self::HALF - 3 * MG / 10);
+            }
+            if d < best.0 {
+                best = (d, a[2] + (b[2] - a[2]) * t / 4096, self.top[k] + (self.top[k + 1] - self.top[k]) * t / 4096);
+            }
+        }
+        (best.0 < pad).then_some(best)
+    }
+}
+
+/// 田の列に沿って、用水路を引く。北の暗渠から出て、東の道との間を一段ずつ下り、南の暗渠へ入る。
+fn canals(paddies: &[Paddy]) -> Vec<Canal> {
+    let level = |r: usize| paddies[r * 2 + 1].level;
+    // 水面。田の列ごとに一段ずつ下がる
+    let steps: Vec<(i64, i64)> = (0..7).map(|k| if k == 0 { (0, level(0) - MH * 45 / 100) } else { (if k == 1 { 791 * MG } else { (1627 + (k - 2) * 46) * MG / 2 }, level(k as usize - 1) - MH * 75 / 100) }).collect();
+    let water = |z: i64| {
+        let k = steps.iter().rposition(|s| z >= s.0).unwrap_or(0);
+        steps[k].1
+    };
+    // 岸の高さは、段の間をなだらかにつなぐ
+    let bank = |z: i64| {
+        let c = |k: i64| if k < 0 { 789 * MG } else { (802 + 23 * k) * MG };
+        let lv = |k: i64| steps[(k + 1) as usize].1 + MH * 42 / 100;
+        let k = (0..6).rev().find(|k| z >= c(*k - 1)).unwrap_or(0);
+        let (a, b) = (c(k - 1), c(k));
+        lv(k - 1) + (lv(k) - lv(k - 1)) * (z - a).clamp(0, b - a) / (b - a)
+    };
+    let corner = [[313 * MG, 787 * MG], [374 * MG + MG / 2, 787 * MG], [379 * MG + MG / 2, 932 * MG], [322 * MG, 932 * MG]];
+    let mut line: Vec<[i64; 2]> = vec![corner[0]];
+    for k in 1..3 {
+        let c = corner[k];
+        let toward = |o: [i64; 2]| {
+            let d = [o[0] - c[0], o[1] - c[1]];
+            let l = isqrt64(d[0] * d[0] + d[1] * d[1]).max(1);
+            [c[0] + d[0] * 4 * MG / l, c[1] + d[1] * 4 * MG / l]
+        };
+        let (a, b) = (toward(corner[k - 1]), toward(corner[k + 1]));
+        line.extend((0..=8).map(|s| [0, 1].map(|i| (a[i] * (8 - s) * (8 - s) + c[i] * 2 * (8 - s) * s + b[i] * s * s) / 64)));
+    }
+    line.push(corner[3]);
+    // 田へ渡る道の下は、暗渠でくぐる
+    let gap = |q: &[i64; 2]| q[0] > 370 * MG && [837, 883].iter().any(|z| (q[1] - z * MG).abs() < 9 * MG / 4);
+    let mut out = vec![Canal::default()];
+    for s in line.windows(2) {
+        let d = [s[1][0] - s[0][0], s[1][1] - s[0][1]];
+        let n = (isqrt64(d[0] * d[0] + d[1] * d[1]) * 4 / MG).max(1);
+        for k in 0..n {
+            let q = [s[0][0] + d[0] * k / n, s[0][1] + d[1] * k / n];
+            if gap(&q) {
+                if out.last().is_some_and(|c| !c.points.is_empty()) {
+                    out.push(Canal::default());
+                }
+                continue;
+            }
+            let c = out.last_mut().unwrap();
+            c.points.push([q[0], q[1], water(q[1])]);
+            c.top.push(bank(q[1]));
+        }
+    }
+    // まっすぐで、高さの変わらない所の点を減らす
+    for c in &mut out {
+        let keep: Vec<bool> = (0..c.points.len())
+            .map(|i| {
+                let Some((a, b)) = i.checked_sub(1).and_then(|p| c.points.get(p)).zip(c.points.get(i + 1)) else { return true };
+                let q = c.points[i];
+                let bent = ((q[0] - a[0]) * (b[1] - q[1]) - (q[1] - a[1]) * (b[0] - q[0])).abs() > 600;
+                bent || a[2] != q[2] || b[2] != q[2] || i % 16 == 0
+            })
+            .collect();
+        let mut k = keep.iter();
+        c.points.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        c.top.retain(|_| *k.next().unwrap());
+    }
+    out
+}
+
 /// 地形のほかに、置くものの一覧。
 #[derive(Clone, Default)]
 pub struct Features {
@@ -115,6 +226,7 @@ pub struct Features {
     /// 支流の中心線と、水のある幅の半分
     pub stream: Vec<[i64; 3]>,
     pub stream_half: i64,
+    pub canals: Vec<Canal>,
 }
 
 fn isqrt64(v: i64) -> i64 {
@@ -789,6 +901,7 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
             f.paddies.push(Paddy { at: [x * MG, z * MG], half: [25 * MG / 2, 21 * MG / 2], level });
         }
     }
+    f.canals = canals(&f.paddies);
     f
 }
 
@@ -885,6 +998,7 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
         soil = soil * (ONE - smoothstep(MH * 100 / 100, MH * 130 / 100, slope + patch * (MH / 4) / ONE)) >> 16;
         let mut kind = Kind::Forest;
         let mut moist = 90 + patch * 40 / ONE;
+        let mut bare = false; // 踏み固まっていて、草が生えない
 
         if full {
             // 谷底と集落は草地。縁はでこぼこにする
@@ -1041,12 +1155,33 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                     }
                 }
             }
+            // 用水路。壁は切り立つので、土ではなく崩れない地面にする（コンクリートの壁は描画だけ）
+            for c in &feat.canals {
+                let Some((d, water, top)) = c.near(at, 5 * MG / 2) else { continue };
+                // 25cm の格子の間にできる斜面が、壁の厚みの中に隠れるようにする
+                let (wall, back) = (Canal::HALF + MG / 32, Canal::HALF + Canal::WALL - MG / 20);
+                if d < back {
+                    h = mix(water - Canal::DEEP, top, (d - wall).max(0) * ONE / (back - wall));
+                    kind = Kind::Gravel;
+                    moist = 255;
+                } else {
+                    // 道の砂利には触らない
+                    if kind != Kind::Gravel || d < 5 * MG / 4 {
+                        h = mix(top, h, smoothstep(5 * MG / 4, 5 * MG / 2, d));
+                        kind = Kind::Grass;
+                    }
+                    moist = 150;
+                }
+                // 壁の上や水の中には生えない
+                bare |= d < back + MG / 8;
+                soil = if d < back { 0 } else if d < 3 * MG / 2 { MH * 15 / 1000 } else { soil.max(MH * 4 / 10) };
+            }
         }
         let soil = soil.clamp(0, 4 * MH);
         (
             (h - soil) as i32,
             soil as u32,
-            pack(kind as u8, moist.clamp(0, 255) as u8, if kind == Kind::Gravel { 200 } else { 60 }, 0),
+            pack(kind as u8, moist.clamp(0, 255) as u8, if bare || kind == Kind::Gravel { 200 } else { 60 }, 0),
         )
     });
     for (i, (b, s, m)) in cells.into_iter().enumerate() {
@@ -1067,6 +1202,11 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                 if row.1 > i32::MIN {
                     bed.push((row.0 as u32, row.1.max(t.height(row.0) + MH as i32 / 20)));
                 }
+            }
+        }
+        for row in rows(size, size, |x, z| feat.canals.iter().find_map(|c| c.near([x as i64 * 256, z as i64 * 256], Canal::HALF)).map_or(i32::MIN, |q| (q.1 - Canal::DEEP) as i32)).into_iter().enumerate() {
+            if row.1 > i32::MIN {
+                bed.push((row.0 as u32, row.1.max(t.height(row.0) + MH as i32 / 20)));
             }
         }
         bed.sort_unstable();
@@ -1161,6 +1301,9 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
                 continue;
             }
             if feat.houses.iter().any(|h| (h.x as i64 - at[0]).abs().max((h.z as i64 - at[1]).abs()) < 11 * MG) {
+                continue;
+            }
+            if feat.canals.iter().any(|c| c.near(at, 4 * MG).is_some()) {
                 continue;
             }
             // 工事の範囲は、見通しのために少し間引いてある

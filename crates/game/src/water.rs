@@ -136,6 +136,25 @@ fn setup(
         }
         sheets.push(sheet);
     }
+    // 用水路。流れはゆるく、少し濁っている
+    for c in &sim.feat.canals {
+        let p: Vec<Vec3> = c.points.iter().map(|q| crate::sim::feature_point(*q)).collect();
+        let w = m(sim_core::worldgen::Canal::HALF) + 0.01;
+        let (mut s, mut sheet) = (0.0, Sheet::default());
+        for k in 0..p.len() {
+            let d = (p[(k + 1).min(p.len() - 1)] - p[k.saturating_sub(1)]).with_y(0.0).normalize_or_zero();
+            let side = Vec3::new(-d.z, 0.0, d.x);
+            s += if k > 0 { p[k].distance(p[k - 1]) } else { 0.0 };
+            sheet.add(&[-1.0, 0.0, 1.0].map(|l| ((p[k] + side * (l * w)).to_array(), [s, l * w], [d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, 0.6, 1.0])));
+            if k > 0 {
+                let i = sheet.pos.len() as u32 - 3;
+                for i in i..i + 2 {
+                    sheet.idx.extend([i - 3, i - 2, i, i - 2, i + 1, i]);
+                }
+            }
+        }
+        sheets.push(sheet);
+    }
     let mut fields: std::collections::BTreeMap<(i32, i32), Sheet> = Default::default();
     for q in &sim.feat.paddies {
         let (x, z, y) = (m(q.at[0]), m(q.at[1]), q.level as f32 / METER as f32 - 0.06);
