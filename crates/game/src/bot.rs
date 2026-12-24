@@ -74,6 +74,8 @@ enum Step {
     Shot(&'static str),
     /// 地面を少し削りながら、点へ押していく
     Push(Vec3),
+    /// 乗っている重機を、点までまっすぐ運ぶ（速い車くらいの速さ。地形は無視する）
+    Carry(Vec3),
     /// 宙から、点を見る
     Eye(Vec3, Vec3),
     /// 上から見る。もう一度で戻る
@@ -176,6 +178,12 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
         for (k, a, b) in [(Kind::Shovel, "a", "b"), (Kind::Dozer, "c", "d"), (Kind::Truck, "e", "f")] {
             s.extend([Board(k), Outside(false), Look(0.0, -0.06), Wait(1.5), Shot(a), Wait(0.3), Look(0.5, -0.35), Wait(1.0), Shot(b), Wait(0.3), Leave, Wait(0.3)]);
         }
+    } else if what == "carry" {
+        // 掘削機を別の現場へ運んで掘り、もとの現場へ戻る。ベルトが、もとの出口から伸びたままにならないか
+        let (yard, far) = (feature_point(sim.feat.places[0].yard), feature_point(sim.feat.places[1].yard));
+        let (home, way, there) = (Eye(yard + Vec3::new(-22.0, 42.0, 2.0), yard - Vec3::X * 6.0), Eye(yard + Vec3::new(-70.0, 95.0, 20.0), yard - Vec3::Z * 34.0), Eye(far + Vec3::new(-6.0, 38.0, 8.0), far));
+        s = vec![Wait(2.0), Board(Kind::Digger), home.clone(), Wait(1.5), Shot("a"), Wait(0.3), Carry(yard.lerp(far, 0.25)), way, Wait(1.0), Shot("b"), Wait(0.3)];
+        s.extend([Carry(far), Look(0.0, -0.5), Hold(6.0), there, Hold(4.0), Shot("c"), Hold(0.3), Carry(yard), home, Wait(1.5), Shot("d"), Wait(0.3)]);
     } else if what == "hands" {
         // 手持ちの道具を一通り使う。壁を掘り、吹き付け、灯りを置き、夜にする
         let wall = start + line * 52.0 + line.cross(Vec3::Y) * 6.0 + Vec3::Y * 1.2;
@@ -381,7 +389,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         bot.steps.pop_front();
         return;
     }
-    let crate::save::Everything { sim, machines, players, mission: m, placed, sky, .. } = &mut all;
+    let crate::save::Everything { sim, machines, players, mission: m, placed, sky, belt, .. } = &mut all;
     let dt = 1.0 / 60.0;
     let Some(p) = players.0.first_mut() else { return };
     let Some(step) = bot.steps.front().cloned() else {
@@ -467,6 +475,14 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 p.input.run = true;
             }
         }
+        Step::Carry(to) => {
+            let Some(m) = p.on.and_then(|i| machines.0.get_mut(i)) else { return };
+            let d = (to - m.pose.pos).with_y(0.0);
+            let q = m.pose.pos + d.clamp_length_max(0.6);
+            m.place(q.with_y(sim.surface(q.x, q.z)), f32::atan2(-d.x, -d.z));
+            m.speed = 1.0;
+            next = d.length() < 0.6;
+        }
         Step::Leave => {
             board(p, machines, sim, &mut |s| warn!("{s}"));
             next = p.on.is_none() || bot.t > 1.0;
@@ -540,7 +556,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                     let _ = std::fs::create_dir_all("shots/work");
                     commands.spawn(Screenshot::primary_window()).observe(save_to_disk("shots/work/bot_laser.png"));
                 }
-                info!("掘進 {:.1}分 {:.0}m 横ずれ{off:.1} 高さ{:+.2} 負荷{:.2} ベルト{:.0}m³ {:.1}ms", sim.world.tick as f32 / 3600.0, s, y - road_y(mc.pose.pos), mc.load, sim.world.conveyor.queue as f32 / 1.6e6, sim.step_ms);
+                info!("掘進 {:.1}分 {:.0}m 横ずれ{off:.1} 高さ{:+.2} 負荷{:.2} ベルト{:.0}m³ {}点 {:.1}ms", sim.world.tick as f32 / 3600.0, s, y - road_y(mc.pose.pos), mc.load, sim.world.conveyor.queue as f32 / 1.6e6, belt.path.len(), sim.step_ms);
             }
             next = (m.did(Stage::Through) && !buried && s > (goal - start).dot(line) - 14.0) || bot.stuck > 60.0;
             if bot.stuck > 60.0 {
@@ -700,7 +716,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             bot.stuck += dt;
             if sim.world.tick.is_multiple_of(900) {
-                info!("切り開き {:.0}秒 {s:.0}/{len:.0}m 横{lat:.1} 高さ{:+.2} 切れた{:.0}% ベルト{:.0}m³ {:.1}ms {:?}", bot.t, y - q.p.y, m.cliff.cut * 100.0, sim.world.conveyor.queue as f32 / 1.6e6, sim.step_ms, m.stage);
+                info!("切り開き {:.0}秒 {s:.0}/{len:.0}m 横{lat:.1} 高さ{:+.2} 切れた{:.0}% ベルト{:.0}m³ {}点 {:.1}ms {:?}", bot.t, y - q.p.y, m.cliff.cut * 100.0, sim.world.conveyor.queue as f32 / 1.6e6, belt.path.len(), sim.step_ms, m.stage);
             }
             if bot.k == 0 && s > len * 0.3 {
                 bot.k = 1;

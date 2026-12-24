@@ -275,6 +275,12 @@ impl Sim {
         self.seq = self.seq.wrapping_add(1);
     }
 
+    /// 次の刻みで反映される命令。
+    #[cfg(test)]
+    pub fn waiting(&self) -> impl Iterator<Item = &TerrainEdit> {
+        self.queue.iter()
+    }
+
     /// 1刻み進める。
     pub fn step(&mut self) {
         let t = std::time::Instant::now();

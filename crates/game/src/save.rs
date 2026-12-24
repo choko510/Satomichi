@@ -22,6 +22,9 @@ struct Meta {
     hour: f32,
     mist: f32,
     belt: Vec<Vec3>,
+    /// 離れた場所で掘っている間の、もとの現場のベルト
+    #[serde(default)]
+    home: Option<crate::site::Home>,
     /// 現場の小物。無い保存（古い版）では、はじめの並べ方にする
     #[serde(default)]
     yard: Option<std::collections::BTreeMap<u32, crate::yard::Thing>>,
@@ -80,6 +83,7 @@ impl Everything<'_> {
             hour: self.sky.hour,
             mist: self.sky.mist,
             belt: self.belt.path.clone(),
+            home: self.belt.home.clone(),
             yard: Some(self.yard.things.clone()),
             fallen: Vec::new(),
             felled: self.sim.trees.fallen(),
@@ -125,7 +129,8 @@ impl Everything<'_> {
         // 開通のあとの、時刻が進む途中だったかもしれない
         (self.sky.hour, self.sky.speed) = (meta.hour, 0.0);
         self.sky.mist = meta.mist;
-        self.belt.path = meta.belt;
+        (self.belt.path, self.belt.home) = (meta.belt, meta.home);
+        self.belt.tidy(&self.sim);
         *self.machines = crate::machines::park(&self.sim, self.mission.now);
         for (m, (pos, yaw, a, lights)) in self.machines.0.iter_mut().zip(meta.machines) {
             m.restore(pos, yaw, a);
@@ -158,7 +163,7 @@ impl Everything<'_> {
         self.yard.swap(things);
         *self.placed = Placed::new(&self.sim, 0);
         *self.mission = Mission::new(&self.sim);
-        self.belt.path.clear();
+        self.belt.clear();
         let hour = Sky::default().hour;
         (self.sky.hour, self.sky.speed) = (hour, 0.0);
         *self.machines = crate::machines::park(&self.sim, 0);

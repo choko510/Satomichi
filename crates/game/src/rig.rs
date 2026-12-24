@@ -131,7 +131,7 @@ fn rig(
     }
     let on = mission.kind.bore() && !mission.did(Stage::Pave);
     let digger = machines.0.iter().find(|m| m.kind == Kind::Digger).map(|m| m.pose.pos);
-    let floors: &[Vec3] = if on { &belt.path } else { &[] };
+    let floors: &[Vec3] = if on { belt.works() } else { &[] };
     if rig.spots.len() > floors.len() {
         rig.spots.truncate(floors.len());
         rig.stale = true;

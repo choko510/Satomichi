@@ -2,16 +2,17 @@
 
 use crate::machines::{Kind, Machines};
 use crate::mission::{Mission, Stage};
-use crate::player::Placed;
+use crate::player::{Notice, Placed};
 use crate::props::Models;
 use crate::sim::{Sim, from_g};
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use sim_core::EditKind;
 
 pub struct SitePlugin;
 impl Plugin for SitePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Belt>()
-            .add_systems(FixedUpdate, trail.run_if(resource_exists::<Sim>))
             .add_systems(Update, (lamps, head_lamps, near_shadows, belt).run_if(resource_exists::<Models>).run_if(resource_exists::<Sim>));
     }
 }
@@ -160,6 +161,10 @@ fn lamps(
 #[derive(Resource, Default)]
 pub struct Belt {
     pub path: Vec<Vec3>,
+    /// 離れた場所で掘っている間だけある、もとの現場のベルト
+    pub home: Option<Home>,
+    /// 掘っていない間に、ベルトに残っていた土。移った先で掘り始めた分と区別する
+    rest: u64,
     /// 描いたときの道と出口
     drawn: (Vec<Vec3>, Option<Vec3>),
     parts: Vec<(&'static str, Entity)>,
@@ -173,25 +178,88 @@ pub struct Belt {
     lift: f32,
 }
 const PITCH: f32 = 3.0;
+/// 出口からこれより離れた所には、地上ではベルトをつながない（m）。坑内では、掘った跡に沿ってどこまでも伸びる
+const REACH: f32 = 60.0;
 
-fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>, mission: Res<Mission>) {
-    // 貫通したら、もう伸ばさない
+/// 離れた場所で掘っている間、残しておく現場のベルト。
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Home {
+    pub path: Vec<Vec3>,
+    /// 出口の決め方（灯りは入れない）
+    placed: Placed,
+}
+
+/// ベルトの道筋と、離れた場所での出口を決める。出口は地形の結果に関わるので、刻みの中で動かす。
+pub fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, mut sim: ResMut<Sim>, mission: Res<Mission>, mut placed: ResMut<Placed>, mut say: MessageWriter<Notice>) {
+    let belt = &mut *belt;
     let open = |p: Vec3| mission.cliff.plan.iter().min_by(|a, b| a.p.distance_squared(p).total_cmp(&b.p.distance_squared(p))).is_none_or(|q| !q.covered);
-    if mission.kind.bore() && mission.did(Stage::Through) && !belt.path.is_empty() {
-        return;
-    }
     let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger) else { return };
     let tail = m.pose.at().transform_point(Vec3::new(0.0, 0.0, 4.3));
     let tail = tail.with_y(sim.ground(tail + Vec3::Y * 1.0));
+    let digging = m.working > 0.05 && m.load > 0.02;
+    if m.working <= 0.05 {
+        belt.rest = sim.world.conveyor.queue;
+    }
+    let flat = |a: Vec3, b: Vec3| a.xz().distance(b.xz());
+    // 残しておいたベルトの所へ戻ったら、つなぎ直す
+    if belt.home.as_ref().is_some_and(|h| flat(h.placed.outlet_now(), tail) < REACH * 0.8 || h.path.iter().any(|p| p.distance(tail) < PITCH)) {
+        flush(&mut sim, placed.by);
+        let h = belt.home.take().unwrap_or_default();
+        *placed = Placed { lamps: std::mem::take(&mut placed.lamps), ..h.placed };
+        belt.path = h.path;
+    }
+    let out = placed.outlet_now();
     // 崖では、掘削機のすぐ後ろから谷側へ落とす短いベルトだけ
-    if mission.kind.cliff() && open(m.pose.pos) && mission.cliff.plan.iter().any(|q| q.p.distance(m.pose.pos) < 6.0) {
-        if belt.path.len() != 1 || belt.path[0].distance(tail) > 0.4 {
+    let cliff = mission.kind.cliff() && open(m.pose.pos) && belt.home.is_none();
+    if cliff && mission.cliff.plan.iter().any(|q| q.p.distance(m.pose.pos) < 6.0) {
+        // 貫通した後は、坑内のベルトをそのまま残す
+        if !(mission.kind.bore() && mission.did(Stage::Through)) && (belt.path.len() != 1 || belt.path[0].distance(tail) > 0.4) {
             belt.path = vec![tail];
         }
         return;
     }
-    if sim.world.conveyor.outlet.is_none() || mission.kind.cliff() && open(m.pose.pos) {
+    // 出口から届く所か、掘った坑道の続きにいるときだけ、つながっている
+    let roofed = |sim: &Sim, p: Vec3| sim.surface(p.x, p.z) > p.y + 2.0;
+    let next = belt.path.last().is_some_and(|p| p.distance(tail) <= PITCH * 8.0);
+    let inside = roofed(&sim, tail);
+    let near = flat(out, tail) < REACH || next && digging || inside && belt.path.iter().any(|p| p.distance(tail) <= PITCH * 8.0);
+    // 貫通したら、もう伸ばさない
+    let through = belt.home.is_none() && mission.kind.bore() && mission.did(Stage::Through) && !belt.path.is_empty();
+    // ベルトのない坑内で掘ったときは、そばに落とすと埋まるので、もとの出口のままにする
+    if !near && digging && !inside {
+        // 離れた場所で掘り始めた。もとのベルトは現場に残し、土はすぐそばへ落とす
+        if belt.rest > 0 {
+            flush(&mut sim, placed.by);
+        }
+        if belt.home.is_none() {
+            belt.home = Some(Home { path: std::mem::take(&mut belt.path), placed: Placed { lamps: Vec::new(), ..placed.clone() } });
+        }
+        let outlets = beside(&sim, tail, m.forward());
+        *placed = Placed { lamps: std::mem::take(&mut placed.lamps), by: placed.by, outlets, told: true, ..default() };
+        belt.path = vec![tail];
+        say.write(Notice("ベルトの出口を、掘削機のそばに置きました（4 の道具で動かせます）".into()));
+        return;
+    }
+    if through {
+        return;
+    }
+    if sim.world.conveyor.outlet.is_none() || cliff {
         belt.path.clear();
+        return;
+    }
+    if !digging && !inside {
+        // 地上を走るだけでは伸ばさない。離れたら地上の分を片付け、届く所で止まれば、出口からまっすぐつなぐ
+        if belt.path.last().is_none_or(|p| p.distance(tail) > PITCH * 2.5) {
+            while belt.path.last().is_some_and(|p| !roofed(&sim, *p)) {
+                belt.path.pop();
+            }
+            if near && belt.path.is_empty() && m.speed.abs() < 0.05 {
+                belt.path.push(tail);
+            }
+        }
+        return;
+    }
+    if !near {
         return;
     }
     // 戻ってきたら、その分だけ縮める
@@ -208,6 +276,38 @@ fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, sim: Res<Sim>, mission
     }
 }
 
+/// ベルトに残った土を、今の出口に落とす。
+fn flush(sim: &mut Sim, by: u8) {
+    if sim.world.conveyor.queue > 0 {
+        sim.push(by, 200, EditKind::Flush);
+    }
+}
+
+/// 掘削機のそばの、土を落とせる低い所を2つ選ぶ。道、家、置いてある物は避ける。
+fn beside(sim: &Sim, at: Vec3, forward: Vec3) -> [Vec3; 2] {
+    let t = &sim.world.terrain;
+    let clear = |p: Vec3| {
+        let road = (-2..=2).flat_map(|x| (-2..=2).map(move |z| (x, z))).any(|(x, z)| {
+            let (x, z) = ((p.x * 4.0) as i32 + x * 8, (p.z * 4.0) as i32 + z * 8);
+            !t.inside(x, z) || t.kind(t.idx(x, z)) == sim_core::Kind::Asphalt
+        });
+        !road && sim.solids.iter().all(|h| h.at.xz().distance(p.xz()) > h.half.xz().length() + 5.0)
+    };
+    // 掘っていく前のほうは避ける
+    let mut all: Vec<(bool, f32, Vec3)> = (4..=12)
+        .flat_map(|k| [11.0, 14.0, 17.0].map(|r| (k, r)))
+        .map(|(k, r)| {
+            let p = at + Quat::from_rotation_y(k as f32 / 16.0 * std::f32::consts::TAU) * forward.with_y(0.0).normalize_or(Vec3::NEG_Z) * r;
+            let y = sim.surface(p.x, p.z);
+            (!clear(p), (y - at.y).max(-6.0) + r * 0.1, p.with_y(y + 3.0))
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let first = all[0].2;
+    let other = all.iter().find(|p| p.2.distance(first) > 12.0).map_or(first, |p| p.2);
+    [first, other]
+}
+
 fn belt(
     mut commands: Commands,
     mut belt: ResMut<Belt>,
@@ -219,7 +319,7 @@ fn belt(
 ) {
     let belt = &mut *belt;
     // 舗装が始まれば、残りの土を流し終えたところで片付ける
-    let gone = mission.did(Stage::Shape) && sim.world.conveyor.queue == 0;
+    let gone = mission.did(Stage::Shape) && sim.world.conveyor.queue == 0 && belt.home.is_none();
     let outlet = sim.world.conveyor.outlet.filter(|_| !gone);
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);
@@ -302,6 +402,23 @@ fn belt(
 
 /// ベルトの上を流れる土の位置を求めるための、道の長さと進み。
 impl Belt {
+    /// 何もつながっていない状態に戻す。
+    pub fn clear(&mut self) {
+        self.path.clear();
+        self.home = None;
+    }
+    /// 前の版の保存には、地上をどこまでも伸びたベルトが残っていることがある。先のほうの、出口から離れた地上の分を外す。
+    pub fn tidy(&mut self, sim: &Sim) {
+        let Some(out) = sim.world.conveyor.outlet.map(from_g) else { return };
+        let far = |p: &Vec3| p.xz().distance(out.xz()) > REACH && sim.surface(p.x, p.z) < p.y + 2.0;
+        while self.path.last().is_some_and(far) {
+            self.path.pop();
+        }
+    }
+    /// もとの現場に残っている分も含めた、坑内の道筋
+    pub fn works(&self) -> &[Vec3] {
+        self.home.as_ref().map_or(&self.path, |h| &h.path)
+    }
     /// 0 = 止まっている、1 = 動いている
     pub fn moving(&self) -> f32 {
         self.lift

@@ -303,7 +303,7 @@ pub fn steps(app: &mut App) {
         .add_message::<Site>()
         .add_message::<Cue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::cliff::work.run_if(resource_exists::<crate::mission::Mission>), crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::cliff::work.run_if(resource_exists::<crate::mission::Mission>), crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, crate::site::trail.run_if(resource_exists::<crate::mission::Mission>).run_if(resource_exists::<crate::site::Belt>), tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
@@ -420,7 +420,7 @@ fn travel(mut sim: ResMut<Sim>, mut local: ResMut<Local>, mut mission: ResMut<cr
     *machines = crate::machines::park(&sim, k);
     let lamps = std::mem::take(&mut placed.lamps);
     *placed = Placed { lamps, by, ..Placed::new(&sim, k) };
-    belt.path.clear();
+    belt.clear();
     let (at, yaw) = crate::save::spawn_point(&sim, k);
     for (i, p) in players.0.iter_mut().enumerate() {
         (p.on, p.push) = (None, None);

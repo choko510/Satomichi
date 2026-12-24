@@ -447,3 +447,66 @@ fn 用水路から出られる() {
     let bad: Vec<_> = app.world().resource::<Players>().0.iter().zip(&spots).filter(|(p, (from, side))| (p.pos - from).dot(*side) < 1.5).map(|(p, (from, _))| (*from, p.pos)).collect();
     assert!(bad.is_empty(), "{} か所のうち {} か所で出られない：{:?}", spots.len(), bad.len(), &bad[..bad.len().min(6)]);
 }
+
+/// ベルトは現場につながるもの。掘削機を別の現場へ運転していっても、もとの出口から伸び続けない。
+#[test]
+fn ベルトは離れた現場まで伸びない() {
+    use crate::{mission::Mission, site::{Belt, trail}};
+    use bevy::ecs::system::RunSystemOnce;
+    use sim_core::EditKind;
+    let mut sim = start();
+    let mut w = bevy::ecs::world::World::new();
+    w.init_resource::<Messages<crate::player::Notice>>();
+    w.init_resource::<Belt>();
+    let (yard, far) = (feature_point(sim.feat.places[0].yard), feature_point(sim.feat.places[1].yard));
+    w.insert_resource(Mission::new(&sim));
+    let placed = Placed::new(&sim, 0);
+    sim.world.conveyor.outlet = Some(crate::sim::to_g(placed.outlet_now()));
+    w.insert_resource(placed);
+    w.insert_resource(park(&sim, 0));
+    w.insert_resource(sim);
+    // 出口からの、つながっている長さ
+    let long = |w: &bevy::ecs::world::World| {
+        let (b, o) = (w.resource::<Belt>(), w.resource::<Placed>().outlet_now());
+        b.path.first().map_or(0.0, |p| p.distance(o)) + b.path.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>()
+    };
+    let go = |w: &mut bevy::ecs::world::World, a: Vec3, b: Vec3, dig: bool| {
+        let n = (a.distance(b) / 0.5).ceil().max(1.0);
+        for i in 0..=n as usize {
+            let p = a.lerp(b, i as f32 / n);
+            let p = p.with_y(w.resource::<Sim>().surface(p.x, p.z));
+            let m = &mut w.resource_mut::<Machines>().0[0];
+            m.place(p, 0.0);
+            (m.working, m.load) = if dig { (1.0, 0.5) } else { (0.0, 0.0) };
+            w.run_system_once(trail).unwrap();
+        }
+    };
+    // 置き場のまわりでは、出口とつながる
+    go(&mut w, yard, yard + Vec3::X * 4.0, false);
+    assert!(!w.resource::<Belt>().path.is_empty(), "現場でベルトがつながらない");
+    let home = w.resource::<Placed>().outlet_now();
+    // 掘らずに運転していく間は、伸びない
+    go(&mut w, yard, far, false);
+    assert!(long(&w) < 100.0, "運転しただけで {:.0}m も伸びた", long(&w));
+    assert_eq!(w.resource::<Placed>().outlet_now(), home, "走っただけで出口が動いた");
+    // 着いた先で掘ると、すぐそばに落とす。もとの出口に残った土は、もとの所へ落とす
+    w.resource_mut::<Sim>().world.conveyor.queue = 1_000_000;
+    go(&mut w, far, far, false);
+    go(&mut w, far, far + Vec3::X, true);
+    assert!(long(&w) > 0.0 && long(&w) < 30.0, "別の現場のベルトが {:.0}m", long(&w));
+    assert!(w.resource::<Placed>().outlet_now().distance(far) < 25.0, "土がもとの現場へ飛んでいく");
+    assert_eq!(w.resource::<Sim>().waiting().filter(|e| matches!(e.kind, EditKind::Flush)).count(), 1);
+    // 落とし先は、置いてある物の上にならない
+    let sim = w.resource::<Sim>();
+    for o in w.resource::<Placed>().outlets {
+        assert!(sim.solids.iter().all(|h| h.at.xz().distance(o.xz()) > h.half.xz().length()), "出口が物の上 {o}");
+    }
+    // 続けて遠くへ動いても、短いまま
+    go(&mut w, far, far.lerp(yard, 0.5), false);
+    assert!(long(&w) < 100.0, "2つ目の現場からも {:.0}m 伸びた", long(&w));
+    // 戻ると、もとの出口につながる
+    go(&mut w, far.lerp(yard, 0.5), yard, false);
+    assert_eq!(w.resource::<Placed>().outlet_now(), home, "戻っても、もとの出口につながらない");
+    let b = w.resource::<Belt>();
+    assert!(b.path.len() == 1 && b.home.is_none(), "通った跡がベルトになっている {:?}", b.path);
+}
