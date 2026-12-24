@@ -57,6 +57,10 @@ def mat(name, color, rough=0.5, metal=0.0, emit=None, power=0.0, alpha=1.0, tex=
     MATS[name] = m
     return m
 
+def round_(n, r):
+    """丸い物の分割数。多角形と円のずれを 0.6mm までに抑える。ナットのような角の物（9以下）は、そのまま。"""
+    return n if n < 10 else max(n, min(80, math.ceil(math.pi / math.acos(1 - min(0.5, 0.0006 / max(r, 1e-4))))))
+
 class Part:
     """1つの部品。形を足していき、最後に1つのメッシュにする。原点は回転の軸に置く。"""
     def __init__(self, name, at=(0, 0, 0), parent=None):
@@ -83,6 +87,8 @@ class Part:
     def _take(self, tmp, m, bevel=0.0, seg=2, smooth=None, mtx=None, local=False):
         """tmp を部品へ移す。座標は全体座標で書き、部品の原点の分を引く。"""
         if bevel > 0:
+            # 大きな丸みほど細かく割る。近くで見ても角ばらない
+            seg = max(seg, 5 if bevel >= 0.05 else 4 if bevel >= 0.03 else 3 if bevel >= 0.012 else seg)
             es = [e for e in tmp.edges if len(e.link_faces) == 2 and e.calc_face_angle(0) > 0.6]
             bmesh.ops.bevel(tmp, geom=es, offset=bevel, segments=seg, profile=0.6, affect="EDGES", clamp_overlap=True)
         if mtx: bmesh.ops.transform(tmp, matrix=mtx, verts=tmp.verts)
@@ -103,13 +109,13 @@ class Part:
         r = Euler([math.radians(a) for a in rot]).to_matrix().to_4x4() if rot else Matrix()
         return self._take(t, m, min(bevel, min(s) * 0.45), seg, mtx=Matrix.Translation(c) @ r)
     def cyl(self, a, b, r, m, r2=None, n=20, bevel=0.0, caps=True):
-        a, b = Vector(a), Vector(b); d = b - a
+        a, b = Vector(a), Vector(b); d = b - a; n = round_(n, max(r, r2 or 0))
         t = bmesh.new()
         bmesh.ops.create_cone(t, cap_ends=caps, cap_tris=False, segments=n, radius1=r, radius2=r if r2 is None else r2, depth=d.length)
         q = Vector((0, 0, 1)).rotation_difference(d.normalized()).to_matrix().to_4x4()
         return self._take(t, m, bevel, 2, mtx=Matrix.Translation((a + b) / 2) @ q)
     def ball(self, c, r, m, s=(1, 1, 1), n=16):
-        t = bmesh.new(); bmesh.ops.create_uvsphere(t, u_segments=n, v_segments=n // 2, radius=r)
+        n = round_(n, r); t = bmesh.new(); bmesh.ops.create_uvsphere(t, u_segments=n, v_segments=n // 2, radius=r)
         return self._take(t, m, mtx=Matrix.Translation(c) @ Matrix.Diagonal((*s, 1)))
     def prism(self, pts, x0, x1, m, axis="x", bevel=0.015, seg=2):
         """横から見た輪郭（y, z）を x0〜x1 に押し出す。axis='y' なら輪郭は (x, z)、'z' なら (x, y)。"""
@@ -123,7 +129,7 @@ class Part:
         return self._take(t, m, bevel, seg)
     def tube(self, pts, r, m, n=10, smooth=True):
         """折れ線に沿った管。手すりやホースに使う。"""
-        P = [Vector(p) for p in pts]
+        P = [Vector(p) for p in pts]; n = round_(n, r)
         if smooth and len(P) > 2:
             for _ in range(2):
                 Q = [P[0]]
@@ -142,16 +148,18 @@ class Part:
         t.faces.new(rings[0][::-1]); t.faces.new(rings[-1])
         bmesh.ops.recalc_face_normals(t, faces=t.faces)
         return self._take(t, m)
-    def lathe(self, prof, a, d, m, n=28, bevel=0.0):
+    def lathe(self, prof, a, d, m, n=28, bevel=0.0, cap=True):
         """輪郭（軸方向の位置、半径）を軸のまわりに回す。"""
-        a, d = Vector(a), Vector(d).normalized()
+        a, d = Vector(a), Vector(d).normalized(); n = round_(n, max(r for _, r in prof))
         t = bmesh.new(); rings = []
         q = Vector((0, 0, 1)).rotation_difference(d).to_matrix()
         for z, r in prof:
             rings.append([t.verts.new(a + q @ Vector((r * math.cos(k * 2 * math.pi / n), r * math.sin(k * 2 * math.pi / n), z))) for k in range(n)])
         for A, B in zip(rings, rings[1:]):
             for k in range(n): t.faces.new((A[k], A[(k + 1) % n], B[(k + 1) % n], B[k]))
-        t.faces.new(rings[0][::-1]); t.faces.new(rings[-1])
+        if cap: t.faces.new(rings[0][::-1]); t.faces.new(rings[-1])
+        else:
+            for k in range(n): t.faces.new((rings[-1][k], rings[-1][(k + 1) % n], rings[0][(k + 1) % n], rings[0][k]))
         bmesh.ops.recalc_face_normals(t, faces=t.faces)
         return self._take(t, m, bevel)
     def batch(self, make, places, m):
@@ -161,6 +169,44 @@ class Part:
         for q in places:
             n = len(a.verts); a.from_mesh(me); a.verts.ensure_lookup_table(); bmesh.ops.transform(a, matrix=q, verts=a.verts[n:])
         bpy.data.meshes.remove(me); return self._take(a, m)
+    def panel(self, F, outer, holes, th, m, bevel=0.006, seg=3, c=0.0):
+        """穴のある板。輪郭（面 F の上の u, v）と穴を、縁を丸めて厚み th の板にする。運転室の枠や扉に使う。"""
+        from mathutils.geometry import tessellate_polygon
+        def turn(P): return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(P, P[1:] + P[:1]))
+        loops = [list(outer) if turn(outer) > 0 else list(outer)[::-1]] + [list(h) if turn(h) < 0 else list(h)[::-1] for h in holes]
+        def inset(P, o):
+            """進む向きの左へ o だけ寄せる。外の輪郭は縮み、穴は広がる"""
+            Q = []
+            for i, p in enumerate(P):
+                a, b = Vector(P[i - 1]), Vector(P[(i + 1) % len(P)]); p = Vector(p); e, g = (p - a).normalized(), (b - p).normalized(); n = Vector((-e.y - g.y, e.x + g.x))
+                n = n.normalized() if n.length > 1e-6 else Vector((-e.y, e.x)); Q.append(p + n * o / max(0.5, n.dot(Vector((-e.y, e.x)))))
+            return Q
+        steps = [(bevel * (1 - math.cos(k * math.pi / 2 / seg)), th - bevel + bevel * math.sin(k * math.pi / 2 / seg)) for k in range(seg + 1)] if bevel else [(0, th)]
+        t = bmesh.new(); rows = [[[t.verts.new((q.x, q.y, z)) for q in (inset(P, o) if o else [Vector(p) for p in P])] for P in loops] for o, z in [(0, 0.0)] + steps]
+        for A, B in zip(rows, rows[1:]):
+            for a, b in zip(A, B):
+                for i in range(len(a)): j = (i + 1) % len(a); t.faces.new((a[i], a[j], b[j], b[i]))
+        for row, up in ((rows[-1], 1), (rows[0], 0)):
+            flat = [v for l in row for v in l]
+            for tri in tessellate_polygon([[v.co.copy() for v in l] for l in row]):
+                q = [flat[i] for i in tri]
+                if len(set(q)) < 3: continue
+                n = (q[1].co - q[0].co).cross(q[2].co - q[0].co).z
+                if abs(n) < 1e-12: continue
+                try: t.faces.new(q if (n > 0) == bool(up) else q[::-1])
+                except ValueError: pass
+        return self._take(t, m, mtx=F.m(0, 0, c))
+    def rim(self, F, loop, w, th, m, c=0.0):
+        """輪郭に沿う、断面が丸い帯。窓を押さえるゴムや、折り返した縁に使う。"""
+        n = len(loop); t = bmesh.new(); R = []
+        for i in range(n):
+            a, p, b = Vector(loop[i - 1]), Vector(loop[i]), Vector(loop[(i + 1) % n]); e, g = (p - a).normalized(), (b - p).normalized(); k = Vector((-e.y - g.y, e.x + g.x)); k = k.normalized() if k.length > 1e-6 else Vector((-e.y, e.x))
+            R.append([t.verts.new((p.x + k.x * math.cos(q) * w / 2, p.y + k.y * math.cos(q) * w / 2, math.sin(q) * th)) for q in [math.pi * j / 6 for j in range(7)]])
+        for a, b in zip(R, R[1:] + R[:1]):
+            for j in range(6): t.faces.new((a[j], a[j + 1], b[j + 1], b[j]))
+        t.normal_update()
+        if sum(f.normal.z * f.calc_area() for f in t.faces) < 0: bmesh.ops.reverse_faces(t, faces=t.faces)
+        return self._take(t, m, mtx=F.m(0, 0, c))
     def quad(self, pts, m, uv=((0, 0), (1, 0), (1, 1), (0, 1))):
         vs = [self.bm.verts.new(Vector(p) - self.world()) for p in pts]
         f = self.bm.faces.new(vs); f.material_index = self._mi(m); f.smooth = True
@@ -242,15 +288,111 @@ def shade(objs, rays=24, reach=1.6, floor=True, only=None):
             size = min((e.calc_length() for e in v.link_edges), default=1)
             g = min(1.0, max(0.0, (edge - 0.25) * 1.6)) if size < 0.06 else 0.0
             for l in v.link_loops:
+                # はげるのは、面取りなどの細い面だけ。広い面にも付けると、はげが迷彩のように面いっぱいに広がる
+                wide = l.face.calc_area() / max(1e-6, max(e.calc_length() for e in l.face.edges)) > 0.03
                 # 広い面の角は、柱などに埋まっていることが多い。面の内側へ少し寄った所で計る
                 c = l.face.calc_center_median() - v.co
                 if c.length > 0.22 and l.face.calc_area() > 0.05: a = open_(mw @ (v.co + c * min(0.3, 0.13 / c.length)) + l.face.normal * 0.01, l.face.normal)
                 else: ao = open_(mw @ v.co + n * 0.01, n) if ao is None else ao; a = ao
-                l[layer] = (a, g, 0, 1)
+                l[layer] = (a, 0.0 if wide else g, 0, 1)
         bm.to_mesh(me); bm.free()
         me.color_attributes.active_color_index = 0; me.color_attributes.render_color_index = 0
 
-def export(name, objs, draco=False):
+# 絵に焼かない素材：透ける物、光る物、薄い字や札
+BARE = {"glass", "window", "lamp", "screen", "ui_white", "ui_amber", "ui_green", "red", "amber", "ink", "tag", "mirror", "petal", "leaf"}
+def atlas(name, size=4096, edge=0.012, spp=48):
+    """大きな部品の陰、角のすり減り、すき間の汚れを、1枚の絵に焼く。頂点だけでは粗くて、大きな鉄板がのっぺりする。
+    R 空の見え方、G 出っぱった角、B すき間。小さな部品と、離れて見る形は、今までどおり頂点色を使う（2つめの UV が負）。"""
+    import subprocess, time
+    objs = [o for o in bpy.context.scene.objects if o.type == "MESH"]; use = []; t0 = time.time()
+    for o in objs:
+        me = o.data; uv = me.uv_layers.new(name="atlas") if "atlas" not in me.uv_layers else me.uv_layers["atlas"]
+        uv.data.foreach_set("uv", [-1.0] * (len(me.loops) * 2)); me.uv_layers.active = uv
+        if o.name.startswith(("fine_", "far_", "near_")): continue
+        bm = bmesh.new(); bm.from_mesh(me); bm.faces.ensure_lookup_table(); seen = set(); n = 0
+        bad = {i for i, m in enumerate(me.materials) if m and m.name[3:].split(".")[0] in BARE}
+        for f in bm.faces: f.select_set(False)
+        for f in bm.faces:
+            if f.index in seen: continue
+            stack, own = [f], []; seen.add(f.index)
+            while stack:
+                g = stack.pop(); own.append(g)
+                for e in g.edges:
+                    for h in e.link_faces:
+                        if h.index not in seen: seen.add(h.index); stack.append(h)
+            P = [v.co for g in own for v in g.verts]; s = Vector(max(p[i] for p in P) - min(p[i] for p in P) for i in range(3))
+            if s.length < 0.16 or f.material_index in bad: continue
+            for g in own: g.select_set(True); n += 1
+        bm.select_flush_mode(); bm.to_mesh(me); bm.free()
+        if n: use.append(o)
+    if not use: return
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in use: o.select_set(True)
+    bpy.context.view_layer.objects.active = use[0]
+    bpy.ops.object.mode_set(mode="EDIT"); bpy.context.tool_settings.mesh_select_mode = (False, False, True)
+    bpy.ops.uv.smart_project(angle_limit=math.radians(60), island_margin=0.0, area_weight=0.0, correct_aspect=False, scale_to_bounds=False)
+    bpy.ops.uv.select_all(action="SELECT"); bpy.ops.uv.average_islands_scale()
+    bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", margin_method="FRACTION", margin=1.6 / size, shape_method="AABB")
+    bpy.ops.object.mode_set(mode="OBJECT"); t1 = time.time()
+    img = bpy.data.images.new("atlas_" + name, size, size, alpha=False, float_buffer=False); img.colorspace_settings.name = "Non-Color"
+    m = bpy.data.materials.new("bake"); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); N = nt.nodes.new
+    out, em, mix, tex = N("ShaderNodeOutputMaterial"), N("ShaderNodeEmission"), N("ShaderNodeCombineColor"), N("ShaderNodeTexImage"); tex.image = img; nt.nodes.active = tex
+    def ao(dist, inside=False):
+        q = N("ShaderNodeAmbientOcclusion"); q.samples = 1; q.inside = inside; q.only_local = inside; q.inputs["Distance"].default_value = dist; return q.outputs["AO"]
+    def math_(op, a, b):
+        q = N("ShaderNodeMath"); q.operation = op
+        for i, v in enumerate((a, b)):
+            if isinstance(v, (int, float)): q.inputs[i].default_value = v
+            else: nt.links.new(v, q.inputs[i])
+        return q.outputs[0]
+    def turned(r):
+        """まわりで面の向きが変わっているか。薄い板の広い面は裏が近いだけなので、角に数えない。"""
+        b, g, d = N("ShaderNodeBevel"), N("ShaderNodeNewGeometry"), N("ShaderNodeVectorMath"); b.samples = 8; b.inputs["Radius"].default_value = r; d.operation = "DOT_PRODUCT"
+        nt.links.new(b.outputs[0], d.inputs[0]); nt.links.new(g.outputs["Normal"], d.inputs[1]); return math_("MULTIPLY", math_("SUBTRACT", 1.0, d.outputs["Value"]), 2.5)
+    nt.links.new(math_("MULTIPLY", math_("ADD", ao(0.4), ao(1.4)), 0.5), mix.inputs[0]); nt.links.new(math_("MULTIPLY", math_("SUBTRACT", 1.0, ao(edge, True)), turned(edge)), mix.inputs[1]); nt.links.new(math_("SUBTRACT", 1.0, ao(0.05)), mix.inputs[2])
+    nt.links.new(mix.outputs[0], em.inputs[0]); nt.links.new(em.outputs[0], out.inputs[0])
+    keep = {o: [s.material for s in o.material_slots] for o in objs}
+    for o in objs:
+        for s in o.material_slots: s.material = m
+    s = bpy.context.scene; s.view_settings.view_transform = "Raw"; s.render.use_persistent_data = True; s.render.engine = "CYCLES"; s.cycles.samples = spp; s.cycles.use_denoising = False; s.render.threads_mode = "FIXED"; s.render.threads = 8
+    # 遊んでいる間は画面を引っかけないよう、GPU を使わない
+    busy = b"game.exe" in subprocess.run(["tasklist"], capture_output=True).stdout
+    s.cycles.device = "CPU"
+    if not busy:
+        c = bpy.context.preferences.addons["cycles"].preferences; c.compute_device_type = "OPTIX"; c.get_devices()
+        for d in c.devices: d.use = d.type == "OPTIX"
+        s.cycles.device = "GPU"
+    def root(o):
+        while o.parent: o = o.parent
+        return o
+    groups = {}
+    for o in objs: groups.setdefault(root(o).name, []).append(o)
+    P = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
+    me = bpy.data.meshes.new("floor"); me.from_pydata([(x * 40, y * 40, 0) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))], [], [(0, 1, 2, 3)]); floor = bpy.data.objects.new("floor", me); s.collection.objects.link(floor)
+    s.render.bake.margin = 3; s.render.bake.use_clear = False
+    for g, own in groups.items():
+        sel = [o for o in own if o in use]
+        if not sel: continue
+        for o in objs: o.hide_render = o not in own or o.name.startswith("far_") or any(k and k.name[3:].split(".")[0] == "glass" for k in keep[o]) and len(keep[o]) == 1
+        floor.location.z = min((o.matrix_world @ Vector(c)).z for o in own for c in o.bound_box) - 0.01
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in sel: o.select_set(True)
+        bpy.context.view_layer.objects.active = sel[0]; bpy.ops.object.bake(type="EMIT", margin=3, use_clear=False)
+    bpy.data.objects.remove(floor)
+    for o in objs:
+        o.hide_render = False
+        for q, k in zip(o.material_slots, keep[o]): q.material = k
+    q = s.render.image_settings; q.file_format = "JPEG"; q.quality = 93; q.color_mode = "RGB"; img.save_render(os.path.join(OUT, f"atlas_{name}.jpg"), scene=s, quality=93)
+    fill = sum(abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(u, u[1:] + u[:1]))) / 2 for o in use for u in [[tuple(o.data.uv_layers["atlas"].data[i].uv) for i in p.loop_indices] for p in o.data.polygons] if u[0][0] >= 0)
+    print(f"atlas {name}: 展開 {t1 - t0:.0f}秒、焼き込み {time.time() - t1:.0f}秒（{s.cycles.device}）、使っている面 {fill * 100:.0f}%")
+
+def export(name, objs, draco=False, bake=None):
+    if bake: atlas(name, *bake)
+    # 使わない UV を外す。瓦の1枚ずつのような点の多い形が、3割ほど軽くなる
+    for me in {o.data for o in objs if o.type == "MESH"}:
+        for l in list(me.uv_layers):
+            a = [0.0] * (len(me.loops) * 2); l.data.foreach_get("uv", a)
+            if max(a, default=0) <= 0 and min(a, default=0) >= -1: me.uv_layers.remove(l)
     os.makedirs(OUT, exist_ok=True)
     for o in bpy.context.view_layer.objects: o.select_set(False)
     for o in objs: o.select_set(True)
@@ -304,7 +446,7 @@ def door(p, F, w, h, m, grille=0, hinge="l", latch=True, th=0.02):
         for b in (-h * 0.32, h * 0.32): f.cyl(F.at(s * (w / 2 + 0.006), b - 0.035, th * 0.8), F.at(s * (w / 2 + 0.006), b + 0.035, th * 0.8), 0.009, m, n=8); fbox(f, F, s * (w / 2 - 0.018), b, th + 0.002, (0.04, 0.05, 0.004), m, 0.001)
     if latch:
         fbox(f, F, -s * (w / 2 - 0.05), 0, th + 0.001, (0.056, 0.085, 0.004), "ink", 0.001); fbox(f, F, -s * (w / 2 - 0.05), 0.004, th + 0.006, (0.036, 0.06, 0.008), "steel", 0.003); f.cyl(F.at(-s * (w / 2 - 0.05), -0.03, th), F.at(-s * (w / 2 - 0.05), -0.03, th + 0.008), 0.008, "chrome", n=10)
-    if grille: louvres(p, Face(F.at(0, 0, th), F.u, F.v), w - 0.16 if latch else w - 0.06, h - 0.08, grille)
+    if grille: slots(p, Face(F.at(-0.03 * (-s if latch else 0), 0, th), F.u, F.v), w - 0.18 if latch else w - 0.08, h - 0.1)
 
 def louvres(p, F, w, h, n, m="dark"):
     """よろい窓。黒い穴の上に、下向きに起きた羽根が並ぶ。"""
@@ -426,3 +568,82 @@ def ladder(p, F, w, n, gap, m):
     for s in (-1, 1): p.f.tube([F.at(s * w / 2, 0.02, 0.01), F.at(s * w / 2, -gap * n, 0.03)], 0.012, m, 7, False)
     for k in range(n):
         b = -gap * (k + 1) + 0.02; fbox(p, F, 0, b, 0.06, (w, 0.018, 0.1), m, 0.003); p.f.batch(lambda t: bmesh.ops.create_cone(t, cap_ends=True, segments=8, radius1=0.013, radius2=0.01, depth=0.008), [F.m(-w / 2 + (i + 0.5) * w / 6, b + 0.011, 0.035 + j * 0.05) @ Matrix.Rotation(-math.pi / 2, 4, "X") for i in range(6) for j in range(2)], "ink")
+
+# ================================================================ 丸みのある形
+def arc(pts, r, n=7):
+    """折れ線の輪郭の角を丸める。r は全部の角の半径か、角ごとの並び。"""
+    R = r if isinstance(r, (list, tuple)) else [r] * len(pts); out = []
+    for i, p in enumerate(pts):
+        a, p, b = Vector(pts[i - 1]), Vector(p), Vector(pts[(i + 1) % len(pts)]); u, v = (a - p), (b - p); k = min(R[i], u.length * 0.49, v.length * 0.49)
+        if k < 1e-4: out.append(tuple(p)); continue
+        u, v = p + u.normalized() * k, p + v.normalized() * k
+        out += [tuple(u.lerp(p, t).lerp(p.lerp(v, t), t)) for t in [j / (n - 1) for j in range(n)]]
+    return out
+def curve(pts, n=6):
+    """点を通るなめらかな曲線（開いた線）。"""
+    P = [Vector(p) for p in pts]; P = [P[0] * 2 - P[1]] + P + [P[-1] * 2 - P[-2]]; out = []
+    for i in range(1, len(P) - 2):
+        a, b, c, d = P[i - 1:i + 3]
+        for j in range(n): t = j / n; out.append((b * 2 + (c - a) * t + (a * 2 - b * 5 + c * 4 - d) * t * t + (b * 3 - a - c * 3 + d) * t ** 3) * 0.5)
+    return [tuple(v) for v in out + [P[-2]]]
+
+def loft(p, rings, m, n=18, power=2.0, up=(0, 0, 1), cap=True):
+    """中心、横の半径、縦の半径の並びをつないだ形。握り、蛇腹、曲がったカバーに使う。power が大きいほど四角い。"""
+    C = [Vector(r[0]) for r in rings]; t = bmesh.new(); R = []; x = None
+    for i, (c, a, b) in enumerate(rings):
+        d = (C[min(i + 1, len(C) - 1)] - C[max(i - 1, 0)]); d = d.normalized() if d.length > 1e-7 else Vector((0, 0, 1))
+        x = Vector(up).cross(d) if x is None else x - d * x.dot(d)
+        if x.length < 1e-3: x = d.orthogonal()
+        x.normalize(); y = d.cross(x); f = lambda q: math.copysign(abs(q) ** (2 / power), q)
+        R.append([t.verts.new(C[i] + x * f(math.cos(k * math.tau / n)) * a + y * f(math.sin(k * math.tau / n)) * b) for k in range(n)])
+    for a, b in zip(R, R[1:]):
+        for k in range(n): t.faces.new((a[k], a[(k + 1) % n], b[(k + 1) % n], b[k]))
+    if cap: t.faces.new(R[0][::-1]); t.faces.new(R[-1])
+    bmesh.ops.recalc_face_normals(t, faces=t.faces); return p._take(t, m)
+
+def pad(p, c, s, m, r=0.04, puff=0.012, rot=(0, 0, 0), n=7, dish=0.0):
+    """詰め物の入った座面や、樹脂の丸いカバー。角を半径 r で丸め、面を puff だけふくらませる。dish で上の面の真ん中をくぼませる。"""
+    t = bmesh.new(); bmesh.ops.create_cube(t, size=2); bmesh.ops.subdivide_edges(t, edges=t.edges[:], cuts=n, use_grid_fill=True); h = Vector(s) / 2; r = min(r, min(h) * 0.98)
+    for v in t.verts:
+        q = Vector(math.sin(max(-1, min(1, v.co[i])) * math.pi / 2 * 0.999) if 0 else v.co[i] * (1.5 - 0.5 * v.co[i] ** 2) for i in range(3)); o = Vector(q[i] * h[i] for i in range(3)); core = Vector(max(-(h[i] - r), min(h[i] - r, o[i])) for i in range(3)); d = o - core
+        k = 1 - (q.x ** 2 * q.y ** 2 + q.y ** 2 * q.z ** 2 + q.x ** 2 * q.z ** 2) / 3; w = [(1 - q[j] ** 2) * (1 - q[l] ** 2) for j, l in ((1, 2), (0, 2), (0, 1))]
+        out = core + (d.normalized() * r if d.length > 1e-6 else d); ax = max(range(3), key=lambda i: abs(q[i])); out[ax] += math.copysign(puff * w[ax], q[ax])
+        if dish and q.z > 0.9: out.z -= dish * w[2]
+        v.co = out
+    return p._take(t, m, mtx=Matrix.Translation(c) @ Euler([math.radians(a) for a in rot]).to_matrix().to_4x4())
+
+def slots(p, F, w, h, lean=0.35, pitch=0.042, rows=None):
+    """鉄板に打ち抜いた斜めの放熱口。上の縁が庇のように起きている。"""
+    rows = rows or max(1, round(h / 0.17)); H = h / rows; L = H * 0.74; f = p.f; k = int((w - L * lean) / pitch); q, lip = [], []
+    for j in range(rows):
+        for i in range(k):
+            c = F.m(-w / 2 + (w - (k - 1) * pitch) / 2 + i * pitch, -h / 2 + (j + 0.5) * H, 0.0008) @ Matrix(((1, lean, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)))
+            q.append(c @ Matrix.Diagonal((pitch * 0.5, L, 0.001, 1))); lip.append(c @ Matrix.Translation((-pitch * 0.3, 0, 0.003)) @ Matrix.Rotation(0.5, 4, "Y") @ Matrix.Diagonal((pitch * 0.42, L * 1.02, 0.0025, 1)))
+    cube = lambda t: bmesh.ops.create_cube(t, size=1); p.batch(cube, q, "ink"); f.batch(cube, lip, p.mats[0] if p.mats else "worn")
+
+def beam(p, up, low, x, w, m, plate=0.016, lip=0.014):
+    """鉄板を溶接した箱形の腕。左右の板が、上下の板の縁より少し内へ入る。up と low は、上と下の縁の線（y, z）。"""
+    U, L = curve(up), curve(low); p.prism(U + L[::-1], x - w, x + w, m, bevel=0)
+    for line, s in ((U, 1), (L, -1)):
+        q = []
+        for i, a in enumerate(line):
+            d = (Vector(line[min(i + 1, len(line) - 1)]) - Vector(line[max(i - 1, 0)])).normalized(); q.append(Vector(a) + Vector((-d.y, d.x)) * plate * s)
+        p.prism([tuple(v) for v in line] + [tuple(v) for v in q[::-1]], x - w - lip, x + w + lip, m, bevel=0.004)
+        for e in (-1, 1): weld(p, [(x + e * (w + 0.003), a[0], a[1] - s * 0.004) for a in line], 0.006, m)
+
+def skin(p, rows, m, inner, back=0.0, cut=None):
+    """点の格子に張る曲面。inner は内側の点（表の向きを決める）。back があれば、その厚みの裏も張る。cut(4点) が真のます目は抜く。"""
+    t = bmesh.new(); V = [[t.verts.new(Vector(v)) for v in r] for r in rows]
+    for a, b in zip(V, V[1:]):
+        for j in range(len(a) - 1):
+            q = [a[j], a[j + 1], b[j + 1], b[j]]
+            if cut and cut([v.co for v in q]) or len({tuple(round(k, 5) for k in v.co) for v in q}) < 3: continue
+            try: t.faces.new(q)
+            except ValueError: pass
+    bmesh.ops.remove_doubles(t, verts=t.verts, dist=1e-5); t.normal_update(); c = Vector(inner)
+    if sum(f.normal.dot(f.calc_center_median() - c) * f.calc_area() for f in t.faces) < 0: bmesh.ops.reverse_faces(t, faces=t.faces[:]); t.normal_update()
+    if back:
+        o = bmesh.ops.duplicate(t, geom=t.verts[:] + t.edges[:] + t.faces[:]); vs = [g for g in o["geom"] if isinstance(g, bmesh.types.BMVert)]; nn = [v.normal.copy() for v in vs]
+        for v, n in zip(vs, nn): v.co -= n * back
+        bmesh.ops.reverse_faces(t, faces=[g for g in o["geom"] if isinstance(g, bmesh.types.BMFace)])
+    return p._take(t, m)

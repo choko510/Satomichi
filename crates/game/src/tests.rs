@@ -411,6 +411,243 @@ fn 小物を置いて動かして消せる() {
     assert!(!blocked(&app, b), "消したものにぶつかる");
 }
 
+/// 小物を試す場所。まわりには、置いた物がない。
+fn plain(pick: &str) -> (App, Vec3) {
+    use crate::yard::{KINDS, Yard, handle};
+    let mut sim = start();
+    let c = feature_point(sim.feat.places[0].yard);
+    let c = c.with_y(sim.surface(c.x, c.z));
+    let mut list = Yard::new(&sim);
+    list.things.retain(|_, t| t.pos.distance(c) > 25.0);
+    let n = sim.houses;
+    sim.solids.truncate(n);
+    let mut p = Player::new(0, c + Vec3::new(0.0, 0.0, 10.0), 0.0);
+    p.tool = crate::player::Tool::Prop;
+    p.hand.pick = KINDS.iter().position(|k| k.model == pick).unwrap();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_message::<crate::player::Notice>().insert_resource(Players(vec![p])).insert_resource(Machines::default()).insert_resource(list).insert_resource(sim).add_systems(Update, handle);
+    (app, c)
+}
+
+/// 上から見て、地面の1点を指す。
+fn point(app: &mut App, at: Vec3, edit: impl Fn(&mut Player)) {
+    app.world_mut().resource_scope(|w, mut all: Mut<Players>| {
+        let sim = w.resource::<Sim>();
+        let at = at.with_y(sim.surface(at.x, at.z));
+        let p = &mut all.0[0];
+        p.input = default();
+        let eye = at + Vec3::new(3.0, 40.0, 12.0);
+        p.sky = Some(crate::player::Sky { eye, look: (at - eye).normalize(), at: Some(at), tap: false });
+        edit(p);
+    });
+    app.update();
+}
+fn tap(p: &mut Player) {
+    p.sky.as_mut().unwrap().tap = true;
+}
+/// 置いてあるもののうち、試す場所のそばにあるもの。
+fn placed(app: &App, c: Vec3) -> Vec<crate::yard::Thing> {
+    app.world().resource::<crate::yard::Yard>().things.values().filter(|t| t.pos.distance(c) < 25.0).cloned().collect()
+}
+
+#[test]
+fn 線に沿って等間隔に並び取り消せる() {
+    let (mut app, c) = plain("cone");
+    let at = |x: f32, z: f32| c + Vec3::new(x, 0.0, z);
+    point(&mut app, at(-8.0, 3.0), |p| {
+        p.hand.line = true;
+        tap(p);
+    });
+    assert_eq!(placed(&app, c).len(), 0, "始まりを決めただけで置いてしまう");
+    point(&mut app, at(2.0, 3.0), |_| {});
+    assert_eq!(app.world().resource::<Players>().0[0].hand.plan.len(), 6);
+    point(&mut app, at(2.0, 3.0), tap);
+    let list = placed(&app, c);
+    assert_eq!(list.len(), 6);
+    for w in list.windows(2) {
+        let d = w[0].pos.distance(w[1].pos);
+        assert!((d - 2.0).abs() < 0.06, "間隔がそろわない {d}");
+    }
+    // 続けて曲げると、角のコーンは重ならない
+    point(&mut app, at(2.0, 9.0), tap);
+    let list = placed(&app, c);
+    assert_eq!(list.len(), 9);
+    for (i, a) in list.iter().enumerate() {
+        assert!(list[i + 1..].iter().all(|b| a.pos.distance(b.pos) > 1.5), "重なっている");
+    }
+    point(&mut app, at(2.0, 9.0), |p| p.input.undo = true);
+    assert_eq!(placed(&app, c).len(), 6);
+}
+
+#[test]
+fn 柵は端と端がつながる() {
+    let gap = |name: &str| crate::yard::KINDS.iter().find(|k| k.model == name).unwrap().gap;
+    for name in ["fence_safety", "wall_panel", "bags"] {
+        let (mut app, c) = plain(name);
+        point(&mut app, c, tap);
+        // 端のそばを指すと、吸い付いてまっすぐ続く
+        for k in 1..4 {
+            point(&mut app, c + Vec3::new(gap(name) * (k as f32 - 0.4), 0.0, 0.2), tap);
+        }
+        let list = placed(&app, c);
+        assert_eq!(list.len(), 4, "{name}");
+        for w in list.windows(2) {
+            assert!((w[0].pos.xz().distance(w[1].pos.xz()) - gap(name)).abs() < 0.02, "{name}：すき間がある");
+            assert!((w[0].yaw - w[1].yaw).abs() < 0.01, "{name}：向きがそろわない");
+        }
+    }
+}
+
+#[test]
+fn コーンとバーは組で並ぶ() {
+    let (mut app, c) = plain("cone");
+    point(&mut app, c - Vec3::X * 5.0, |p| {
+        p.hand.pick = crate::yard::KINDS.len();
+        tap(p);
+    });
+    point(&mut app, c + Vec3::X * 5.0, tap);
+    let list = placed(&app, c);
+    let (cones, bars) = (list.iter().filter(|t| t.model == "cone").count(), list.iter().filter(|t| t.model == "conebar").count());
+    assert!(cones == bars + 1 && cones >= 6, "コーン{cones} バー{bars}");
+}
+
+#[test]
+fn 小物は傾いた地面に沿う() {
+    use crate::yard::{Foot, KINDS, stand};
+    let sim = start();
+    // 広い斜面を、地形から探す
+    let size = sim.world.terrain.size as f32 / 4.0;
+    let slope = |p: Vec3| (sim.surface(p.x + 3.0, p.z) - sim.surface(p.x - 3.0, p.z)).abs().max((sim.surface(p.x, p.z + 3.0) - sim.surface(p.x, p.z - 3.0)).abs()) / 6.0;
+    // 段差や沢をまたぐ所では、硬い物はどう置いても浮くので、むらの少ない斜面で試す
+    let even = |p: Vec3| {
+        [Vec3::X, Vec3::Z, Vec3::new(0.7, 0.0, 0.7), Vec3::new(0.7, 0.0, -0.7)].iter().all(|d| {
+            [1.5, 3.0].iter().all(|r| {
+                let (a, b) = (p + *d * *r, p - *d * *r);
+                (sim.surface(a.x, a.z) + sim.surface(b.x, b.z) - 2.0 * sim.surface(p.x, p.z)).abs() < 0.12
+            })
+        })
+    };
+    let spots: Vec<Vec3> = (0..40000).map(|i| Vec3::new((i * 37 % 997) as f32 / 997.0, 0.0, (i * 61 % 991) as f32 / 991.0) * (size - 40.0) + Vec3::new(20.0, 0.0, 20.0)).filter(|p| (0.15..0.5).contains(&slope(*p)) && even(*p)).take(200).collect();
+    assert!(spots.len() > 100);
+    let mut off = 0.0f32;
+    for (i, p) in spots.iter().enumerate() {
+        for k in &KINDS {
+            let yaw = i as f32 * 0.7;
+            let t = stand(&sim, k, *p, yaw);
+            // 四隅のどれも、地面から浮かない
+            for (x, z) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (0.0, 0.0)] {
+                let q = t.transform_point(Vec3::new(x * k.half[0], 0.0, z * k.half[2]));
+                let gap = q.y - sim.surface(q.x, q.z);
+                if k.foot == Foot::Lay {
+                    off = off.max(gap);
+                }
+                // 硬い物なので、長いほど、でこぼこの上ですき間が残る
+                let long = k.half[0].max(k.half[2]);
+                assert!(gap < if k.foot == Foot::Level { 1.6 } else { 0.1 + long * 0.15 }, "{}が{gap:.2}m浮く", k.label);
+            }
+            // 足の下が平らな所では、傾かなくてよい
+            let edge = |x: f32| {
+                let q = *p + Quat::from_rotation_y(yaw) * Vec3::X * x * k.half[0].max(0.18);
+                sim.surface(q.x, q.z)
+            };
+            let tilted = (edge(1.0) - edge(-1.0)).abs() / (k.half[0].max(0.18) * 2.0) > 0.08;
+            match k.foot {
+                Foot::Level => assert!((t.rotation * Vec3::Y).y > 0.9999, "{}が傾く", k.label),
+                Foot::Lay => assert!(!tilted || (t.rotation * Vec3::Y).y < 0.9992, "{}が水平のまま", k.label),
+                Foot::Rail => assert!((t.rotation * Vec3::Z).y.abs() < 0.02, "{}が前後に倒れる", k.label),
+            }
+        }
+    }
+    println!("いちばん浮いた所 {off:.3} m");
+}
+
+#[test]
+fn 小物に人も重機も当たる() {
+    use crate::machines::{Kind, park};
+    use crate::yard::KINDS;
+    let model = |m: &str| KINDS.iter().find(|k| k.model == m).unwrap();
+    for name in ["cone", "sign_work", "fence_safety", "bags", "office", "barricade"] {
+        let (mut app, c) = plain(name);
+        point(&mut app, c, |p| {
+            p.hand.turn = std::f32::consts::FRAC_PI_2;
+            tap(p);
+        });
+        assert_eq!(placed(&app, c).len(), 1, "{name}が置けない");
+        // 歩いて突き抜けないか
+        let to = Vec3::NEG_X;
+        app.world_mut().resource_scope(|w, mut all: Mut<Players>| {
+            let p = &mut all.0[0];
+            p.sky = None;
+            p.input = default();
+            p.pos = c - to * (model(name).half[0].max(model(name).half[2]) + 1.0);
+            p.pos.y = w.resource::<Sim>().surface(p.pos.x, p.pos.z);
+            p.yaw = f32::atan2(-to.x, -to.z);
+            p.input.go = Vec2::Y;
+        });
+        app.world_mut().insert_resource(Machines::default());
+        for _ in 0..180 {
+            app.world_mut().run_system_cached(crate::player::walk).unwrap();
+        }
+        let p = app.world().resource::<Players>().0[0].pos;
+        assert!((p - c).dot(to) < 0.05, "{name}を歩いて通り抜けた");
+        // ショベルで前へ進む
+        let heavy = model(name).touch == crate::yard::Touch::Heavy;
+        let mut fleet = park(app.world().resource::<Sim>(), 0);
+        let i = fleet.0.iter().position(|m| m.kind == Kind::Shovel).unwrap();
+        for (k, m) in fleet.0.iter_mut().enumerate() {
+            if k != i {
+                m.place(m.pose.pos + Vec3::Y * 200.0, 0.0);
+            }
+        }
+        let from = c - to * (model(name).half[0].max(model(name).half[2]) + 3.0);
+        let y = app.world().resource::<Sim>().surface(from.x, from.z);
+        fleet.0[i].place(from.with_y(y), f32::atan2(-to.x, -to.z));
+        fleet.0[i].driver = Some(0);
+        app.world_mut().insert_resource(fleet);
+        app.world_mut().resource_mut::<Players>().0[0].on = Some(i);
+        for _ in 0..240 {
+            app.world_mut().run_system_cached(crate::machines::drive).unwrap();
+            app.update();
+        }
+        let m = &app.world().resource::<Machines>().0[i];
+        let went = (m.pose.pos - c).dot(to);
+        let left = placed(&app, c);
+        if heavy {
+            assert!(went < 0.0, "{name}を重機が突き抜けた {went:.2}");
+            assert!((left[0].pos - c).xz().length() < 0.01, "{name}が動いた");
+        } else {
+            assert!(went > 1.0, "{name}で重機が止まった {went:.2}");
+            assert!((left[0].pos - c).xz().length() > 0.5, "{name}が押されない");
+            assert!(!app.world().resource::<Sim>().light.iter().any(|s| s.half.y > 0.5 && s.hits(c + Vec3::Y * 0.5, 0.1)));
+        }
+    }
+}
+
+/// はじめに置いてある物が、重機と、工事口を出入りする道をふさがない。
+#[test]
+fn はじめの小物は道をふさがない() {
+    use crate::yard::{Touch, Yard};
+    let sim = start();
+    let list = Yard::new(&sim);
+    let heavy: Vec<_> = list.things.values().filter(|t| t.kind().touch == Touch::Heavy).collect();
+    for k in 0..sim.feat.places.len() {
+        for m in &crate::machines::park(&sim, k).0 {
+            for t in &heavy {
+                let s = t.solid(&sim);
+                assert!(s.depth(m.pose.pos, m.pose.yaw, m.kind.body().xy() + 0.2).is_none(), "{}が{}に重なる", t.kind().label, m.kind.name());
+            }
+        }
+    }
+    for w in sim.feat.roads[1].points.windows(2) {
+        let (a, b) = (feature_point(w[0]), feature_point(w[1]));
+        let d = b - a;
+        for t in &heavy {
+            let s = t.solid(&sim);
+            assert!(s.depth((a + b) / 2.0, f32::atan2(-d.x, -d.z), Vec2::new(1.5, 1.0)).is_none(), "{}が道をふさぐ", t.kind().label);
+        }
+    }
+}
+
 /// 用水路に落ちても、どこからでも跳んで出られる。
 #[test]
 fn 用水路から出られる() {

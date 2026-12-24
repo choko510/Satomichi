@@ -1,7 +1,7 @@
 #!/bin/sh
-# モデルの下見を続けて描き、縦に並べる。使い方: tools/preview.sh ファイル "only=a,b az=10" ["only=c"...]
+# モデルの下見を2つずつ同時に描き、縦に並べる。使い方: tools/preview.sh ファイル "only=a,b az=10" ["eye=x,y,z look=x,y,z lens=30"...]
 cd "$(dirname "$0")/.."; f=$1; shift; i=0
-for o in "$@"; do i=$((i+1)); rm -f shots/work/pv$i.png; sh tools/blender/run.sh preview.py shots/work/pv$i.png $f $o > shots/work/pv$i.txt 2>&1 || tail -3 shots/work/pv$i.txt; done
+for o in "$@"; do i=$((i+1)); rm -f shots/work/pv$i.png; (sh tools/blender/run.sh preview.py shots/work/pv$i.png $f $o > shots/work/pv$i.txt 2>&1 || tail -3 shots/work/pv$i.txt) & [ $((i % 2)) = 0 ] && wait; done; wait
 python - $i <<'P'
 import sys, os
 from PIL import Image

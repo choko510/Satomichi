@@ -434,7 +434,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, 
             }
         } else if away < FINE + 25.0 && p.fine.is_empty() && !(p.weeds.is_empty() && p.items.iter().all(|i| !i.small)) {
             redo.push(*key);
-        } else if i == look || i == look + 1 || (i + look) % 8 == 0 && players.0.iter().any(|q| q.pos.xz().distance(mid) < 40.0) || tools.iter().any(|q| q.xz().distance(mid) < SIDE) {
+        } else if i == look || i == look + 1 || (i + look).is_multiple_of(8) && players.0.iter().any(|q| q.pos.xz().distance(mid) < 40.0) || tools.iter().any(|q| q.xz().distance(mid) < SIDE) {
             let at = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(sim.world.terrain.size - 1);
             let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE + 4.0).copied().collect();
             let same = |q: Vec3, y: f32| (sim.surface(q.x, q.z) - y).abs() < 0.3 && !matches!(kind_of(sim.world.terrain.meta[at(q.z) * sim.world.terrain.size + at(q.x)]), 4 | 5 | 7..) && !nets.iter().any(|n| n.distance(q) < 3.0);

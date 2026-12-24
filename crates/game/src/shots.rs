@@ -116,6 +116,43 @@ pub fn views(sim: &Sim) -> Vec<View> {
     ]
 }
 
+/// 模型の接写。`m0a`（重機0番を斜め前から。b は斜め後ろ、c は間近）、`h3a`（家3番）。
+fn close_up(sim: &Sim, fleet: &crate::machines::Machines, name: &str) -> Option<View> {
+    let (what, side) = (name.get(..1)?, name.get(name.len() - 1..)?);
+    let k: usize = name.get(1..name.len() - 1)?.parse().ok()?;
+    let (pos, yaw, far, up, hour) = match what {
+        "m" => fleet.0.get(k).map(|m| (m.pose.pos, m.pose.yaw, 5.6, 1.9, 14.6))?,
+        "h" => sim.feat.houses.get(k).map(|h| {
+            let (x, z) = (h.x as f32 / 1024.0, h.z as f32 / 1024.0);
+            (Vec3::new(x, sim.surface(x, z), z), h.yaw as f32 / 256.0 * std::f32::consts::TAU, 13.0, 2.2, 14.0)
+        })?,
+        _ => return None,
+    };
+    let f = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+    let r = f.cross(Vec3::Y);
+    let (mut up, mut aim) = (up, if what == "h" { 2.4 } else { 1.5 });
+    let (dir, near) = match side {
+        // 運転席のまわりと、足まわり
+        "e" => {
+            (up, aim) = (2.3, 2.0);
+            ((f * 0.7 - r).normalize(), 0.6)
+        }
+        "f" => {
+            (up, aim) = (0.9, 0.55);
+            ((r + f * 0.5).normalize(), 0.55)
+        }
+        "a" => ((f + r * 0.75).normalize(), 1.0),
+        "b" => ((-f + r * 0.8).normalize(), 1.0),
+        "c" => ((r - f * 0.15).normalize(), 0.62),
+        _ => ((f - r * 0.8).normalize(), 1.0),
+    };
+    let eye = pos + dir * far * near;
+    let floor = sim.surface(eye.x, eye.z);
+    // 坑内の重機は、山の上ではなく重機と同じ高さから見る
+    let eye = eye.with_y(if floor > pos.y + 3.5 { pos.y } else { floor.max(pos.y) } + up);
+    Some(View { name: Box::leak(name.to_string().into_boxed_str()), eye, look: pos + Vec3::Y * aim, hour, ev: 0.0, mist: 0.2 })
+}
+
 /// 何コマ待ってから撮るか。残像をならす処理が落ち着くまで待つ。
 const SETTLE: u32 = 90;
 
@@ -130,9 +167,10 @@ fn run(
     mut cams: Query<&mut Transform, With<MainCamera>>,
     pending: Query<(), With<Screenshot>>,
     time: Res<Time<Real>>,
+    fleet: Option<Res<crate::machines::Machines>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Some(sim) = sim else { return };
+    let (Some(sim), Some(fleet)) = (sim, fleet) else { return };
     if shots.views.is_empty() {
         let only = shots.only.clone();
         // 調べもの用：「名前:目の位置3つ:見る先3つ:時刻」を直接指定できる
@@ -156,6 +194,7 @@ fn run(
             info!("視点 {} 目 {:.1} 先 {:.1}", v.name, v.eye, v.look);
         }
         shots.views.extend(named);
+        shots.views.extend(only.iter().flat_map(|o| o.split(',')).filter_map(|n| close_up(&sim, &fleet, n)));
     }
     if shots.i >= shots.views.len() {
         if pending.is_empty() {

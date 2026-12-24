@@ -77,7 +77,8 @@ fn pick(mesh: &Mesh, idx: &[u32]) -> Mesh {
         })
         .collect();
     let mut out = Mesh::new(mesh.primitive_topology(), bevy::asset::RenderAssetUsages::RENDER_WORLD);
-    for (a, v) in mesh.attributes() {
+    // 焼いた絵は継ぎ目をまたいで間引くとずれるので、離れて見る形では頂点の色を使う
+    for (a, v) in mesh.attributes().filter(|(a, _)| a.id != Mesh::ATTRIBUTE_UV_1.id) {
         macro_rules! keep {
             ($($kind:ident),*) => {
                 match v {

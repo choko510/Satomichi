@@ -10,7 +10,7 @@ for n, c, r, m in [("plaster", "#DAD3C2", 0.9, 0), ("plank", "#4B382A", 0.8, 0),
 mat("window", "#26323A", 0.06, 0.0, emit=(1, 0.72, 0.4), power=0.02); mat("glass", "#9DB4B0", 0.05, 0.0, alpha=0.22); mat("lamp", "#FFF4DC", 0.2, emit=(1, 0.93, 0.8), power=1.0); mat("red", "#A01010", 0.3, emit=(1, 0.05, 0.02), power=0.4)
 LIST = []
 def new(name): p = Part(name); LIST.append(p); return p
-def flush(file):
+def flush(file, bake=None):
     global LIST
     sc = scene(file); objs = []
     for i, p in enumerate(LIST):
@@ -20,7 +20,7 @@ def flush(file):
         shade(o, 22, 1.4); objs += o
     for o in objs:
         if o.parent is None: o.location = (0, 0, 0)
-    export(file, objs); LIST = []
+    export(file, objs, bake=bake); LIST = []
 
 # ---------------------------------------------------------------- 屋根
 RND = random.Random(77)
@@ -329,6 +329,145 @@ def barn():
     for k in range(3): p.box((-W / 2 - 0.4, 1.2, 0.25 + k * 0.3), (0.4, 0.58, 0.28), ("tin_blue", "stripe", "tin_blue")[k], 0.012); [f.box((-W / 2 - 0.602, 1.0 + i * 0.1, 0.25 + k * 0.3), (0.004, 0.05, 0.16), "ink", 0) for i in range(5)]
     c = Vector((-W / 2 - 0.7, -1.4, 0.0)); p.prism([(-1.95, 0.42), (-1.15, 0.42), (-0.95, 0.72), (-2.05, 0.72)], c.x - 0.28, c.x + 0.28, "tin_blue", bevel=0.03); p.lathe([(-0.045, 0.1), (-0.05, 0.16), (0, 0.19), (0.05, 0.16), (0.045, 0.1)], (c.x, -0.98, 0.42), (1, 0, 0), "rubber", 22); [p.tube([(c.x + s * 0.06, -0.98, 0.42), (c.x + s * 0.18, -1.3, 0.4), (c.x + s * 0.26, -2.0, 0.55), (c.x + s * 0.28, -2.5, 0.72)], 0.016, "galva", 8) for s in (-1, 1)]; [p.tube([(c.x + s * 0.2, -1.6, 0.42), (c.x + s * 0.24, -1.85, 0.24), (c.x + s * 0.22, -1.95, 0.42)], 0.013, "galva", 7) for s in (-1, 1)]
     gutter(p, -W / 2 - 0.45, W / 2 + 0.45, D / 2 + 0.67, 2.82, 1, (W / 2 - 0.06,), 0.2, D / 2, "galva")
+
+def cased(p, hx, hy, ze, rx, zr, m="tin", bulge=0.16):
+    """茅葺きにトタンをかぶせた寄棟。茅のふくらみに沿って張った板、縦の継ぎ目、段の重ね、隅のおおい、軒下にのぞく茅。"""
+    f = p.f; T = 0.32
+    faces = [(Vector((0, s * hy, ze)), Vector((0, 0, zr)), Vector((-s, 0, 0)), hx, rx) for s in (-1, 1)] + [(Vector((s * hx, 0, ze)), Vector((s * rx, 0, zr)), Vector((0, s, 0)), hy, 0.02) for s in (-1, 1)]
+    n = 9; e_ = 1e-4
+    for O, Q, U, w0, w1 in faces:
+        N = U.cross((Q - O).normalized()).normalized(); B = lambda v: O.lerp(Q, v) + Vector((0, 0, 1)) * bulge * math.sin(math.pi * min(1, v * 1.02)) * (1 - 0.35 * v); w = lambda v: w0 + (w1 - w0) * v; rows = []
+        for i in range(n):
+            a, b = i / n, min(1.0, (i + 1) / n + 0.006); k = max(3, int(w(a) * 2 / 0.6)); L = N * 0.022
+            row = lambda v, o: [B(v) + U * (w(v) * (-1 + 2 * j / k)) + o + N * 0.004 * math.sin(j * 2.1 + i * 1.7) for j in range(k + 1)]
+            A, C, D = row(a, L), row(b, N * 0.004), row(a, N * -0.004); rows += [(A, C), (D, A)]
+        sheet(p, rows, m, N)
+        x = -math.floor(w0 / 0.43) * 0.43
+        while x <= w0:
+            top_ = min(1.0, (w0 - abs(x)) / max(e_, w0 - w1)) if abs(x) > w1 else 1.0
+            if top_ > 0.06: p.tube([B(top_ * j / 8) + U * x + N * (0.024 - 0.012 * (j / 8)) for j in range(9)], 0.013, m, 6, False)
+            x += 0.43
+        # 軒：厚い茅の切り口と、その下の竹
+        a, b = O + U * -w0, O + U * w0; t = bmesh.new(); up = (Q - O).normalized(); V = [t.verts.new(v) for v in (a + N * 0.01, b + N * 0.01, b - U * T * 0.8 - N * T + up * 0.16, a + U * T * 0.8 - N * T + up * 0.16)]; t.faces.new(V); t.normal_update(); q = t.faces[:] if len(t.faces) else []
+        for g in q:
+            if g.normal.dot(O - Vector((0, 0, ze))) < 0: g.normal_flip()
+        p._take(t, "straw"); t = bmesh.new(); V = [t.verts.new(v) for v in (a + U * T * 0.8 - N * T + up * 0.16, b - U * T * 0.8 - N * T + up * 0.16, b - U * (T + 0.9) - N * T + up * 1.6, a + U * (T + 0.9) - N * T + up * 1.6)]; t.faces.new(V); t.normal_update()
+        for g in t.faces:
+            if g.normal.z > 0: g.normal_flip()
+        p._take(t, "straw"); [f.cyl(a + U * (0.5 + 0.0) - N * (T + 0.03) + up * k, b - U * 0.5 - N * (T + 0.03) + up * k, 0.02, "cutwood", n=8) for k in (0.3, 0.6)]
+        f.batch(lambda t: bmesh.ops.create_cone(t, cap_ends=False, segments=4, radius1=0.005, radius2=0.002, depth=0.14), [Matrix.Translation(a.lerp(b, RND.uniform(0.04, 0.96)) - N * RND.uniform(0.04, T * 0.9) + up * RND.uniform(-0.02, 0.05)) @ (-up).to_track_quat("Z", "Y").to_matrix().to_4x4() @ Euler((RND.uniform(-0.3, 0.3), RND.uniform(-0.3, 0.3), 0)).to_matrix().to_4x4() for _ in range(220)], "straw")
+    for sx in (-1, 1):
+        for sy in (-1, 1): p.tube([Vector((sx * hx, sy * hy, ze)).lerp(Vector((sx * rx, 0, zr)), j / 10) + Vector((sx * 0.3, sy * 0.3, 1)) * (0.02 + bulge * 0.92 * math.sin(math.pi * j / 10) * (1 - 0.35 * j / 10)) for j in range(11)], 0.06, m, 12, False)
+    # 棟：箱形のおおいと、またがる押さえ。端の板に、火よけの「水」
+    X = rx + 0.42; p.prism(arc([(-0.42, zr - 0.3), (0.42, zr - 0.3), (0.3, zr + 0.16), (0.0, zr + 0.42), (-0.3, zr + 0.16)], [0.02, 0.02, 0.04, 0.05, 0.04]), -X, X, m, bevel=0.012)
+    k = 5
+    for i in range(k): x = -X + 0.35 + (2 * X - 0.7) * i / (k - 1); p.prism(arc([(-0.5, zr - 0.36), (-0.38, zr - 0.36), (-0.27, zr + 0.17), (0.0, zr + 0.4), (0.27, zr + 0.17), (0.38, zr - 0.36), (0.5, zr - 0.36), (0.36, zr + 0.24), (0.0, zr + 0.52), (-0.36, zr + 0.24)], 0.02), x - 0.06, x + 0.06, m, bevel=0.01)
+    for s in (-1, 1): F = side(s * (X + 0.002), s, 0, zr + 0.0); p.panel(F, arc([(-0.4, -0.27), (0.4, -0.27), (0.29, 0.14), (0.0, 0.38), (-0.29, 0.14)], 0.02), [], 0.03, "beam", 0.005, 2); words(p, F, "水", 0, 0.0, 0.34, "cloth_w", c=0.0305)
+
+def dry_stone(p, x0, x1, y0, y1, z0, z1, m="stone"):
+    """縁石。大きさの違う丸みのある石を1段並べる。"""
+    for ax, a, b, c, s in ((0, x0, x1, y0, -1), (0, x0, x1, y1, 1), (1, y0, y1, x0, -1), (1, y0, y1, x1, 1)):
+        t = a
+        while t < b - 0.12:
+            w = min(RND.uniform(0.32, 0.62), b - t); q = (t + w / 2, c, (z0 + z1) / 2) if ax == 0 else (c, t + w / 2, (z0 + z1) / 2); h = z1 - z0 + RND.uniform(-0.03, 0.02); pad(p, q, (w - 0.015, 0.34, h) if ax == 0 else (0.34, w - 0.015, h), m, min(0.07, h * 0.4), RND.uniform(0.004, 0.018), (RND.uniform(-2, 2), RND.uniform(-2, 2), RND.uniform(-2, 2)), 4); t += w
+
+def house_thatch():
+    """茅葺きにトタンをかぶせた古い農家（家0の別の形）"""
+    p = new("house_0b"); W, D, cx = 8.6, 6.4, -0.6; f = p.f
+    p.box((0, 0, 0.02), (11.0, 8.2, 0.12), "concrete", 0.02); dry_stone(p, cx - W / 2 - 0.1, cx + W / 2 + 0.1, -D / 2 - 0.05, D / 2 + 0.05, 0.02, 0.36); p.box((cx, 0, 0.2), (W, D, 0.35), "stone", 0.02)
+    walls(p, cx, W, 0, D, 0.36, 2.85, low="cedar_wall", split=0.9)
+    q = Part("roof", (cx, 0, 0), p); cased(q, W / 2 + 0.95, D / 2 + 0.95, 2.75, 2.1, 6.05, "tin")
+    # 縁側とガラス戸、玄関の大戸
+    for i in range(3): window(p, cx - 3.2 + i * 1.75, D / 2, 1.62, 1.62, 2.0, "y", 1, 2, "beam")
+    for k in range(6): p.box((cx - 1.45, D / 2 + 0.13 + k * 0.128, 0.58), (5.6, 0.12, 0.04), "cedar_wall", 0.005, None, 1)
+    p.box((cx - 1.45, D / 2 + 0.86, 0.54), (5.64, 0.05, 0.1), "beam", 0.006)
+    for i in range(4): p.box((cx - 4.1 + i * 1.77, D / 2 + 0.78, 0.3), (0.1, 0.1, 0.48), "beam", 0.008); pad(p, (cx - 4.1 + i * 1.77, D / 2 + 0.78, 0.08), (0.3, 0.28, 0.14), "stone", 0.05, 0.01, n=4)
+    pad(p, (cx - 1.45, D / 2 + 1.2, 0.17), (1.3, 0.5, 0.26), "stone", 0.08, 0.012, n=6); [p.box((cx - 1.56 + k * 0.13, D / 2 + 1.2, 0.32), (0.09, 0.25, 0.03), "plank", 0.02) for k in range(2)]
+    window(p, cx + 2.9, D / 2, 1.42, 1.75, 1.95, "y", 1, 2, "beam"); pad(p, (cx + 2.9, D / 2 + 0.55, 0.12), (1.9, 0.9, 0.16), "stone", 0.05, 0.004, n=6)
+    fbox(p, front(D / 2 + 0.075, 1, cx + 3.98, 1.7), 0, 0, 0.02, (0.13, 0.34, 0.03), "cutwood", 0.006); words(p, front(D / 2 + 0.11, 1, cx + 3.98, 1.7), "谷\n口", 0, 0, 0.1, "ink")
+    # 台所の下屋：波板の屋根、煙突、流しの窓
+    x0, x1 = cx + W / 2, 5.15; p.box(((x0 + x1) / 2, -0.7, 1.3), (x1 - x0, 4.2, 2.2), "cedar_wall", 0); N = 21
+    for s in (-1, 1): [p.box((x0 + (x1 - x0) * (k + 0.5) / 6, -0.7 + s * 2.115, 1.3), ((x1 - x0) / 6 - 0.012, 0.028, 2.2), "cedar_wall" if k % 3 else "plank", 0.004, None, 1) for k in range(6)]
+    for k in range(N): p.box((x1 + 0.014, -2.8 + 4.2 * (k + 0.5) / N, 1.3), (0.028, 4.2 / N - 0.012, 2.2), "cedar_wall" if RND.random() < 0.7 else "plank", 0.004, None, 1)
+    window(p, x1, -0.6, 1.62, 1.2, 0.75, "x", 1)
+    Z = lambda x: 2.98 - 0.24 * (x - x0); a = Part("shed", (0, 0, 0), p); L = x1 - x0 + 0.5; R_ = Face((x0 + L / 2 - 0.05, -0.7, Z(x0 + L / 2) - 0.03), (0, 1, 0), (-1, 0, 0.24)); k = 46
+    sheet(a, [([R_.at(-2.45 + 4.9 * j / (k * 4), -L / 2, 0.03 + 0.012 * math.sin(j * math.pi / 2)) for j in range(k * 4 + 1)], [R_.at(-2.45 + 4.9 * j / (k * 4), L / 2, 0.03 + 0.012 * math.sin(j * math.pi / 2)) for j in range(k * 4 + 1)])], "tin_blue", R_.n); fbox(a, R_, 0, 0, 0.0, (4.86, L - 0.04, 0.03), "plank", 0.004)
+    p.lathe([(0, 0.07), (1.3, 0.07), (1.31, 0.09), (1.34, 0.09)], (x1 + 0.12, 0.9, 2.1), (0, 0, 1), "galva", 20); p.lathe([(0, 0.13), (0.03, 0.135), (0.13, 0.03)], (x1 + 0.12, 0.9, 3.5), (0, 0, 1), "galva", 20); p.f.tube([(x1 + 0.12, 0.9, 2.15), (x1 + 0.1, 0.9, 1.98), (x1 - 0.05, 0.9, 1.94)], 0.07, "galva", 16)
+    B = front(-D / 2 - 0.06, -1, cx, 0.08)
+    for x in (-2.8, 0.4): window(p, cx + x, -D / 2, 1.8, 1.5, 0.95, "y", -1)
+    for y in (-1.5, 1.4): window(p, cx - W / 2, y, 1.8, 1.4, 1.0, "x", -1)
+    meter(p, front(-D / 2 - 0.07, -1, cx + 3.6, 1.55), 0, 0); cooler(p, B, -1.7); gas(p, Face((x1 + 0.03, -2.2, 0.08), (0, 1, 0), (0, 0, 1)), 0); firewood(p, (cx - 2.6, -D / 2 - 0.42, 0.06), 10, 8); antenna(p, (3.6, -2.0, 2.9))
+    # 軒につるした干し柿と玉ねぎ、手桶
+    for i in range(11): x = cx - 0.3 + i * 0.19; f.cyl((x, D / 2 + 0.42, 2.48), (x, D / 2 + 0.42, 1.62), 0.003, "straw", n=4); [f.ball((x + math.sin(i * 3 + k) * 0.008, D / 2 + 0.42, 2.35 - k * 0.11), 0.034, "persimmon", (1, 1, 0.92), 10) for k in range(7)]
+    p.cyl((cx - 0.5, D / 2 + 0.42, 2.49), (cx + 1.8, D / 2 + 0.42, 2.49), 0.02, "cutwood", n=10)
+    for x, y, s_, fl in ((cx + 1.7, D / 2 + 0.35, 1.0, True), (cx + 4.0, D / 2 + 0.5, 1.2, False), (cx - 4.1, D / 2 + 0.5, 1.1, True)): plant(p, (x, y, 0.08), s_, fl)
+
+def house_two():
+    """2階建ての、板とトタンの家（家1の別の形）"""
+    p = new("house_1b"); W, D = 7.4, 5.4; f = p.f
+    footing(p, W, D, 0.38, 0); walls(p, 0, W, 0, D, 0.36, 2.95, low="tin_blue", split=0.85); walls(p, 0, W - 0.02, -0.25, D - 0.5, 3.3, 5.45, low="cedar_wall", split=1.0); gable(p, 0, W, -0.25, (D - 0.5) / 2, 5.45, 1.35)
+    for s in (-1, 1): gutter(p, -W / 2 - 0.6, W / 2 + 0.6, -0.25 + s * (D / 2 + 0.58), 5.0, s, (-W / 2 * s,), 0.12, -0.25 + s * (D - 0.5) / 2)
+    slope(p, -W / 2 - 0.45, W / 2 + 0.45, D / 2 + 0.95, 2.62, D / 2 - 0.3, 3.32); gutter(p, -W / 2 - 0.45, W / 2 + 0.45, D / 2 + 1.03, 2.57, 1, (W / 2,), 0.12, D / 2)
+    slope(p, -W / 2 - 0.45, W / 2 + 0.45, -D / 2 - 0.7, 2.75, -D / 2 + 0.05, 3.2, "tin_blue", ribs=False)
+    for x in (-2.55, -0.75): window(p, x, D / 2, 1.6, 1.65, 1.95, "y", 1, 2)
+    window(p, 2.1, D / 2, 1.42, 1.7, 1.95, "y", 1, 2, "beam"); pad(p, (2.1, D / 2 + 0.6, 0.1), (2.2, 1.1, 0.18), "stone", 0.04, 0.003, n=6)
+    y2 = -0.25 + (D - 0.5) / 2
+    for x in (-2.1, 1.9): window(p, x, y2, 4.45, 1.7, 1.25, "y", 1)
+    # 2階の物干し台：鉄の枠と手すり、布団
+    Y0, Y1 = y2 + 0.05, D / 2 + 0.85
+    for x in (-0.55, 0.65): p.box((x, (Y0 + Y1) / 2, 3.72), (0.05, Y1 - Y0, 0.06), "sash", 0.004)
+    for k in range(9): p.box((0.05, Y0 + 0.06 + k * (Y1 - Y0 - 0.1) / 8, 3.76), (1.5, 0.08, 0.024), "sash", 0.004, None, 1)
+    for x in (-0.68, 0.05, 0.78): p.cyl((x, Y1, 3.0 if x else 3.7), (x, Y1, 4.62), 0.02, "sash", n=12)
+    for z in (4.05, 4.34, 4.62): p.cyl((-0.7, Y1, z), (0.8, Y1, z), 0.017, "sash", n=12)
+    for s, x in ((-1, -0.68), (1, 0.78)): p.cyl((x, Y0, 4.62), (x, Y1, 4.62), 0.017, "sash", n=12)
+    g = [[Vector((-0.45 + 1.0 * i / 10, Y1 + (0.035 + 0.02 * math.sin(i * 1.3)) * (1 if j > 3 else -1) * (1 if j != 3 else 0), 4.655 - 0.11 * abs(j - 3) - (0.0 if j != 3 else -0.012))) for i in range(11)] for j in range(9)]
+    for s in (1, -1): skin(p, [[v + Vector((0, 0.012 * (1 if j > 3 else -1) * s, 0.012 * s if j == 3 else 0)) for v in r] for j, r in enumerate(g)], "towel", (0, Y1 - 3 * s, 4.0))
+    for x in (-2.2, 0.0, 2.3): window(p, x, -D / 2, 1.85, 1.2, 0.85, "y", -1)
+    for x in (-1.8, 1.8): window(p, x, -0.25 - (D - 0.5) / 2, 4.5, 1.3, 0.9, "y", -1)
+    for s in (-1, 1): window(p, s * W / 2, 0.5, 1.85, 1.4, 1.0, "x", s); window(p, s * (W / 2 - 0.01), 0.1, 4.45, 1.3, 1.0, "x", s)
+    B = front(-D / 2 - 0.06, -1, 0, 0.08); gas(p, B, 1.15); cooler(p, B, -2.9); meter(p, Face((W / 2 + 0.07, -1.9, 1.65), (0, 1, 0), (0, 0, 1)), 0, 0); antenna(p, (1.6, -0.25, 6.7))
+    # 郵便受け、自転車置き場の波板、植木の棚
+    fbox(p, front(D / 2 + 0.075, 1, 0.75, 1.4), 0, 0, 0.07, (0.32, 0.26, 0.14), "signred", 0.015); fbox(f, front(D / 2 + 0.075, 1, 0.75, 1.4), 0, 0.05, 0.145, (0.24, 0.025, 0.006), "ink", 0.001)
+    for z in (0.32, 0.62): p.box((-1.6, D / 2 + 1.0 - (z - 0.32) * 0.5, z), (2.4, 0.26, 0.03), "cedar_wall", 0.005)
+    for x in (-2.7, -1.6, -0.5): p.prism([(D / 2 + 1.15, 0.08), (D / 2 + 1.1, 0.08), (D / 2 + 0.72, 0.62), (D / 2 + 0.78, 0.62)], x - 0.02, x + 0.02, "beam", bevel=0.003)
+    for i in range(5): plant(p, (-2.55 + i * 0.47, D / 2 + 1.0, 0.33), 0.7 + 0.15 * (i % 2), i % 2 == 0); plant(p, (-2.4 + i * 0.42, D / 2 + 0.85, 0.63), 0.6, i % 3 == 0) if i < 4 else None
+
+def house_kura():
+    """白壁の土蔵（家2の別の形）。腰は、平らな瓦を張ってしっくいで目地を盛ったなまこ壁。"""
+    p = new("house_2b"); W, D = 6.0, 4.6; f = p.f; z0, zm, z1 = 0.42, 1.75, 4.1
+    p.box((0, 0, 0.02), (W + 1.0, D + 1.0, 0.12), "concrete", 0.02); dry_stone(p, -W / 2 - 0.12, W / 2 + 0.12, -D / 2 - 0.12, D / 2 + 0.12, 0.02, 0.44); p.box((0, 0, 0.22), (W, D, 0.4), "stone", 0.02)
+    p.box((0, 0, (z0 + z1) / 2), (W, D, z1 - z0), "plaster", 0.05, seg=4)
+    for ax, a, b in ((0, W, D), (1, D, W)):
+        for s in (-1, 1):
+            F = front(s * (b / 2), s, 0, z0) if ax == 0 else side(s * b / 2, s, 0, z0); H = zm - z0; fbox(p, F, 0, H / 2, 0.012, (a + 0.05, H, 0.03), "kawara", 0.004); q = 0.36; k = int((a + H) / q) + 2
+            # 斜めの目地
+            for d in (-1, 1):
+                for i in range(k):
+                    u0 = -a / 2 - H + i * q + (0 if d > 0 else 0); pts = [(u0 + t * H / 12, t * H / 12) for t in range(13)]; pts = [(u if d > 0 else -u, v) for u, v in pts if -a / 2 <= u <= a / 2]
+                    if len(pts) > 1: p.tube([F.at(u, v, 0.026) for u, v in pts], 0.021, "cloth_w", 8, False)
+            for v in (0.0, H): fbox(p, F, 0, v, 0.03, (a + 0.09, 0.07, 0.07), "cloth_w", 0.02)
+            fbox(p, F, 0, z1 - z0 - 0.12, 0.05, (a + 0.16, 0.2, 0.12), "plaster", 0.04); fbox(p, F, 0, z1 - z0 - 0.3, 0.03, (a + 0.1, 0.12, 0.07), "plaster", 0.025)
+            # 雨のはね返りを受ける釘と、水切り
+            [f.tube([F.at(-a / 2 + (i + 0.5) * a / 4, 2.05, 0.0), F.at(-a / 2 + (i + 0.5) * a / 4, 2.05, 0.09), F.at(-a / 2 + (i + 0.5) * a / 4, 2.11, 0.11)], 0.012, "ink", 8) for i in range(4)]
+    gable(p, 0, W, 0, D / 2, z1 - 0.02, 1.35, "kawara", 0.62)
+    for s in (-1, 1): gutter(p, -W / 2 - 0.45, W / 2 + 0.45, s * (D / 2 + 0.7), 3.68, s, (-W / 2 * s,), 0.15, s * D / 2, "copper")
+    def leaf_window(F, w, h):
+        """厚いしっくいの扉が左右に開いた、鉄格子の小窓"""
+        for k, o in enumerate((0.22, 0.13, 0.05)): p.panel(F, arc([(-w / 2 - o, -h / 2 - o), (w / 2 + o, -h / 2 - o), (w / 2 + o, h / 2 + o), (-w / 2 - o, h / 2 + o)], 0.03), [[(-w / 2 - o + 0.09, -h / 2 - o + 0.09), (w / 2 + o - 0.09, -h / 2 - o + 0.09), (w / 2 + o - 0.09, h / 2 + o - 0.09), (-w / 2 - o + 0.09, h / 2 + o - 0.09)]], 0.05 + k * 0.045, "plaster", 0.012, 3)
+        fbox(p, F, 0, 0, 0.01, (w, h, 0.02), "ink", 0); [f.cyl(F.at(-w / 2 + (i + 0.5) * w / 5, -h / 2, 0.07), F.at(-w / 2 + (i + 0.5) * w / 5, h / 2, 0.07), 0.013, "ink", n=10) for i in range(5)]
+        for s in (-1, 1):
+            a = 1.92; G = Face(F.at(s * (w / 2 + 0.2), 0, 0.12), F.u * math.cos(a) * -s * s - F.n * 0 + F.u * 0 if 0 else (F.u * -s * math.cos(a) * 1.0 + F.n * math.sin(a)) * s, F.v); c = (w / 4 + 0.05) * s
+            for k, (g, th) in enumerate(((0.0, 0.05), (0.05, 0.09), (0.1, 0.13))): fbox(p, G, c, 0, th / 2, (w / 2 + 0.1 - g, h + 0.2 - g * 2, th), "plaster", 0.012, 2)
+    leaf_window(front(D / 2, 1, 1.6, 2.95), 0.7, 0.75); leaf_window(side(W / 2, 1, 0, 3.0), 0.7, 0.75); leaf_window(side(-W / 2, -1, 0, 3.0), 0.7, 0.75)
+    # 戸口：三重の額縁、分厚い扉、中の格子戸、庇、石段、大きな錠
+    F = front(D / 2, 1, -0.9, 1.45); w, h = 1.35, 1.95
+    for k, o in enumerate((0.3, 0.19, 0.08)): p.panel(F, arc([(-w / 2 - o, -h / 2), (w / 2 + o, -h / 2), (w / 2 + o, h / 2 + o), (-w / 2 - o, h / 2 + o)], 0.02), [[(-w / 2 - o + 0.12, -h / 2 + 0.001), (w / 2 + o - 0.12, -h / 2 + 0.001), (w / 2 + o - 0.12, h / 2 + o - 0.12), (-w / 2 - o + 0.12, h / 2 + o - 0.12)]], 0.07 + k * 0.05, "plaster", 0.014, 3)
+    fbox(p, F, 0, 0, 0.045, (w, h, 0.09), "plank", 0); [fbox(p, F, -w / 2 + (i + 0.5) * w / 9, 0.1, 0.1, (0.05, h - 0.25, 0.03), "beam", 0.004) for i in range(9)]; [fbox(p, F, 0, v, 0.118, (w, 0.07, 0.024), "beam", 0.004) for v in (-h / 2 + 0.12, 0.0, h / 2 - 0.08)]; fbox(f, F, 0.45, -0.1, 0.14, (0.12, 0.16, 0.05), "ink", 0.01); f.tube([F.at(0.41, -0.03, 0.14), F.at(0.41, 0.06, 0.14), F.at(0.49, 0.06, 0.14), F.at(0.49, -0.03, 0.14)], 0.01, "ink", 8)
+    slope(p, -2.25, 0.45, D / 2 + 1.05, 2.72, D / 2 + 0.02, 3.12); [p.prism([(D / 2, 2.45), (D / 2, 2.6), (D / 2 + 0.85, 2.7), (D / 2 + 0.85, 2.6)], x - 0.05, x + 0.05, "beam", bevel=0.006) for x in (-1.95, 0.15)]
+    pad(p, (-0.9, D / 2 + 0.5, 0.26), (1.7, 0.42, 0.3), "stone", 0.05, 0.006, n=6); pad(p, (-0.9, D / 2 + 0.85, 0.13), (1.9, 0.4, 0.2), "stone", 0.05, 0.006, n=6)
+    # 妻の家紋がわりの丸
+    for s in (-1, 1): p.lathe([(0, 0.34), (0.05, 0.34), (0.07, 0.31), (0.05, 0.28), (0.04, 0.02)], (s * W / 2 + s * 0.055, 0, z1 + 0.62), (s, 0, 0), "plaster", 40); words(p, side(s * (W / 2 + 0.1), s, 0, z1 + 0.62), "里", 0, 0, 0.34, "ink", c=0.0)
+    for i in range(3): p.lathe([(0, 0.17), (0.02, 0.19), (0.38, 0.23), (0.4, 0.23), (0.4, 0.2), (0.35, 0.19)], (2.0 + i * 0.3 - (i // 2) * 0.45, D / 2 + 0.5 + (i // 2) * 0.35, 0.08), (0, 0, 1), "pot", 26)
 
 def shrine():
     p = new("shrine"); f = p.f
@@ -692,7 +831,8 @@ def smalls():
     for v in t.verts: v.co *= 1 + rnd.uniform(-0.28, 0.2); v.co.z *= 0.75
     p._take(t, "stone")
 
-if "village" in want: house_main(); house_small(); barn(); shrine(); busstop(); flush("village")
-if "vehicles" in want: bus(); flush("vehicles")
-if "props" in want: smalls(); flush("props")
+if "village" in want: house_main(); house_small(); barn(); house_thatch(); house_two(); house_kura(); shrine(); busstop(); flush("village", (4096, 0.03, 40))
+if "try" in want: house_thatch(); house_two(); house_kura(); flush("try")
+if "vehicles" in want: bus(); flush("vehicles", (2048,))
+if "props" in want: smalls(); flush("props", (4096, 0.008, 40))
 finish(None)

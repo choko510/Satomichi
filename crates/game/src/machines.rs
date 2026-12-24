@@ -5,7 +5,7 @@
 
 use crate::player::{Input, Players};
 use crate::props::{Models, Parts};
-use crate::sim::{Sim, dir_g, dir2_g, len_g, to_g};
+use crate::sim::{Sim, Solid, dir_g, dir2_g, len_g, to_g};
 use bevy::{light::VolumetricLight, prelude::*};
 use sim_core::world::BUCKET_CAP;
 use sim_core::{METER, EditKind, Shape, Sink};
@@ -113,7 +113,7 @@ pub struct Machine {
     pub kind: Kind,
     pub driver: Option<u8>,
     pub pose: Pose,
-    prev: Pose,
+    pub prev: Pose,
     pub j: Joints,
     prev_j: Joints,
     pub speed: f32,
@@ -311,10 +311,8 @@ impl Machine {
                 }
             }
         }
-        for (x, z) in [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)] {
-            if let Some(h) = sim.solids.iter().find(|h| h.hits(t.transform_point(Vec3::new(x, 1.0, z)), 0.15)) {
-                s += &format!(" 物({x:.1},{z:.1}){h:?}");
-            }
+        if let Some(h) = bumped(sim, &self.pose, b.xy()).next() {
+            s += &format!(" 物{h:?}");
         }
         s += &format!(" 速さ{:.2} 旋回{:.2} 手応え{:.2} 木{}", self.speed, self.turn, self.load, sim.trees.near(self.pose.pos, b.y).count());
         let f = self.forward();
@@ -349,13 +347,10 @@ impl Machine {
         let b = self.kind.body();
         let t = Transform::from_translation(p.pos).with_rotation(p.rot());
         let hit = |x: f32, y: f32, z: f32| firm(sim, t.transform_point(Vec3::new(x, y, z)));
-        let low = |x: f32, z: f32| t.transform_point(Vec3::new(x, 1.0, z));
-        let mut n = 0;
-        for (x, z) in [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)] {
-            n += sim.solids.iter().any(|s| s.hits(low(x, z), 0.1)) as u32;
-            if n >= most {
-                return n;
-            }
+        // 深くめり込むほど、大きく数える
+        let mut n = bumped(sim, p, b.xy()).map(|(_, d)| 1 + (d * 20.0) as u32).sum::<u32>();
+        if n >= most {
+            return n;
         }
         for y in [1.05, (b.z + 1.0) / 2.0, b.z] {
             for x in [-b.x, 0.0, b.x] {
@@ -404,6 +399,15 @@ impl Machine {
         }
         to
     }
+}
+
+/// 車体に重なっている、動かせないもの（家、事務所、土のうなど）と、その深さ（m）。
+fn bumped<'a>(sim: &'a Sim, p: &Pose, half: Vec2) -> impl Iterator<Item = (&'a Solid, f32)> {
+    let (at, yaw) = (p.pos, p.yaw);
+    sim.solids
+        .iter()
+        .filter(move |s| at.y + 0.25 < s.at.y + s.half.y && at.y + 2.4 > s.at.y - s.half.y && s.at.xz().distance_squared(at.xz()) < (s.half.xz().length() + half.length()).powi(2))
+        .filter_map(move |s| Some((s, s.depth(at, yaw, half)?)))
 }
 
 /// 車体が止められる硬さか。やわらかい土の浅いところは、崩しながら進める。
@@ -1271,7 +1275,7 @@ pub fn park(sim: &Sim, k: usize) -> Machines {
     let list: [(Kind, f32, f32); KINDS - 1] = if place.kind.cliff() {
         [(Kind::Digger, -1.8, -3.5), (Kind::Shovel, -8.2, 1.0), (Kind::Dozer, 1.9, 3.0), (Kind::Paver, -5.0, 6.0), (Kind::Lift, 5.2, -2.5), (Kind::Roller, 8.0, 3.0)]
     } else {
-        [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -7.5), (Kind::Paver, -1.0, -12.5), (Kind::Lift, -2.0, 14.5), (Kind::Roller, 2.0, 5.5)]
+        [(Kind::Digger, 1.0, 0.0), (Kind::Shovel, -7.0, 10.0), (Kind::Dozer, -7.0, -7.5), (Kind::Paver, -1.0, -12.5), (Kind::Lift, -2.0, 13.8), (Kind::Roller, 2.0, 5.5)]
     };
     let yaw = if place.kind.cliff() { 0.0 } else { -FRAC_PI_2 };
     let mut all: Vec<Machine> = list

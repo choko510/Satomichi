@@ -41,6 +41,7 @@ mod stones;
 mod water;
 mod works;
 mod yard;
+mod build;
 
 use bevy::{prelude::*, window::PresentMode};
 use sim_core::{Config, worldgen};
@@ -167,7 +168,7 @@ fn main() {
         ui::UiPlugin,
         screen::ScreenPlugin,
     ))
-    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, yard::YardPlugin, tracks::TracksPlugin));
+    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, yard::YardPlugin, build::BuildPlugin, tracks::TracksPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }
@@ -197,6 +198,7 @@ struct Made {
     ground: [Vec<u8>; 2],
     leaf: [Vec<u8>; 2],
     scan: [Vec<u8>; 2],
+    atlases: Vec<Option<Image>>,
     /// かかった時間の記録
     note: String,
 }
@@ -207,6 +209,7 @@ fn make(a: &Args) -> Made {
         let ground = s.spawn(textures::load_or_bake);
         let leaf = s.spawn(textures::load_foliage);
         let scan = s.spawn(textures::load_scans);
+        let atlases = s.spawn(props::read_atlases);
         let (world, feat, how) = land();
         let mut note = format!("{how} {:.2}秒", t.elapsed().as_secs_f32());
         let sim = if a.staged() && a.world.is_none() {
@@ -225,8 +228,9 @@ fn make(a: &Args) -> Made {
         note += &format!("、準備 {:.2}秒 {}刻み", t.elapsed().as_secs_f32(), sim.world.tick);
         let done = |h: std::thread::ScopedJoinHandle<[Vec<u8>; 2]>| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         let (ground, leaf, scan) = (done(ground), done(leaf), done(scan));
+        let atlases = atlases.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         note += &format!("、素材 {:.2}秒", t.elapsed().as_secs_f32());
-        Made { sim, look, ground, leaf, scan, note }
+        Made { sim, look, ground, leaf, scan, atlases, note }
     })
 }
 
@@ -281,11 +285,12 @@ fn ready(
     mut warm: ResMut<warm::Warm>,
 ) {
     let Some(h) = making.0.take_if(|h| h.is_finished()) else { return };
-    let Made { sim: s, look, ground: tex, leaf, scan, note } = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let Made { sim: s, look, ground: tex, leaf, scan, atlases, note } = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     info!("{note}");
     commands.remove_resource::<Making>();
     commands.insert_resource(foliage::LeafTextures(leaf));
     commands.insert_resource(bank::ScanTextures(scan));
+    commands.insert_resource(props::Atlases(atlases));
     ground::setup(&mut commands, &s, look, tex, &mut images, &mut meshes, &mut mats);
     let (at, yaw) = save::spawn_point(&s, 0);
     let mut players = vec![player::Player::new(0, at, yaw)];

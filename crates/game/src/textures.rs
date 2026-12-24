@@ -119,6 +119,55 @@ fn cached(set: &str, size: usize, names: &[&str], bake: fn(&str) -> [Vec<u8>; 2]
     out
 }
 
+/// 模型の陰、角のすり減り、すき間の汚れを焼いた絵（`tools/blender/kit.py` の atlas）。無い模型もある。
+pub fn atlas(name: &str) -> Option<Image> {
+    let from = asset_dir().join("models").join(format!("atlas_{name}.jpg"));
+    let raw = std::fs::read(&from).ok()?;
+    // 模型を作り直すと絵の大きさ（バイト数）が変わるので、変換し直す
+    let file = asset_dir().join("baked").join(format!("atlas_{name}_{}_v{VERSION}.bc7", raw.len()));
+    let (w, _) = image::image_dimensions(&from).ok()?;
+    let size = w as usize;
+    let expect: usize = (0..mips(size)).map(|m| (size >> m) * (size >> m)).sum();
+    let data = std::fs::read(&file).ok().filter(|d| d.len() == expect).unwrap_or_else(|| {
+        let px = image::load_from_memory(&raw).unwrap_or_else(|e| panic!("素材を読めません {}: {e}", from.display())).to_rgba8().into_raw();
+        let out = compress_plain(px, size);
+        let _ = std::fs::create_dir_all(asset_dir().join("baked"));
+        if let Err(e) = std::fs::write(&file, &out) {
+            warn!("変換した素材を保存できません: {e}");
+        }
+        out
+    });
+    let mut img = Image::new_uninit(
+        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        TextureFormat::Bc7RgbaUnorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.texture_descriptor.mip_level_count = mips(size);
+    img.data = Some(data);
+    Some(img)
+}
+
+/// 数の絵（色ではないもの）を、縮小画像を作りながら BC7 に圧縮する。
+fn compress_plain(mut px: Vec<u8>, size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut s = size;
+    for _ in 0..mips(size) {
+        let surf = intel_tex_2::RgbaSurface { data: &px, width: s as u32, height: s as u32, stride: s as u32 * 4 };
+        out.extend(intel_tex_2::bc7::compress_blocks(&intel_tex_2::bc7::opaque_very_fast_settings(), &surf));
+        let half = s / 2;
+        px = (0..half * half * 4)
+            .map(|i| {
+                let (x, y, k) = (i / 4 % half * 2, i / 4 / half * 2, i % 4);
+                let sum: u32 = [y * s + x, y * s + x + 1, (y + 1) * s + x, (y + 1) * s + x + 1].iter().map(|j| px[j * 4 + k] as u32).sum();
+                ((sum + 2) / 4) as u8
+            })
+            .collect();
+        s = half;
+    }
+    out
+}
+
 fn open(name: &str, map: &str) -> image::RgbImage {
     let p = asset_dir().join("textures").join(format!("{name}_{map}.jpg"));
     let img = image::open(&p).unwrap_or_else(|e| panic!("素材を読めません {}: {e}", p.display())).to_rgb8();

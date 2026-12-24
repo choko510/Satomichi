@@ -86,6 +86,8 @@ enum Step {
     Aim(Vec3),
     /// 指している小物を消す
     Remove,
+    /// 上から見て、小物を選び、点を指す（最後が真なら、左ボタンも押す）
+    Point(usize, bool, Vec3, bool),
     /// 画面を開く（見た目の確認用）
     Page(crate::ui::Page),
 }
@@ -217,6 +219,21 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
             s.push(Click(at(-9.0, 0.5 + k as f32 * 1.1)));
         }
         s.extend([Aim(at(-9.0, 1.6) + Vec3::Y * 0.3), Wait(0.5), Shot("b"), Click(at(-9.0, 1.6) + Vec3::Y * 0.3), Aim(at(-10.5, 1.0)), Wait(1.0), Shot("c"), Click(at(-10.5, 1.0)), Aim(at(-6.0, 1.7) + Vec3::Y * 1.2), Wait(0.5), Remove, Wait(0.8), Shot("d"), Wait(0.5)]);
+    } else if what == "build" {
+        // 上から見て、柵やコーンを並べる
+        let yard = feature_point(sim.feat.places[0].yard);
+        let at = |x: f32, z: f32| yard + Vec3::new(x, 0.0, z);
+        let (cone, fence, pair) = (0, 7, crate::yard::KINDS.len());
+        s = vec![Wait(1.5), Eye(at(-4.0, 20.0) + Vec3::Y * 17.0, at(-3.0, 2.0)), Wait(1.0), Point(fence, true, at(-10.0, 7.0), true), Point(fence, true, at(3.0, 7.0), true), Point(fence, true, at(3.0, 0.0), false), Wait(0.6), Shot("a"), Wait(0.3)];
+        s.extend([Point(fence, true, at(3.0, 0.0), true), Point(cone, true, at(-10.0, 3.0), true), Point(cone, true, at(0.0, 3.0), true), Point(cone, true, at(0.0, -4.0), true), Point(pair, true, at(-11.0, -2.0), true), Point(pair, true, at(-3.0, -2.0), true), Wait(0.6), Shot("b"), Wait(0.3)]);
+        // 川沿いの斜面に
+        let c = feature_point(sim.feat.places[1].start);
+        let up = |x: f32, z: f32| { let q = c + Vec3::new(x, 0.0, z); q.with_y(sim.surface(q.x, q.z)) };
+        s.extend([Eye(up(-9.0, 9.0) + Vec3::Y * 5.0, up(0.0, -4.0)), Wait(2.5)]);
+        for (k, line, x, z) in [(fence, true, -6.0, -7.0), (fence, true, 5.0, -7.0), (3, false, -4.0, -3.0), (10, false, -1.0, -4.0), (22, false, 2.0, -4.0), (26, false, 4.5, -3.5), (24, false, 0.0, 0.0)] {
+            s.push(Point(k, line, up(x, z), true));
+        }
+        s.extend([Wait(1.0), Shot("c"), Wait(0.3)]);
     } else if what == "push" {
         // 履帯の跡、押される土の粒、上から見る視点を撮る
         let yard = feature_point(sim.feat.places[0].yard);
@@ -380,6 +397,22 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         bot.steps.pop_front();
         return;
     }
+    if let Some(Step::Point(k, line, at, tap)) = bot.steps.front().cloned() {
+        let at = at.with_y(all.sim.surface(at.x, at.z));
+        local.build = true;
+        let last = bot.t > 0.25;
+        if let (Some(p), Some(f)) = (all.players.0.first_mut(), local.fly) {
+            p.hand.pick = k;
+            p.hand.line = line;
+            p.sky = Some(crate::player::Sky { eye: f.pos, look: (at - f.pos).normalize(), at: Some(at), tap: tap && last });
+        }
+        bot.t += 1.0 / 60.0;
+        if last {
+            bot.t = 0.0;
+            bot.steps.pop_front();
+        }
+        return;
+    }
     if let Some(Step::Above) = bot.steps.front() {
         let eye = all.players.0.first().map_or(Vec3::ZERO, |p| p.pos);
         local.fly = match local.fly {
@@ -448,6 +481,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             look_at(p, 0.0, at);
             next = bot.t > 0.3;
         }
+        Step::Point(..) => next = true,
         Step::Remove => {
             p.input.remove = true;
             next = true;

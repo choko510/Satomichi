@@ -22,10 +22,10 @@ for n in names:
                     m.node_tree.links.remove(n.inputs["Base Color"].links[0]); n.inputs["Base Color"].default_value = c or (0.5, 0.5, 0.5, 1)
     for o in new:
         for k, v in opts.items():
-            if o.name.split(".")[0] == k: o.rotation_mode = "XYZ"; o.rotation_euler.x += math.radians(float(v))
+            if k not in ("eye", "look") and o.name.split(".")[0] == k: o.rotation_mode = "XYZ"; o.rotation_euler.x += math.radians(float(v))
     bpy.context.view_layer.update()
     P = [o.matrix_world @ Vector(c) for o in new if o.type == "MESH" for c in o.bound_box]
-    w = max(p.x for p in P) - min(p.x for p in P); sh = x - min(p.x for p in P)
+    w = max(p.x for p in P) - min(p.x for p in P); sh = 0 if "eye" in opts else x - min(p.x for p in P)
     for o in new:
         if o.parent is None: o.location.x += sh
     x += w + 0.6
@@ -45,6 +45,8 @@ me = bpy.data.meshes.new("floor"); me.from_pydata([(c.x + a * r * 8, c.y + b * r
 az, el = math.radians(float(opts.get("az", 35))), math.radians(float(opts.get("el", 16)))
 cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); s.collection.objects.link(cam); s.camera = cam; cam.data.lens = 60
 d = Vector((math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el))); cam.location = c + d * r * float(opts.get("dist", 3.3)); cam.rotation_euler = (-d).to_track_quat("-Z", "Y").to_euler()
+if "eye" in opts:
+    a, b = (Vector([float(v) for v in opts[q].split(",")]) for q in ("eye", "look")); cam.location = a; cam.rotation_euler = (b - a).to_track_quat("-Z", "Y").to_euler(); cam.data.lens = float(opts.get("lens", 24)); cam.data.clip_start = 0.02
 l = bpy.data.objects.new("sun", bpy.data.lights.new("sun", "SUN")); l.data.energy = 3.5; l.data.angle = 0.05; l.rotation_euler = (math.radians(48), 0, az + math.radians(150)); s.collection.objects.link(l)
 w = bpy.data.worlds.get("sm_world") or bpy.data.worlds.new("sm_world"); s.world = w; w.use_nodes = True
 bg = next((n for n in w.node_tree.nodes if n.type == "BACKGROUND"), None)

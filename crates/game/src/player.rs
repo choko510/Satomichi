@@ -40,10 +40,12 @@ pub struct Input {
     pub belt: bool,
     pub lamp: bool,
     pub level: bool,
-    /// 小物の道具：向きを変える（押している間）、消す、やめる
-    pub turn: bool,
+    /// 小物の道具：向きや間隔を変える（押している間、-1〜1）、直角に回す、消す、やめる、取り消す
+    pub turn: f32,
+    pub flip: bool,
     pub remove: bool,
     pub cancel: bool,
+    pub undo: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -63,6 +65,16 @@ impl Tool {
     pub fn name(self) -> &'static str {
         ["削岩機", "吹き付け", "作業灯", "ベルトの出口", "現場の小物", "照明と支柱"][self as usize]
     }
+}
+
+/// 上から見て、画面の印で指している所。体の視線（重機の腕が追うもの）とは分けておく。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sky {
+    pub eye: Vec3,
+    pub look: Vec3,
+    pub at: Option<Vec3>,
+    /// 左ボタンを押した
+    pub tap: bool,
 }
 
 pub struct Player {
@@ -87,6 +99,8 @@ pub struct Player {
     pub spraying: Option<Vec3>,
     pub drilling: Option<Vec3>,
     pub lamp_on: bool,
+    /// 上から見て小物を置いているときの、目の位置と指している所
+    pub sky: Option<Sky>,
     /// 目の前にある、乗れる重機
     pub near: Option<usize>,
     pub hand: crate::yard::Hand,
@@ -120,6 +134,7 @@ impl Player {
             spraying: None,
             drilling: None,
             lamp_on: false,
+            sky: None,
             near: None,
             hand: default(),
             push: None,
@@ -197,6 +212,12 @@ pub struct Local {
     /// 上から見ているときに、画面の真ん中にある場所と、選んだ場所
     pub pick: Option<usize>,
     pub go: Option<usize>,
+    /// 上から見ながら、小物を置いているか
+    pub build: bool,
+    /// 小物の一覧の上に、マウスの印があるか
+    pub over: bool,
+    /// 右ボタンを押してから、マウスが動いた量。小さければ「やめる」とみなす
+    pub drag: Option<f32>,
     /// 視点の切り替えの途中：始まりの位置と、進み（0〜1）
     pub blend: Option<(Transform, f32)>,
 }
@@ -210,7 +231,7 @@ pub struct Fly {
 }
 impl Default for Local {
     fn default() -> Self {
-        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, laser: true, pick: None, go: None, blend: None }
+        Self { id: 0, captured: false, auto: false, sensitivity: 1.0, fov: 66.0, fly: None, laser: true, pick: None, go: None, build: false, over: false, drag: None, blend: None }
     }
 }
 
@@ -317,11 +338,20 @@ fn read_input(
     machines: Res<Machines>,
     sim: Res<Sim>,
     fixed: Res<Time<Fixed>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if local.auto {
         return;
     }
     let Some(p) = players.0.iter_mut().find(|p| p.id == local.id) else { return };
+    if local.fly.is_none() {
+        local.build = false;
+    }
+    if !local.build && p.sky.is_some() {
+        p.sky = None;
+        p.hand = p.hand.rest();
+        p.hand.turn = 0.0;
+    }
     if !local.captured {
         p.input = Input { eye: p.input.eye, look: p.input.look, aim: p.input.aim, ..default() };
         return;
@@ -335,18 +365,67 @@ fn read_input(
             None => Some(Fly::above(&sim, now)),
         };
     }
-    if let Some(f) = &mut local.fly {
+    let Local { fly, build, over, drag, fov, pick, go, .. } = &mut *local;
+    if let Some(f) = fly {
+        if keys.just_pressed(KeyCode::KeyF) {
+            *build = !*build;
+            if *build {
+                p.hand = p.hand.rest();
+            }
+        }
+        // 小物を置くあいだは、マウスの印で指す。右ボタンを押しながら動かすと、見まわせる
+        if mouse.just_pressed(MouseButton::Right) {
+            *drag = Some(0.0);
+        }
+        if let Some(d) = drag {
+            *d += motion.delta.length();
+        }
+        if !*build || drag.is_some_and(|d| d > 4.0) {
+            f.yaw = wrap(f.yaw - motion.delta.x * k);
+            f.pitch = (f.pitch - motion.delta.y * k).clamp(-1.55, 1.3);
+        }
+        if *build {
+            let view = f.view();
+            let look = windows.iter().next().and_then(|w| Some((w.cursor_position()?, w.size()))).map_or(view.forward().as_vec3(), |(c, size)| {
+                let t = (fov.to_radians() / 2.0).tan();
+                let n = (c / size * 2.0 - 1.0) * Vec2::new(size.x / size.y, -1.0) * t;
+                (view.rotation * n.extend(-1.0)).normalize()
+            });
+            let old = p.sky.unwrap_or_default();
+            p.sky = Some(Sky { eye: view.translation, look, tap: old.tap || mouse.just_pressed(MouseButton::Left) && !*over, ..old });
+            let i = &mut p.input;
+            let axis = |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
+            i.go = Vec2::ZERO;
+            (i.run, i.jump, i.primary, i.secondary) = (false, false, false, false);
+            i.pressed = false;
+            i.turn = axis(KeyCode::KeyE, KeyCode::KeyQ);
+            i.flip |= keys.just_pressed(KeyCode::KeyR);
+            i.remove |= keys.just_pressed(KeyCode::KeyX);
+            i.undo |= keys.just_pressed(KeyCode::KeyZ);
+            i.cancel |= mouse.just_released(MouseButton::Right) && drag.is_some_and(|d| d <= 4.0);
+            if keys.just_pressed(KeyCode::KeyC) {
+                p.hand.line = !p.hand.line;
+                p.hand.from = None;
+            }
+            if keys.just_pressed(KeyCode::KeyG) {
+                p.hand.along = !p.hand.along;
+            }
+        }
+        if !mouse.pressed(MouseButton::Right) {
+            *drag = None;
+        }
+        if *build {
+            return;
+        }
         // 見ているあいだ、体と重機は止めておく
-        f.yaw = wrap(f.yaw - motion.delta.x * k);
-        f.pitch = (f.pitch - motion.delta.y * k).clamp(-1.55, 1.3);
         p.input = Input { eye: p.input.eye, look: p.input.look, aim: p.input.aim, ..default() };
         // 旗を選ぶと、その場所へ移る
         if mouse.just_pressed(MouseButton::Left) {
-            local.go = local.pick;
+            *go = *pick;
         }
         for (k, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().enumerate() {
             if keys.just_pressed(key) {
-                local.go = Some(k);
+                *go = Some(k);
             }
         }
         return;
@@ -365,7 +444,7 @@ fn read_input(
     p.input.belt |= keys.just_pressed(KeyCode::KeyB);
     p.input.lamp |= keys.just_pressed(KeyCode::KeyL);
     p.input.level |= keys.just_pressed(KeyCode::KeyR);
-    p.input.turn = keys.pressed(KeyCode::KeyR);
+    p.input.turn = keys.pressed(KeyCode::KeyR) as u8 as f32;
     p.input.remove |= keys.just_pressed(KeyCode::KeyX);
     p.input.cancel |= mouse.just_pressed(MouseButton::Right);
     for (key, t) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6].into_iter().zip(Tool::ALL) {
@@ -419,7 +498,7 @@ fn travel(mut sim: ResMut<Sim>, mut local: ResMut<Local>, mut mission: ResMut<cr
     let (at, yaw) = crate::save::spawn_point(&sim, k);
     for (i, p) in players.0.iter_mut().enumerate() {
         (p.on, p.push) = (None, None);
-        p.hand = crate::yard::Hand { pick: p.hand.pick, ..default() };
+        p.hand = p.hand.rest();
         p.teleport(at + Vec3::X * i as f32 * 1.2);
         (p.yaw, p.pitch) = (yaw, 0.0);
     }
@@ -432,6 +511,9 @@ fn fly(mut local: ResMut<Local>, sim: Res<Sim>, keys: Res<ButtonInput<KeyCode>>,
     if !local.captured || local.auto {
         return;
     }
+    // 小物を置くあいだ、Q と E は向きを変えるのに使う
+    let turning = local.build;
+    let over = local.over;
     let Some(f) = &mut local.fly else { return };
     let dt = time.delta_secs().min(0.05);
     let axis = |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
@@ -443,11 +525,11 @@ fn fly(mut local: ResMut<Local>, sim: Res<Sim>, keys: Res<ButtonInput<KeyCode>>,
     let rot = Quat::from_rotation_y(f.yaw);
     let look = f.view().forward();
     let go = rot * Vec3::new(axis(KeyCode::KeyA, KeyCode::KeyD), 0.0, -axis(KeyCode::KeyS, KeyCode::KeyW))
-        + Vec3::Y * axis(KeyCode::KeyQ, KeyCode::KeyE).max(-1.0) * 0.8
+        + Vec3::Y * axis(KeyCode::KeyQ, KeyCode::KeyE) * if turning { 0.0 } else { 0.8 }
         + Vec3::Y * axis(KeyCode::ControlLeft, KeyCode::Space) * 0.8;
     let want = go.clamp_length_max(1.0) * speed;
     f.vel = f.vel.lerp(want, 1.0 - (-dt * 7.0).exp());
-    f.vel += look * scroll.delta.y.clamp(-3.0, 3.0) * speed * 0.55;
+    f.vel += look * scroll.delta.y.clamp(-3.0, 3.0) * speed * if over { 0.0 } else { 0.55 };
     let step = f.vel * dt;
     let free = |p: Vec3| {
         let inside = p.x > 1.0 && p.z > 1.0 && p.x < edge - 1.0 && p.z < edge - 1.0;
@@ -535,7 +617,7 @@ fn stuck(sim: &Sim, p: Vec3) -> bool {
     const R: f32 = 0.28;
     let dirs = [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y, Vec2::splat(0.7), Vec2::splat(-0.7), Vec2::new(0.7, -0.7), Vec2::new(-0.7, 0.7)];
     [0.75, 1.25, 1.75].iter().any(|y| dirs.iter().any(|d| sim.world.solid(to_g(p + Vec3::new(d.x * R, *y, d.y * R)))))
-        || sim.solids.iter().any(|s| s.hits(p + Vec3::Y, R))
+        || sim.solids.iter().chain(&sim.light).any(|s| s.blocks(p, R))
         || sim.trees.near(p, R).next().is_some()
         || sim.rocks.iter().any(|(c, r)| c.xz().distance(p.xz()) < r + R * 0.5 && p.y < c.y + r * 0.7 && p.y + 1.8 > c.y - r)
 }
@@ -549,6 +631,10 @@ fn sense(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<Players>) {
         // 外からの視点では、重機より手前の壁を拾わない
         let skip = if outside { 7.0f32.min(t.translation.distance(machines.0[p.on.unwrap_or(0)].pose.pos)) } else { 0.0 };
         let from = t.translation + look * skip;
+        // 上から小物を置くときは、画面の印の先も調べる
+        if let Some(s) = &mut p.sky {
+            s.at = ray(&sim, s.eye, s.look, 420.0);
+        }
         let hit = ray(&sim, from, look, 60.0);
         p.input.eye = t.translation;
         p.input.look = look;
@@ -763,7 +849,10 @@ fn tick(
         p.input.pressed = false;
         p.input.wheel = 0.0;
         (p.input.board, p.input.belt, p.input.lamp, p.input.level) = (false, false, false, false);
-        (p.input.remove, p.input.cancel) = (false, false);
+        (p.input.remove, p.input.cancel, p.input.flip, p.input.undo) = (false, false, false, false);
+        if let Some(s) = &mut p.sky {
+            s.tap = false;
+        }
     }
 }
 
@@ -835,14 +924,13 @@ fn laser(sim: Res<Sim>, mission: Option<Res<crate::mission::Mission>>, players: 
 fn cursor(players: Res<Players>, yard: Option<Res<crate::yard::Yard>>, local: Res<Local>, mut look: ResMut<GroundLook>) {
     let mut c = Vec4::ZERO;
     if let Some(p) = players.0.iter().find(|p| p.id == local.id)
-        && p.on.is_none()
-        && p.push.is_none()
+        && (p.sky.is_some() || p.on.is_none() && p.push.is_none() && local.fly.is_none())
         && local.captured
-        && local.fly.is_none()
-        && (p.input.hit || p.tool == Tool::Prop)
+        && (p.input.hit || p.tool == Tool::Prop || p.sky.is_some())
     {
+        let tool = if p.sky.is_some() { Tool::Prop } else { p.tool };
         let far = p.input.eye.distance(p.input.aim);
-        let (r, max) = match p.tool {
+        let (r, max) = match tool {
             Tool::Drill => (p.radius, 4.2),
             Tool::Spray => (p.radius + 0.6, 9.0),
             Tool::Lamp => (0.35, 6.0),
@@ -853,12 +941,12 @@ fn cursor(players: Res<Players>, yard: Option<Res<crate::yard::Yard>>, local: Re
             c = p.input.aim.extend(r);
         }
         // 小物は、指しているものか、置く場所を輪で囲む
-        if p.tool == Tool::Prop
+        if tool == Tool::Prop
             && let Some((at, half)) = yard.as_ref().and_then(|y| {
                 let thing = |k: u32| y.things.get(&k);
                 match (p.hand.point.and_then(thing), p.hand.spot) {
                     (Some(t), _) => Some((t.pos, t.kind().half)),
-                    (None, Some((at, _))) => Some((at, p.hand.held.and_then(thing).map_or(&crate::yard::KINDS[p.hand.pick], |t| t.kind()).half)),
+                    (None, Some((at, _))) => Some((at, p.hand.held.and_then(thing).map(|t| t.kind()).or(crate::yard::KINDS.get(p.hand.pick)).map_or([0.3; 3], |k| k.half))),
                     _ => None,
                 }
             })
@@ -876,10 +964,12 @@ fn grab(local: Res<Local>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
         return;
     }
     for mut c in &mut windows {
-        let mode = if local.captured { CursorGrabMode::Locked } else { CursorGrabMode::None };
+        // 小物を上から置くあいだは、マウスの印を出す。見まわすときだけ取り込む
+        let free = local.build && local.drag.is_none_or(|d| d <= 4.0);
+        let mode = if local.captured && !free { CursorGrabMode::Locked } else { CursorGrabMode::None };
         if c.grab_mode != mode {
             c.grab_mode = mode;
-            c.visible = !local.captured;
+            c.visible = mode == CursorGrabMode::None;
         }
     }
 }

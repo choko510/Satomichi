@@ -20,10 +20,10 @@ use bevy::{
 use serde::{Deserialize, Serialize};
 use sim_core::{CollapseMode, world::BUCKET_CAP};
 
-const INK: Color = Color::srgba(0.055, 0.06, 0.058, 0.78);
-const PAPER: Color = Color::srgb(0.93, 0.915, 0.875);
-const DIM: Color = Color::srgba(0.93, 0.915, 0.875, 0.62);
-const SHU: Color = Color::srgb(0.90, 0.34, 0.17);
+pub const INK: Color = Color::srgba(0.055, 0.06, 0.058, 0.78);
+pub const PAPER: Color = Color::srgb(0.93, 0.915, 0.875);
+pub const DIM: Color = Color::srgba(0.93, 0.915, 0.875, 0.62);
+pub const SHU: Color = Color::srgb(0.90, 0.34, 0.17);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -176,9 +176,9 @@ struct ToastBox;
 struct HintsBox;
 
 #[derive(Resource)]
-struct Fonts {
-    body: Handle<Font>,
-    bold: Handle<Font>,
+pub struct Fonts {
+    pub body: Handle<Font>,
+    pub bold: Handle<Font>,
 }
 
 pub struct UiPlugin;
@@ -361,7 +361,7 @@ fn pressed(
     }
 }
 
-fn text(f: &Handle<Font>, size: f32, color: Color, s: impl Into<String>) -> impl Bundle {
+pub fn text(f: &Handle<Font>, size: f32, color: Color, s: impl Into<String>) -> impl Bundle {
     (Text::new(s), TextFont { font: f.clone().into(), font_size: FontSize::Px(size), ..default() }, TextColor(color))
 }
 
@@ -571,6 +571,7 @@ fn pages(
                     ("B", "ベルトの出口を、盛土と捨て場で切り替える"),
                     ("V", "運転席と外からの視点を切り替える"),
                     ("Tab", "上から見る。W A S D と Space、Ctrl で飛ぶ。旗を真ん中に合わせて左、または 1 〜 3 で、その場所へ移る"),
+                    ("上から見て F", "小物を置く。絵から選んで左。線に並べる（C）、道に沿わせる（G）、向きや間隔（Q E）、片づける（X）、取り消す（Z）。右を押したまま見まわす"),
                     ("L", "灯り"),
                     ("R", "ブルドーザーは自動ならしの入と切、高所作業車は金網と吹き付けの切り替え"),
                     ("1 〜 6", "手持ちの道具。削岩機、吹き付け、作業灯、ベルトの出口、現場の小物、照明と支柱（トンネルでは照明、崖ではガードレールの支柱）"),
@@ -934,7 +935,7 @@ fn flags(
         _ => (1.0, Vec2::ONE),
     };
     // 最初の車を見送るあいだは、旗を出さない
-    let on = local.fly.is_some() && !(m.stage == Stage::Bus && m.bus > 0.0) && local.blend.is_none() && ui.page == Page::Play && !ui.hidden;
+    let on = local.fly.is_some() && !local.build && !(m.stage == Stage::Bus && m.bus > 0.0) && local.blend.is_none() && ui.page == Page::Play && !ui.hidden;
     let mid = size / 2.0 / scale.0;
     let at = |i: usize| {
         let p = &m.jobs[i].cliff.plan;
@@ -995,7 +996,8 @@ fn hud(
     mut huds: Boxes<Hud, Without<PromptBox>>,
     mut prompts: Boxes<PromptBox, (Without<Hud>, Without<HintsBox>, Without<Dot>)>,
     mut hints: Boxes<HintsBox, (Without<Hud>, Without<PromptBox>, Without<Dot>)>,
-    mut dots: Boxes<Dot, (Without<Hud>, Without<PromptBox>, Without<HintsBox>)>,
+    mut dots: Boxes<Dot, (Without<Hud>, Without<PromptBox>, Without<HintsBox>, Without<MachinePanel>)>,
+    mut panels: Boxes<MachinePanel, (Without<Hud>, Without<PromptBox>, Without<HintsBox>)>,
 ) {
     let show = |b: bool| if b { Visibility::Inherited } else { Visibility::Hidden };
     for mut v in &mut huds {
@@ -1049,7 +1051,7 @@ fn hud(
                     let line = match (of(h.held), of(h.point)) {
                         (Some(n), _) => format!("{n}を運んでいる"),
                         (_, Some(n)) => format!("{n}（置いてある）"),
-                        _ => format!("{}　{} / {}", crate::yard::KINDS[h.pick].label, h.pick + 1, crate::yard::KINDS.len()),
+                        _ => format!("{}　{} / {}", crate::yard::label(h.pick), h.pick + 1, crate::yard::KINDS.len()),
                     };
                     h.snag.map_or(line.clone(), |s| format!("{line}\n{s}"))
                 }
@@ -1102,7 +1104,7 @@ fn hud(
     };
     let fly = local.fly.is_some();
     let (name, gauge, keys) = if fly {
-        ("上から見る".into(), "旗を真ん中に合わせて選ぶと、その場所へ移る".into(), "左 真ん中の旗へ移る　1〜3 場所　W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　Tab 戻る")
+        ("上から見る".into(), "旗を真ん中に合わせて選ぶと、その場所へ移る".into(), "左 真ん中の旗へ移る　1〜3 場所　W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　F 小物を置く　Tab 戻る")
     } else {
         (name, gauge, keys)
     };
@@ -1119,11 +1121,15 @@ fn hud(
     for mut v in &mut prompts {
         v.set_if_neq(show(!prompt.is_empty()));
     }
+    // 小物を上から置くあいだは、下に絵の一覧が出る
+    for mut v in &mut panels {
+        v.set_if_neq(show(!local.build));
+    }
     for mut v in &mut hints {
-        v.set_if_neq(show(set.hints));
+        v.set_if_neq(show(set.hints && !local.build));
     }
     for mut v in &mut dots {
-        v.set_if_neq(show(fly || (on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel | Kind::Lift)))));
+        v.set_if_neq(show(!local.build && (fly || on.is_none() || on.is_some_and(|(_, m)| matches!(m.kind, Kind::Digger | Kind::Shovel | Kind::Lift)))));
     }
     // 進み具合
     let (a, b) = markers(&sim, &m);

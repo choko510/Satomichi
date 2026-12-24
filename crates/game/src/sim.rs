@@ -32,6 +32,8 @@ pub struct Sim {
     pub trees: Trees,
     /// 建物など、通り抜けられない箱
     pub solids: Vec<Solid>,
+    /// コーンや看板など、人は止まり、車なら押し倒せるもの
+    pub light: Vec<Solid>,
     /// 人のまわりに転がっている大岩（中心と半径）。見た目の側（bank.rs）が知らせる。地形の計算には関わらない
     pub rocks: Vec<(Vec3, f32)>,
     /// `solids` のうち、はじめの何個が動かせない家か
@@ -49,6 +51,29 @@ impl Solid {
     pub fn hits(&self, p: Vec3, r: f32) -> bool {
         let q = Quat::from_rotation_y(-self.yaw) * (p - self.at);
         q.x.abs() < self.half.x + r && q.z.abs() < self.half.z + r && q.y.abs() < self.half.y
+    }
+    /// 足元が `p`、半径 `r` の、立っている人にぶつかるか。低いものはまたげる。
+    pub fn blocks(&self, p: Vec3, r: f32) -> bool {
+        const STEP: f32 = 0.22;
+        p.y + STEP < self.at.y + self.half.y && p.y + 1.8 > self.at.y - self.half.y && self.hits(p.with_y(self.at.y), r)
+    }
+    /// 上から見て、向きのある四角（`half` は横と前後の半分）と重なっている深さ（m）。
+    pub fn depth(&self, at: Vec3, yaw: f32, half: Vec2) -> Option<f32> {
+        let d = at - self.at;
+        let axes = |yaw: f32| {
+            let q = Quat::from_rotation_y(yaw);
+            [q * Vec3::X, q * Vec3::Z]
+        };
+        let (a, b) = (axes(self.yaw), axes(yaw));
+        let mut least = f32::MAX;
+        for n in a.into_iter().chain(b) {
+            let reach = self.half.x * n.dot(a[0]).abs() + self.half.z * n.dot(a[1]).abs() + half.x * n.dot(b[0]).abs() + half.y * n.dot(b[1]).abs();
+            least = least.min(reach - d.dot(n).abs());
+            if least <= 0.0 {
+                return None;
+            }
+        }
+        Some(least)
     }
 }
 
@@ -231,6 +256,7 @@ impl Sim {
             epoch: 0,
             trees: Trees::default(),
             solids: Vec::new(),
+            light: Vec::new(),
             rocks: Vec::new(),
             houses: 0,
         };

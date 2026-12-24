@@ -41,6 +41,9 @@ pub struct PropExt {
     tex_a: Handle<Image>,
     #[texture(106, dimension = "2d_array")]
     tex_b: Handle<Image>,
+    /// 模型ごとに焼いた、陰、角のすり減り、すき間の汚れ
+    #[texture(107)]
+    atlas: Handle<Image>,
 }
 
 /// 素材の名前から、貼る絵と質感を決める。番号の意味は prop.wesl の `skin`。
@@ -59,8 +62,9 @@ fn skin_in(file: &str, name: &str) -> Vec4 {
         "tin" | "tin_blue" => (-1, 1.0, 9, 0.0),
         "rock" => (0, 0.9, 8, 0.0),
         "white" | "panel" | "blue" | "green" | "aqua" | "stripe" | "cone" if matches!(file, "props" | "site" | "works" | "village") => (-1, 1.0, 11, 0.0),
-        "white" | "persimmon" | "ivory" | "stripe" | "frame" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
+        "white" | "persimmon" | "ivory" | "stripe" | "frame" | "cabdark" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
         "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
+        "cabin" | "trim" | "fabric" | "vinyl" | "headliner" | "cloth" | "dash" => (-1, 1.0, 14, 0.0),
         "rubber" | "belt" | "dark" | "seat" => (-1, 1.0, 7, 0.0),
         // どの汚れも付けない
         "glass" => (-1, 1.0, 13, 0.0),
@@ -278,6 +282,26 @@ const FILES: [&str; 15] = ["digger", "shovel", "dozer", "paver", "track_shoe", "
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);
 
+/// 模型ごとに焼いた絵。並びは [`FILES`]。地形と同じ別のスレッドで読み、そろってから始める。
+#[derive(Resource)]
+pub struct Atlases(pub Vec<Option<Image>>);
+
+pub fn read_atlases() -> Vec<Option<Image>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(FILES.map(|_| None));
+    std::thread::scope(|s| {
+        for _ in 0..5 {
+            s.spawn(|| {
+                while let Some(f) = FILES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let img = crate::textures::atlas(f);
+                    done.lock().unwrap()[FILES.iter().position(|q| q == f).unwrap()] = img;
+                }
+            });
+        }
+    });
+    done.into_inner().unwrap().into()
+}
+
 /// 光の格子の位置などを、全部の素材に一度に渡すための小さなテクスチャ。
 #[derive(Resource)]
 pub struct Info(pub Handle<Image>);
@@ -309,11 +333,20 @@ fn load(
     mut images: ResMut<Assets<Image>>,
     ground: Option<Res<GroundMaterials>>,
     server: Res<AssetServer>,
+    atlases: Option<ResMut<Atlases>>,
 ) {
-    let Some(ground) = ground else { return };
+    let (Some(ground), Some(mut atlases)) = (ground, atlases) else { return };
     if !files.0.iter().all(|f| server.is_loaded_with_dependencies(f)) {
         return;
     }
+    // 絵のない模型は、2つめの UV を持たないので、これは読まれない
+    let blank = images.add(Image::new_fill(
+        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[255, 0, 0, 255],
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    ));
     let info = images.add(Image::new_fill(
         Extent3d { width: 3, height: 1, depth_or_array_layers: 1 },
         TextureDimension::D2,
@@ -322,10 +355,12 @@ fn load(
         RenderAssetUsages::RENDER_WORLD,
     ));
     let mut out = Models::default();
-    // 同じ見た目の素材は GLB ファイルをまたいで共有し、バインドグループ切替を減らす
-    type MatKey = ([u32; 4], u32, u32, bool, [u32; 4], [u32; 4]);
+    // 同じ見た目の素材は GLB ファイルをまたいで共有し、バインドグループ切替を減らす。焼いた絵のある模型だけは、その絵の番号で分ける
+    type MatKey = ([u32; 4], u32, u32, bool, [u32; 4], [u32; 4], usize);
     let mut shared: BTreeMap<MatKey, Handle<PropMat>> = BTreeMap::new();
-    for (f, file) in files.0.iter().zip(FILES) {
+    for (no, ((f, file), atlas)) in files.0.iter().zip(FILES).zip(std::mem::take(&mut atlases.0)).enumerate() {
+        let own = if atlas.is_some() { no + 1 } else { 0 };
+        let atlas = atlas.map_or(blank.clone(), |a| images.add(a));
         let g = gltfs.get(f).expect("モデル");
         let machine = matches!(file, "digger" | "shovel" | "dozer" | "paver" | "track_shoe" | "lift" | "roller");
         let table: BTreeMap<&str, Handle<PropMat>> = g
@@ -335,7 +370,7 @@ fn load(
                 let m = gmats.get(h).expect("素材");
                 let kind = match n.trim_start_matches("sm_") {
                     "window" => 1.0,
-                    "lamp" | "screen" => 2.0,
+                    "lamp" | "screen" | "ui_white" | "ui_green" | "ui_amber" => 2.0,
                     "glass" => 3.0,
                     "red" => 4.0,
                     _ => 0.0,
@@ -356,6 +391,7 @@ fn load(
                     glass,
                     kind_v.to_array().map(f32::to_bits),
                     skin_v.to_array().map(f32::to_bits),
+                    own,
                 );
                 let handle = shared
                     .entry(key)
@@ -375,6 +411,7 @@ fn load(
                                 info: info.clone(),
                                 tex_a: ground.tex_a.clone(),
                                 tex_b: ground.tex_b.clone(),
+                                atlas: atlas.clone(),
                             },
                         })
                     })
@@ -494,10 +531,14 @@ fn village(
     // 遠くの家の影：屋根は軽い形が、壁はこの箱が落とす
     let walls = crate::sim::HOUSE.map(|[w, d]| meshes.add(Cuboid::new(w * 1.9, 2.8, d * 1.9)));
     let shade = mats.add(StandardMaterial::default());
+    let mut turn = [0; 3];
     for h in &sim.feat.houses {
         let (x, z) = (h.x as f32 / METER_G as f32, h.z as f32 / METER_G as f32);
         let yaw = h.yaw as f32 / 256.0 * std::f32::consts::TAU;
-        models.spawn(&mut commands, &format!("house_{}", h.kind), at(x, z, yaw));
+        // 同じ大きさの家にも2つの形があり、交互に建てる
+        let n = &mut turn[h.kind as usize];
+        *n += 1;
+        models.spawn(&mut commands, &format!("house_{}{}", h.kind, if *n % 2 == 0 { "b" } else { "" }), at(x, z, yaw));
         commands.spawn((
             Mesh3d(walls[h.kind as usize].clone()),
             MeshMaterial3d(shade.clone()),
