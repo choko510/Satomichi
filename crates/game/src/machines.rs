@@ -141,6 +141,8 @@ pub struct Machine {
     since: f32,
     since_pack: f32,
     goal: Option<(Pose, [f32; 4])>,
+    /// 最後に、どこにもめり込んでいなかった姿勢
+    safe: Pose,
 }
 
 #[derive(Resource, Default)]
@@ -204,6 +206,7 @@ impl Machine {
             since: 0.0,
             since_pack: 0.0,
             goal: None,
+            safe: pose,
         }
     }
     pub fn seen(&self, t: f32) -> (Pose, Joints) {
@@ -212,6 +215,7 @@ impl Machine {
     pub fn place(&mut self, pos: Vec3, yaw: f32) {
         self.pose = Pose { pos, yaw, ..default() };
         self.prev = self.pose;
+        self.safe = self.pose;
         (self.speed, self.turn, self.fall) = (0.0, 0.0, 0.0);
         // 横転の途中や、すくう途中を引きずらない
         self.stroke = 0.0;
@@ -338,23 +342,67 @@ impl Machine {
         s
     }
     fn blocked(&self, sim: &Sim, p: &Pose) -> bool {
+        self.buried(sim, p, 1) > 0
+    }
+    /// 車体のうち、壁や建物に入っている点の数。`most` まで数えたらやめる。
+    fn buried(&self, sim: &Sim, p: &Pose, most: u32) -> u32 {
         let b = self.kind.body();
         let t = Transform::from_translation(p.pos).with_rotation(p.rot());
         let hit = |x: f32, y: f32, z: f32| firm(sim, t.transform_point(Vec3::new(x, y, z)));
         let low = |x: f32, z: f32| t.transform_point(Vec3::new(x, 1.0, z));
-        if [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)].iter().any(|(x, z)| sim.solids.iter().any(|s| s.hits(low(*x, *z), 0.1))) {
-            return true;
+        let mut n = 0;
+        for (x, z) in [(-b.x, -b.y), (b.x, -b.y), (-b.x, b.y), (b.x, b.y)] {
+            n += sim.solids.iter().any(|s| s.hits(low(x, z), 0.1)) as u32;
+            if n >= most {
+                return n;
+            }
         }
         for y in [1.05, (b.z + 1.0) / 2.0, b.z] {
             for x in [-b.x, 0.0, b.x] {
                 for z in [-b.y, -b.y * 0.4, b.y * 0.4, b.y] {
-                    if hit(x, y, z) {
-                        return true;
+                    n += hit(x, y, z) as u32;
+                    if n >= most {
+                        return n;
                     }
                 }
             }
         }
-        false
+        n
+    }
+    /// 壁にめり込んでいるとき：それより深くは入れず、近くの空いた所へ少しずつ押し戻す。空きがなければ、最後に無事だった所へ戻す。
+    fn free(&mut self, sim: &Sim, next: Pose) -> Pose {
+        let now = self.buried(sim, &self.pose, 99);
+        if now == 0 {
+            self.safe = self.pose;
+            return next;
+        }
+        let mut to = next;
+        if self.buried(sim, &to, 99) > now {
+            to = self.pose;
+            self.speed *= 0.3;
+        }
+        let f = Quat::from_rotation_y(to.yaw) * Vec3::NEG_Z;
+        let r = f.cross(Vec3::Y);
+        let mut out = None;
+        'far: for d in [0.12, 0.25, 0.5, 0.9, 1.4] {
+            for v in [r, -r, f, -f, (f + r) * 0.7, (f - r) * 0.7, (r - f) * 0.7, (-f - r) * 0.7] {
+                let q = Pose { pos: to.pos + v * d, ..to };
+                // 低い所へ合わせ直した姿勢で調べる。壁ごしの、つながっていない空洞へは出さない
+                if !self.blocked(sim, &q) && !sim.world.solid(to_g(to.pos.lerp(q.pos, 0.5) + Vec3::Y * 1.2)) {
+                    out = Some(v * d);
+                    break 'far;
+                }
+            }
+        }
+        match out {
+            Some(v) => to.pos += v.clamp_length_max(0.05),
+            None => {
+                let v = self.safe.pos - to.pos;
+                to.pos += v.clamp_length_max(0.05);
+                to.yaw = wrap(to.yaw + wrap(self.safe.yaw - to.yaw).clamp(-0.02, 0.02));
+            }
+        }
+        to
     }
 }
 
@@ -512,6 +560,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)]
             m.speed *= 0.3;
         }
     }
+    next = m.free(sim, next);
     // 立ち木は押し倒しながら進む。手応えの分だけ遅くなる
     if m.speed.abs() > 0.3 {
         let b = m.kind.body();
@@ -534,7 +583,7 @@ fn travel(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)]
     let f = Quat::from_rotation_y(next.yaw) * Vec3::NEG_Z;
     let r = f.cross(Vec3::Y);
     let (g, h) = (m.track[0] / 2.0, m.track[1]);
-    let y = |a: f32, b: f32| sim.ground(next.pos + f * a * h + r * b * g + Vec3::Y * 0.8);
+    let y = |a: f32, b: f32| sim.footing((next.pos + f * a * h + r * b * g).with_y(next.pos.y), 0.8).unwrap_or(next.pos.y);
     let (fl, fr, ml, mr, bl, br) = (y(1.0, -1.0), y(1.0, 1.0), y(0.0, -1.0), y(0.0, 1.0), y(-1.0, -1.0), y(-1.0, 1.0));
     let front = (fl + fr) / 2.0;
     let back = (bl + br) / 2.0;
@@ -668,9 +717,10 @@ fn truck(sim: &mut Sim, m: &mut Machine, input: &Input, others: &[(Pose, Kind)],
             }
         }
     }
+    next = m.free(sim, next);
     let r = f.cross(Vec3::Y);
     let (w, h) = (0.62, BASE / 2.0);
-    let y = |a: f32, b: f32| sim.ground(next.pos + f * a * h + r * b * w + Vec3::Y * 0.7);
+    let y = |a: f32, b: f32| sim.footing((next.pos + f * a * h + r * b * w).with_y(next.pos.y), 0.7).unwrap_or(next.pos.y);
     let (fl, fr, bl, br) = (y(1.0, -1.0), y(1.0, 1.0), y(-1.0, -1.0), y(-1.0, 1.0));
     let lean = ((fl + bl - fr - br) / 2.0 / (2.0 * w)).atan();
     let side = m.speed * m.turn;
@@ -1300,4 +1350,25 @@ pub fn run_through(sim: &mut Sim, kind: Kind, from: Vec3, to: Vec3) -> Result<()
             return Err(m.why(sim));
         }
     }
+}
+
+/// 坑内で、前後に動きながら左右へ切り返す。足元から大きく持ち上がるか、車体の真ん中が岩に入ったら理由を返す。
+#[cfg(test)]
+pub fn rampage(sim: &mut Sim, kind: Kind, at: Vec3, yaw: f32, seed: u32) -> Result<(), String> {
+    let floor = at.y;
+    let mut m = Machine::new(kind, at, yaw);
+    m.driver = Some(0);
+    for t in 0..420u32 {
+        let k = (t / 70).wrapping_mul(2654435761).wrapping_add(seed.wrapping_mul(40503)) >> 7;
+        let input = Input { go: Vec2::new([-1.0, 1.0, 0.0][k as usize % 3], [1.0, -1.0, 1.0, -1.0, 0.0][(k / 3) as usize % 5]), ..default() };
+        if kind == Kind::Truck { truck(sim, &mut m, &input, &[], 9) } else { travel(sim, &mut m, &input, &[], 9) }
+        let p = m.pose.pos;
+        if p.y > floor + 2.0 {
+            return Err(format!("{t} 刻みで {:.1}m 持ち上がった", p.y - floor));
+        }
+        if t > 200 && sim.world.solid(to_g(p + Vec3::Y * 1.2)) {
+            return Err(format!("{t} 刻みで車体の真ん中が岩の中（床から {:+.1}m）", p.y - floor));
+        }
+    }
+    Ok(())
 }

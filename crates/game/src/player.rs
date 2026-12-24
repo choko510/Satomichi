@@ -632,7 +632,7 @@ pub(crate) fn walk(sim: Res<Sim>, machines: Res<Machines>, mut players: ResMut<P
                 p.pos = q;
             }
         }
-        let y = sim.ground(p.pos + Vec3::Y * 0.9);
+        let y = sim.footing(p.pos, 0.9).unwrap_or(p.pos.y);
         p.pos.y += p.vel.y * DT;
         if p.pos.y <= y || (p.grounded && p.vel.y <= 0.0 && p.pos.y - y < 0.35) {
             // 段差で視点が跳ねないよう、少しずつ合わせる

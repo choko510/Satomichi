@@ -320,6 +320,32 @@ impl Sim {
         (g(0, 0) * (1.0 - a) + g(1, 0) * a) * (1.0 - b) + (g(0, 1) * (1.0 - a) + g(1, 1) * a) * b
     }
 
+    /// 車輪や足が乗る高さ（m）。`p` は体の足元の高さの点、`up` はそこから上を見る高さ。
+    /// 坑内の壁や岩壁の中に入ったマスは、山の表面の高さになってしまうので数えない。全部がそうなら `None`。
+    pub fn footing(&self, p: Vec3, up: f32) -> Option<f32> {
+        /// これより高いマスは、乗り越える段ではなく壁とみなす（m）
+        const WALL: f32 = 1.5;
+        let (u, v) = (p.x * 4.0, p.z * 4.0);
+        let (x, z) = (u.floor(), v.floor());
+        let (a, b) = (u - x, v - z);
+        let r = ((p.y + up) * METER as f32) as i32;
+        let t = &self.world.terrain;
+        let (mut sum, mut all) = (0.0, 0.0);
+        for (i, j, w) in [(0, 0, (1.0 - a) * (1.0 - b)), (1, 0, a * (1.0 - b)), (0, 1, (1.0 - a) * b), (1, 1, a * b)] {
+            let (cx, cz) = (x as i32 + i, z as i32 + j);
+            let y = self.world.ground(cx, cz, r) as f32 / METER as f32;
+            let k = cz.clamp(0, t.size as i32 - 1) as usize * t.size + cx.clamp(0, t.size as i32 - 1) as usize;
+            // やわらかい土の山には、埋まらずに乗り上げる
+            let rock = t.bedrock[k] as f32 / METER as f32 > p.y + WALL;
+            if y > p.y + WALL && (rock || y > p.y + 4.0) {
+                continue;
+            }
+            sum += y * w;
+            all += w;
+        }
+        (all > 0.02).then(|| sum / all)
+    }
+
     /// 川や支流の中なら、その水面の高さ（m）。
     pub fn water(&self, p: Vec3) -> Option<f32> {
         let at = [p.x, p.z].map(|v| (v * METER_G as f32) as i64);

@@ -590,3 +590,30 @@ fn 掘削機で着いた現場に切り替わる() {
     mv(&mut w, yards[1], Some(0));
     assert_eq!(near(&w, 0), all - 1);
 }
+
+/// 坑内で壁へ乗り上げたり、めり込んだりしても、山の上へ飛ばされず、岩の中へも走り込まない。
+#[test]
+fn 坑内で壁にぶつかっても山の上へ飛ばない() {
+    let mut sim = start();
+    crate::demo::dig_tunnel(&mut sim, 0.5, false);
+    crate::demo::settle(&mut sim, 200);
+    let line = crate::demo::Line::new(&sim);
+    let dir = line.dir();
+    let mut bad = vec![];
+    let mut n = 0;
+    for kind in Kind::ALL {
+        for k in 0..72 {
+            // 切羽の手前の坑内で、中心から壁の中まで少しずつ横へずらし、向きも変えて置く
+            let (along, side, yaw) = (k / 24, (k % 6) as f32 * 0.75 - 1.9, (k / 6 % 4) as f32 * 0.8);
+            let mid = line.at(line.len() * 0.5 - 9.0 - along as f32 * 6.0);
+            assert!(sim.surface(mid.x, mid.z) > mid.y + 10.0, "山の中ではない");
+            let at = mid.with_y(sim.ground(mid + Vec3::Y * 1.2)) + dir.cross(Vec3::Y) * side;
+            n += 1;
+            if let Err(e) = crate::machines::rampage(&mut sim, kind, at, f32::atan2(-dir.x, -dir.z) + yaw, k) {
+                bad.push(format!("{} 横{side:.1} 向き{yaw:.1}：{e}", kind.name()));
+            }
+        }
+    }
+    assert!(n > 400, "試せた置き方が少なすぎる：{n}");
+    assert!(bad.is_empty(), "{n} 通りのうち {} 通り\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+}
