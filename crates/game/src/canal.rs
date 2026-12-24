@@ -196,7 +196,8 @@ fn setup(mut commands: Commands, sim: Res<Sim>, models: Res<Models>, mut meshes:
         // 段の上に、水をせき止める角落とし
         for w in line.windows(2).filter(|w| w[0].p.y - w[1].p.y > 0.05) {
             let d = Vec3::Y.cross(w[0].r);
-            models.spawn(&mut commands, "weir", Transform::from_translation(w[0].p).looking_to(d, Vec3::Y));
+            // 板の上を、水が薄くこえていく
+            models.spawn(&mut commands, "weir", Transform::from_translation(w[0].p - Vec3::Y * (crate::water::LIP + 0.01)).looking_to(d, Vec3::Y));
         }
     }
     furnish(&mut commands, &sim, &models);

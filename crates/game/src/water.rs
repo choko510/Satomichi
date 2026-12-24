@@ -136,25 +136,7 @@ fn setup(
         }
         sheets.push(sheet);
     }
-    // 用水路。流れはゆるく、少し濁っている
-    for c in &sim.feat.canals {
-        let p: Vec<Vec3> = c.points.iter().map(|q| crate::sim::feature_point(*q)).collect();
-        let w = m(sim_core::worldgen::Canal::HALF) + 0.01;
-        let (mut s, mut sheet) = (0.0, Sheet::default());
-        for k in 0..p.len() {
-            let d = (p[(k + 1).min(p.len() - 1)] - p[k.saturating_sub(1)]).with_y(0.0).normalize_or_zero();
-            let side = Vec3::new(-d.z, 0.0, d.x);
-            s += if k > 0 { p[k].distance(p[k - 1]) } else { 0.0 };
-            sheet.add(&[-1.0, 0.0, 1.0].map(|l| ((p[k] + side * (l * w)).to_array(), [s, l * w], [d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, 0.6, 1.0])));
-            if k > 0 {
-                let i = sheet.pos.len() as u32 - 3;
-                for i in i..i + 2 {
-                    sheet.idx.extend([i - 3, i - 2, i, i - 2, i + 1, i]);
-                }
-            }
-        }
-        sheets.push(sheet);
-    }
+    sheets.extend(sim.feat.canals.iter().map(canal));
     let mut fields: std::collections::BTreeMap<(i32, i32), Sheet> = Default::default();
     for q in &sim.feat.paddies {
         let (x, z, y) = (m(q.at[0]), m(q.at[1]), q.level as f32 / METER as f32 - 0.06);
@@ -168,10 +150,92 @@ fn setup(
     }
 }
 
+/// 堰の板の上で、水面がどれだけ下がるか（m）。`canal.rs` の堰の高さと合わせる
+pub const LIP: f32 = 0.035;
+
+/// 用水路の水面。段では、堰の板をこえて落ちる水の幕を作り、落ちた先に白い泡を立てる。
+/// 川と違い、荒れ方は地形からではなく頂点色で渡す（A = 荒れ方の半分、B = 0.6 が水面、0.9 が落ちる幕）。
+fn canal(c: &sim_core::worldgen::Canal) -> Sheet {
+    const COLS: usize = 8;
+    let half = sim_core::worldgen::Canal::HALF as f32 / METER_G as f32;
+    let p: Vec<Vec3> = c.points.iter().map(|q| crate::sim::feature_point(*q)).collect();
+    let mut s = vec![0.0];
+    for w in p.windows(2) {
+        s.push(s[s.len() - 1] + w[0].xz().distance(w[1].xz()));
+    }
+    let drops: Vec<usize> = (0..p.len() - 1).filter(|k| p[*k].y - p[k + 1].y > 0.05).collect();
+    let dir = |k: usize| (p[(k + 1).min(p.len() - 1)] - p[k.saturating_sub(1)]).with_y(0.0).normalize_or_zero();
+    let mut sheet = Sheet::default();
+    // 1列分の点。`rough` は、中心からの横の距離（m）での荒れ方（0〜1）
+    let row = |sheet: &mut Sheet, at: Vec3, d: Vec3, s: f32, n: Vec3, b: f32, joined: bool, rough: &dyn Fn(f32) -> f32| {
+        let side = Vec3::new(-d.z, 0.0, d.x);
+        // 溝の壁へ少しもぐらせる
+        let cells: Vec<_> = (0..=COLS)
+            .map(|c| {
+                let l = (c as f32 / COLS as f32 * 2.0 - 1.0) * (half + 0.01);
+                ((at + side * l).to_array(), [s, l], [d.x * 0.5 + 0.5, d.z * 0.5 + 0.5, b, rough(l).clamp(0.0, 1.0) * 0.5])
+            })
+            .collect();
+        sheet.add(&cells);
+        let i = sheet.pos.len() - COLS - 1;
+        sheet.nor[i..].fill(n.to_array());
+        if joined {
+            for i in i as u32..(i + COLS) as u32 {
+                let o = i - COLS as u32 - 1;
+                sheet.idx.extend([o, o + 1, i, o + 1, i + 1, i]);
+            }
+        }
+    };
+    let mut joined = false;
+    for k in 0..p.len() {
+        let d = dir(k);
+        // 前の段からの距離と、次の段までの距離
+        let since = drops.iter().rev().find(|j| **j < k).map_or(f32::MAX, |j| s[k] - s[*j]);
+        let left = drops.iter().find(|j| **j >= k).map_or(f32::MAX, |j| s[*j] - s[k]);
+        // 落ち口の手前で、水面は引かれて下がる
+        let sag = LIP * (1.0 - left / 0.75).clamp(0.0, 1.0).powi(2);
+        let start = s[k];
+        let rough = move |l: f32| {
+            let fall = (-(since - 0.2).max(0.0) / 0.42).exp();
+            // 暗渠から出た水は、まん中が盛り上がり、下るにつれて静まる
+            let mouth = 0.5 * (-start / 0.9).exp() * (-(l / (0.3 + start * 0.12)).powi(2)).exp();
+            fall.max(mouth)
+        };
+        let at = p[k] - Vec3::Y * sag;
+        if k == 0 {
+            // 暗渠の奥から続ける
+            row(&mut sheet, at - d * 0.5, d, -0.5, Vec3::Y, 0.6, false, &rough);
+            joined = true;
+        }
+        row(&mut sheet, at, d, s[k], Vec3::Y, 0.6, joined, &rough);
+        joined = true;
+        if k + 1 == p.len() {
+            row(&mut sheet, at + d * 0.5, d, s[k] + 0.5, Vec3::Y, 0.6, true, &rough);
+        }
+        if drops.contains(&k) {
+            // 板の厚みの分だけ平らに進み、放物線を描いて落ちる
+            let low = p[k + 1].y;
+            let lip = at + d * 0.035;
+            let tall = lip.y - low + 0.03;
+            const STEPS: usize = 9;
+            for j in 0..=STEPS {
+                let u = j as f32 / STEPS as f32;
+                let q = lip + d * (0.13 * u) - Vec3::Y * (tall * u * u);
+                let n = (d * (2.0 * tall * u) + Vec3::Y * 0.13).normalize();
+                row(&mut sheet, q, d, s[k] + 0.035 + tall * u, n, 0.9, true, &|_| u);
+            }
+            // 段の下の水面は、板の足もとから新しく始める
+            row(&mut sheet, at.with_y(low) + d * 0.02, d, s[k] + 0.02, Vec3::Y, 0.6, false, &|_| 0.75);
+        }
+    }
+    sheet
+}
+
 /// 水面のひと区画。
 #[derive(Default)]
 struct Sheet {
     pos: Vec<[f32; 3]>,
+    nor: Vec<[f32; 3]>,
     uv: Vec<[f32; 2]>,
     flow: Vec<[f32; 4]>,
     idx: Vec<u32>,
@@ -180,15 +244,15 @@ impl Sheet {
     fn add(&mut self, row: &[([f32; 3], [f32; 2], [f32; 4])]) {
         for (p, u, f) in row {
             self.pos.push(*p);
+            self.nor.push([0.0, 1.0, 0.0]);
             self.uv.push(*u);
             self.flow.push(*f);
         }
     }
     fn mesh(self) -> Mesh {
-        let n = self.pos.len();
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; n])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.flow)
             .with_inserted_indices(Indices::U32(self.idx))

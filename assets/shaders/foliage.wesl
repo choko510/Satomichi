@@ -191,7 +191,10 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, plume
     let off = vec3(o.p.x - root.x, pos.y, o.p.z - root.y) * grow;
     o.p = base + off;
     // 斜面に沿って根元をずらす
-    o.p.y += (height_lerp(o.p.xz) - base.y) * saturate(1.0 - pos.y * 2.0) * step(0.01, grow);
+    let dip = height_lerp(o.p.xz) - base.y;
+    o.p.y += dip * saturate(1.0 - pos.y * 2.0) * step(0.01, grow);
+    // 株の端が、溝や崖の下まで落ちる葉は描かない（用水路の水の中から草が生えて見える）
+    if (dip < -0.4) { o.show = 0.0; }
     o.tint = saturate(big + (r - 0.5) * 0.5);
     // 枯れた株が混じる。すすきは穂の色があるので、葉だけ少し
     if (kind == 1u) { o.dry = smoothstep(0.62, 1.05, hash21(root * 7.7) * 0.75 + fbm2(root * 0.3 + 5.0) * 0.5); }
