@@ -125,7 +125,7 @@ struct Placed { p: vec3<f32>, n: vec3<f32>, tint: f32, dry: f32, show: f32 }
 
 fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, instance: u32) -> Placed {
     let m = mesh_functions::get_world_from_local(instance);
-    let code = u32(uv1.x + 0.5);
+    let code = u32(round(uv1.x));
     var o: Placed;
     o.p = (m * vec4(pos, 1.0)).xyz;
     o.n = normalize((m * vec4(nor, 0.0)).xyz);
@@ -133,19 +133,16 @@ fn place(pos: vec3<f32>, nor: vec3<f32>, uv1: vec2<f32>, color: vec4<f32>, insta
     o.show = 1.0;
     // 事前ベイク済みの下草・稲（bit 11 = 2048）：距離フェードだけを行う
     if ((code & 2048u) != 0u) {
-        let pack = u32(uv1.y + 0.5);
-        o.tint = f32((pack >> 16u) & 255u) / 255.0;
-        o.dry = f32((pack >> 8u) & 255u) / 255.0;
-        let r_fade = f32(pack & 255u) / 255.0;
+        // 詰め方は foliage.rs の `tag` と合わせる。uv1.x：絵 5bit、枯れ 3+4bit、段 2bit、last、印、消える順 8bit。uv1.y：根元 24bit
+        o.tint = color.a;
+        o.dry = f32(((code >> 5u) & 7u) * 16u + (code >> 20u)) / 127.0;
+        let r_fade = f32((code >> 12u) & 255u) / 255.0;
         let ring = (code >> 8u) & 3u;
         var base = o.p;
         if (!far_tree(code & 31u)) {
             let side = vec4(8.0, 8.0, 16.0, 32.0)[ring];
-            let bpack = u32(color.a + 0.5);
-            let rx = f32((bpack >> 8u) & 255u) * (side / 255.0);
-            let rz = f32(bpack & 255u) * (side / 255.0);
-            let ry = f32((bpack >> 16u) & 255u) * 2.0;
-            base = vec3(m[3].x + rx, ry, m[3].z + rz);
+            let root = u32(round(uv1.y));
+            base = vec3(m[3].x + f32((root >> 8u) & 255u) * (side / 255.0), f32(root >> 16u) * 2.0, m[3].z + f32(root & 255u) * (side / 255.0));
         }
         o.show = reach(ring, (code & 1024u) != 0u, distance(view.lod_view_world_position, base), r_fade);
     }
@@ -197,7 +194,7 @@ fn vertex(vertex_in: Vertex) -> Vary {
     let nor = v.normal;
     var q = place(v.position, nor, v.uv_b, v.color, vertex_in.instance_index);
     var color = v.color;
-    let raw_code = u32(v.uv_b.x + 0.5);
+    let raw_code = u32(round(v.uv_b.x));
     let baked = (raw_code & 2048u) != 0u;
     let code = raw_code & 31u;
     let tree = far_tree(code);

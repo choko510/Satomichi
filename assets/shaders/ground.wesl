@@ -558,8 +558,8 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     }
     if (kind == 4u && t.dist < 120.0) {
         // 砂利の置き場についた、重機とダンプの轍。何本かの大きな弧に沿って2本ずつ
-        const CA = array<f32, 3>(0.9393727, 0.09067155, -0.8628071);
-        const SA = array<f32, 3>(0.3428978, 0.99588084, 0.5055333);
+        const CA = array<f32, 3>(0.93937271, 0.09067162, -0.86200084);
+        const SA = array<f32, 3>(0.34289781, 0.99588084, 0.50690685);
         var rut = 0.0;
         for (var k = 0; k < 3; k++) {
             let q = vec2(t.p.x * CA[k] + t.p.z * SA[k], t.p.z * CA[k] - t.p.x * SA[k]);

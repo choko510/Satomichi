@@ -179,6 +179,10 @@ pub struct Forest {
     shown: BTreeMap<(usize, i32, i32), Option<Entity>>,
     /// 地形変更で再ベイク待ちのチャンク（1フレーム少しずつ更新してスパイクを防ぐ）
     dirty_queue: BTreeSet<(usize, i32, i32)>,
+    /// まだ焼いていない、これから見えるチャンク
+    wait: BTreeSet<(usize, i32, i32)>,
+    /// 最後に焼き直したチャンク。次はこの後ろから選ぶ（掘り続けていても、遠い段まで順に回る）
+    dirty_at: (usize, i32, i32),
     /// 前に敷き直したときの、目の位置
     laid: Vec3,
     /// 田にかかる 4m 四方。値は、畔を含まず全部が泥か
@@ -407,6 +411,8 @@ const RINGS: [(i32, f32, f32); 4] = [(1, 0.0, 14.0), (1, 8.8, 34.0), (2, 21.0, 7
 /// 事前ベイクした草・稲を1メッシュにまとめるチャンクの大きさ（4m区画の数：8m, 8m, 16m, 32m）。
 /// エンティティ数・ドローコール数を大幅に抑えつつ、フラスタムカリング粒度と再ベイク負荷のバランスを取る。
 const CHUNK_TILES: [i32; 4] = [2, 2, 4, 8];
+/// 見え始める距離より、どれだけ手前から焼いておくか（m）
+const AHEAD: [f32; 4] = [3.0, 3.5, 5.0, 8.0];
 
 /// 上から見るとき（地面から 45m より上）に、いちばん遠い段を敷く範囲（m）。地上では、遠くの草は寝て見えるので要らない
 const HIGH: f32 = 332.0;
@@ -584,6 +590,25 @@ fn wgsl_fbm2(p: Vec2) -> f32 {
     wgsl_vnoise2(p) * 0.53 + wgsl_vnoise2(p * 2.03 + Vec2::splat(17.1)) * 0.27 + wgsl_vnoise2(p * 4.11 + Vec2::splat(5.3)) * 0.2
 }
 
+/// 1株の番号や濃さを、`foliage.wesl` の `place` が読む形に詰める。24bit までなら f32 で誤差なく持てる。
+fn tag(ring: usize, last: bool, fade: f32, dry: f32) -> u32 {
+    let q = |v: f32, m: f32| (v.clamp(0.0, 1.0) * m).round() as u32;
+    let dry = q(dry, 127.0);
+    (dry >> 4) << 5 | (ring as u32) << 8 | (last as u32) << 10 | 2048 | q(fade, 255.0) << 12 | (dry & 15) << 20
+}
+
+/// 草は何百万もの点になるので、GPU に置く大きさを半分に詰める（1点 56 → 32 バイト）。
+/// いちばん遠い段は、板の大きさが色の所に入っていて 0〜1 に収まらないので、番号だけを詰める。
+fn squeeze(mut m: Mesh, ring: usize) -> Mesh {
+    m.compress_indices();
+    if ring < 3 {
+        // 位置は詰めない。Bevy 0.20.1 では、描く側へ渡すときに範囲が消えて（Mesh::take_gpu_data）、1点につぶれる
+        let ok = m.compress_normals().and_then(|m| m.compress_uv0()).and_then(|m| m.quantize_colors(bevy::mesh::AttributeQuantization::Unorm8));
+        ok.expect("草の点を詰める");
+    }
+    m
+}
+
 /// 1チャンク（段 `ring`、チャンク座標 `cx, cz`、1辺 `CHUNK_TILES[ring] * 4m`）のすべての草と稲から、
 /// 実際に生える株だけを事前ベイクして1メッシュにまとめる。
 /// `foliage.wesl::place()` と完全同一の式で評価し、生えない株・溝に落ちる葉・生えない穂・畔の稲を1頂点もGPUへ送らない。
@@ -602,7 +627,7 @@ fn bake_carpet_chunk(
     let side = ct as f32 * 4.0;
     let ox = (cx * ct) as f32 * 4.0;
     let oz = (cz * ct) as f32 * 4.0;
-    // 1株の全頂点で同一の根元座標を color.a (24bit: Y8|X8|Z8) に詰める（標高は 0..=510m を 2m 刻みで表現する前提）
+    // 1株の全頂点で同一の根元座標を uv1.y (24bit: Y8|X8|Z8) に詰める（標高は 0..=510m を 2m 刻みで表現する前提）
     let pack_base = |base: Vec3| -> f32 {
         let bx = (((base.x - ox) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
         let bz = (((base.z - oz) / side) * 255.0).clamp(0.0, 255.0).round() as u32;
@@ -710,14 +735,11 @@ fn bake_carpet_chunk(
                         0.0
                     };
                     let r_fade = wgsl_hash21(root * 5.3);
-                    let pack = ((((tint * 255.0 + 0.5) as u32).min(255)) << 16)
-                        | ((((dry * 255.0 + 0.5) as u32).min(255)) << 8)
-                        | (((r_fade * 255.0 + 0.5) as u32).min(255));
                     let last = i >= plant.n.get(ring + 1).copied().unwrap_or(0);
                     let u = |cc: i32| rnd(k as i32, i as i32, cc);
                     let (yaw, tall) = (u(5) * std::f32::consts::TAU, 0.85 + 0.3 * u(6));
                     let wide = tall * plant.spread[ring];
-                    let flags = 32 * kind + 256 * ring as u32 + 1024 * last as u32 + 2048;
+                    let flags = tag(ring, last, r_fade, dry);
 
                     if let (3, Some((layer, ch, cw))) = (ring, plant.card) {
                         let mut card_root = base;
@@ -752,8 +774,8 @@ fn bake_carpet_chunk(
                             out.pos.push(lp.to_array());
                             out.nor.push([0.0, 1.0, 0.0]);
                             out.uv.push(uv);
-                            out.uv1.push([b_code, pack as f32]);
-                            out.col.push([size.x, size.y, yaw, 0.0]);
+                            out.uv1.push([b_code, 0.0]);
+                            out.col.push([size.x, size.y, yaw, tint]);
                         }
                         out.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
                         continue;
@@ -792,9 +814,9 @@ fn bake_carpet_chunk(
                                 out.nor.push((rot * Vec3::from(pdata.nor[vi])).to_array());
                                 out.uv.push(pdata.uv[vi]);
                                 let layer = (pdata.uv1[vi][0].round() as u32) & 31;
-                                out.uv1.push([(layer + flags) as f32, pack as f32]);
+                                out.uv1.push([(layer + flags) as f32, base_pack]);
                                 let mut c = pdata.col[vi];
-                                c[3] = base_pack;
+                                c[3] = tint;
                                 out.col.push(c);
                                 id
                             } else {
@@ -814,7 +836,6 @@ fn bake_carpet_chunk(
     let (rows, along) = (13 * big, [26, 15, 13, 11][ring]);
     let big_f = big as f32;
     let wide_r = 13.0 * big_f / along as f32 * 2.0;
-    let rice_flags = 32 * 4 + 256 * ring as u32 + 2048;
     for tz in 0..sub_tiles {
         for tx in 0..sub_tiles {
             let (bx, bz) = (cx * ct + tx * big, cz * ct + tz * big);
@@ -860,7 +881,7 @@ fn bake_carpet_chunk(
                     let base = Vec3::new(root.x, base_y, root.y);
                     let tint = (big_n + (r - 0.5) * 0.5).clamp(0.0, 1.0);
                     let r_fade = wgsl_hash21(root * 5.3);
-                    let pack = ((((tint * 255.0 + 0.5) as u32).min(255)) << 16) | (((r_fade * 255.0 + 0.5) as u32).min(255));
+                    let rice_flags = tag(ring, false, r_fade, 0.0);
                     let rot = Quat::from_rotation_y(u(3) * std::f32::consts::TAU);
                     let tall = 0.72 * (0.88 + 0.24 * u(4));
                     let sx = 0.42;
@@ -895,9 +916,9 @@ fn bake_carpet_chunk(
                                 out.nor.push((rot * Vec3::from(rice_tpl.nor[vi])).to_array());
                                 out.uv.push(rice_tpl.uv[vi]);
                                 let layer = (rice_tpl.uv1[vi][0].round() as u32) & 31;
-                                out.uv1.push([(layer + rice_flags) as f32, pack as f32]);
+                                out.uv1.push([(layer + rice_flags) as f32, base_pack]);
                                 let mut c = rice_tpl.col[vi];
-                                c[3] = base_pack;
+                                c[3] = tint;
                                 out.col.push(c);
                                 id
                             } else {
@@ -915,7 +936,7 @@ fn bake_carpet_chunk(
         return None;
     }
     let aabb = bevy::camera::primitives::Aabb::from_min_max(lo - Vec3::splat(0.35), hi + Vec3::splat(0.35));
-    Some((out.mesh(), aabb))
+    Some((squeeze(out.mesh(), ring), aabb))
 }
 
 fn prepare(
@@ -1065,6 +1086,8 @@ fn prepare(
         rice_tpls,
         shown: BTreeMap::new(),
         dirty_queue: BTreeSet::new(),
+        wait: BTreeSet::new(),
+        dirty_at: (0, 0, 0),
         laid: Vec3::MAX,
         paddy,
         weeds,
@@ -1195,6 +1218,7 @@ fn reset_trees(mut commands: Commands, sim: Option<Res<Sim>>, forest: Option<Res
     }
     f.shown.clear();
     f.dirty_queue.clear();
+    f.wait.clear();
     f.laid = Vec3::MAX;
     f.paddy = build_paddy(&sim);
 }
@@ -1390,32 +1414,37 @@ fn carpet(
     let moved = eye.distance(f.laid) >= 1.5;
     let do_near_dirty = f.dirty_queue.iter().any(|&(k, _, _)| k == 0) && turn.is_multiple_of(4);
     let do_far_dirty = !f.dirty_queue.is_empty() && turn.is_multiple_of(8);
-    if !moved && !do_near_dirty && !do_far_dirty {
+    if !moved && !do_near_dirty && !do_far_dirty && f.wait.is_empty() {
         return;
     }
     let mut to_bake: Vec<(usize, i32, i32)> = Vec::new();
+    let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));
+    // チャンクが、段の範囲からどれだけ外にあるか（m）。0 以下なら、株が見えうる
+    let outside = |(k, cx, cz): (usize, i32, i32)| {
+        let side = CHUNK_TILES[k] as f32 * 4.0;
+        let at = Vec3::new((cx as f32 + 0.5) * side, 0.0, (cz as f32 + 0.5) * side);
+        let d = (at - eye).with_y(eye.y - sim.surface(at.x, at.z)).length();
+        let hi = if k == 3 { far } else { RINGS[k].2 };
+        (d - hi).max(RINGS[k].1 - d) - side * 0.75
+    };
     if moved {
         f.laid = eye;
         let t = &sim.world.terrain;
         let max4 = t.size as i32 / 16;
-        let far = RINGS[3].2 + (HIGH - RINGS[3].2) * crate::cavelight::smooth(12.0, 45.0, eye.y - sim.surface(eye.x, eye.z));
         if mats.get(&f.mat).is_some_and(|m| (m.extension.wind.w - far).abs() > 0.5) && let Some(mut m) = mats.get_mut(&f.mat) {
             m.extension.wind.w = far;
         }
         let mut want: BTreeSet<(usize, i32, i32)> = BTreeSet::new();
-        for (k, (_, lo, hi)) in RINGS.iter().enumerate() {
+        for (k, (_, _, hi)) in RINGS.iter().enumerate() {
             let hi = if k == 3 { &far } else { hi };
             let ct = CHUNK_TILES[k];
             let side = ct as f32 * 4.0;
-            let (cx0, cz0, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 1);
+            let (cx0, cz0, r) = ((eye.x / side).floor() as i32, (eye.z / side).floor() as i32, (hi / side) as i32 + 2);
             for (cz, cx) in (cz0 - r..=cz0 + r).flat_map(|z| (cx0 - r..=cx0 + r).map(move |x| (z, x))) {
                 if cx < 0 || cz < 0 || cx * ct >= max4 || cz * ct >= max4 {
                     continue;
                 }
-                let at = Vec3::new((cx as f32 + 0.5) * side, 0.0, (cz as f32 + 0.5) * side);
-                let gap = (at - eye).with_y(eye.y - sim.surface(at.x, at.z));
-                let (d, half) = (gap.length(), side * 0.75 + 1.5);
-                if d - half > *hi || d + half < *lo {
+                if outside((k, cx, cz)) > AHEAD[k] {
                     continue;
                 }
                 want.insert((k, cx, cz));
@@ -1429,10 +1458,16 @@ fn carpet(
             keep
         });
         f.dirty_queue.retain(|k| want.contains(k));
-        for key in want {
-            if !f.shown.contains_key(&key) {
-                to_bake.push(key);
-            }
+        f.wait = want.into_iter().filter(|k| !f.shown.contains_key(k)).collect();
+    }
+    // 見えうるものはすぐに焼く。先回りの分は、近いものから1コマに2つずつ。走っているときに、まとめて焼いて引っかからないように
+    if !f.wait.is_empty() {
+        let mut list: Vec<_> = f.wait.iter().map(|k| (outside(*k), *k)).collect();
+        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let now = list.partition_point(|(d, _)| *d <= 0.5);
+        for (_, k) in &list[..(now.max(2)).min(list.len())] {
+            f.wait.remove(k);
+            to_bake.push(*k);
         }
     }
     // カメラすぐ近く（ring 0）の地形変更は移動中でも短周期（4フレーム=約66ms）で即時反映する
@@ -1450,13 +1485,16 @@ fn carpet(
     }
     // 遠距離リング（ring >= 1）の地形変更は数フレームに1チャンクずつ分散してスパイクを防ぐ
     if do_far_dirty
-        && let Some(key) = f.dirty_queue.pop_first()
-        && let Some(ent) = f.shown.remove(&key)
+        && let Some(key) = f.dirty_queue.range((std::ops::Bound::Excluded(f.dirty_at), std::ops::Bound::Unbounded)).next().or(f.dirty_queue.first()).copied()
     {
-        if let Some(e) = ent {
-            commands.entity(e).despawn();
+        f.dirty_at = key;
+        f.dirty_queue.remove(&key);
+        if let Some(ent) = f.shown.remove(&key) {
+            if let Some(e) = ent {
+                commands.entity(e).despawn();
+            }
+            to_bake.push(key);
         }
-        to_bake.push(key);
     }
     if !to_bake.is_empty() {
         let tpls = &f.plant_tpls;

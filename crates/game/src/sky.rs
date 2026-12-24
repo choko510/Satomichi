@@ -84,6 +84,12 @@ impl Plugin for SkyPlugin {
     fn finish(&self, app: &mut App) {
         if let Some(r) = app.get_sub_app_mut(bevy::render::RenderApp) {
             use bevy::render::{Render, RenderSystems};
+            // 形を置く場所は、足りなくなるたびに1.5倍、最大512MBまで広がり、余りがそのままVRAMを食う。小さく刻んで余りを減らす
+            use bevy::render::{mesh::allocator::MeshAllocatorSettings, slab_allocator::SlabAllocatorSettings};
+            r.insert_resource(MeshAllocatorSettings {
+                slab_allocator_settings: SlabAllocatorSettings { max_slab_size: 128 << 20, large_threshold: 64 << 20, growth_factor: 1.25, ..default() },
+                ..default()
+            });
             r.add_systems(
                 Render,
                 rest_probe
