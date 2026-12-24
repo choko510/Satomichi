@@ -152,16 +152,12 @@ impl Trees {
             t.up = false;
         }
     }
-    /// 番号で残していた、前の版の保存を読む。崖の置き場を直したときに木が1本増え、そこから先は番号が1つずれている。
-    /// さらに用水路を作ったときに `GONE` の木がなくなり、その分だけ前へ詰まった。
+    /// 番号で残していた、古い版の保存を読む。`old_trees.bin` は、その版での番号の順にならべた木の位置（25cm 単位の x と z）。
+    /// 地形や家の置き方を直すと番号はずれるので、位置に直してから倒す。
     pub fn lay_old(&mut self, ids: &[u32]) {
-        const NEW: u32 = 27455;
-        const GONE: [u32; 11] = [38253, 38371, 38732, 38852, 40009, 40010, 42529, 42639, 44235, 44236, 44376];
-        for id in ids.iter().map(|id| id + u32::from(*id >= NEW)).filter(|id| !GONE.contains(id)) {
-            if let Some(t) = self.list.get_mut(id as usize - GONE.partition_point(|g| *g < id)) {
-                t.up = false;
-            }
-        }
+        let (table, _) = include_bytes!("old_trees.bin").as_chunks::<4>();
+        let cells: Vec<[i32; 2]> = ids.iter().filter_map(|i| table.get(*i as usize)).map(|b| [i32::from(u16::from_le_bytes([b[0], b[1]])), i32::from(u16::from_le_bytes([b[2], b[3]]))]).collect();
+        self.lay(&cells);
     }
     /// 重機が押し倒す。
     pub fn push_over(&mut self, i: u32, dir: Vec2) {

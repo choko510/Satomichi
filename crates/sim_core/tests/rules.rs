@@ -810,3 +810,66 @@ fn 農道はなだらかで_木にふさがれない() {
         }
     }
 }
+
+/// 家は平らな地面に建ち、崖へはみ出したり、道や川をふさいだりしない。
+#[test]
+fn 家は平らな所に建つ() {
+    let (w, f) = sim_core::worldgen::generate(Config::default());
+    let t = &w.terrain;
+    let (g, cm) = (METER_G as i64, METER as i64 / 100);
+    assert_eq!(f.houses.len(), 21);
+    for (k, h) in f.houses.iter().enumerate() {
+        let at = [h.x as i64, h.z as i64];
+        let y = |dx: i32, dz: i32| t.height_clamped(h.x / 256 + dx, h.z / 256 + dz) as i64;
+        // いちばん大きい家は、角まで 6.5m。軒先と縁側の分も見る
+        for dz in -28..=28 {
+            for dx in -28..=28 {
+                if dx * dx + dz * dz > 28 * 28 {
+                    continue;
+                }
+                assert!((y(dx, dz) - y(0, 0)).abs() < 45 * cm, "家{k} のまわりに段がある：{}m {}m で {}cm", dx / 4, dz / 4, (y(dx, dz) - y(0, 0)) / cm);
+                let kind = t.kind(t.idx(h.x / 256 + dx, h.z / 256 + dz));
+                assert!(kind != Kind::Asphalt && kind != Kind::River, "家{k} が道や川にかかる");
+            }
+        }
+        // 敷地の盛り土は 14m 先まで届く
+        for (name, line, half) in [("川", &f.river, f.river_half), ("支流", &f.stream, f.stream_half)] {
+            let near = line.iter().map(|q| (q[0] - at[0]).abs().max((q[1] - at[1]).abs())).min().unwrap();
+            assert!(near > half + 11 * g, "家{k} の敷地が{name}をふさぐ：{}m", near / g);
+        }
+        assert!(f.houses[..k].iter().all(|o| (o.x as i64 - at[0]).abs().max((o.z as i64 - at[1]).abs()) > 14 * g), "家{k} がとなりに近すぎる");
+    }
+}
+
+/// 山は木でおおわれる。岩肌が広く残るのは、特に切り立った所だけ。
+#[test]
+fn 山は木でおおわれる() {
+    let (w, f) = sim_core::worldgen::generate(Config::default());
+    let t = &w.terrain;
+    let n = t.size as i32;
+    let steep = |x: i32, z: i32| {
+        let h = |a: i32, b: i32| t.height_clamped(a, b) as i64;
+        let (a, b) = (h(x + 4, z) - h(x - 4, z), h(x, z + 4) - h(x, z - 4));
+        ((a * a + b * b) as f64).sqrt() / 2.0 / METER as f64
+    };
+    // 16m 四方ごとに、山の広さと木の数を数える
+    const SIDE: i32 = 64;
+    let m = n / SIDE;
+    let (mut wood, mut trees) = (vec![0; (m * m) as usize], vec![0; (m * m) as usize]);
+    for z in (0..m * SIDE).step_by(4) {
+        for x in (0..m * SIDE).step_by(4) {
+            if t.kind(t.idx(x, z)) == Kind::Forest && steep(x, z) < 1.4 {
+                wood[(z / SIDE * m + x / SIDE) as usize] += 1;
+            }
+        }
+    }
+    for s in f.trees.iter().filter(|s| s.kind != sim_core::worldgen::tree::BUSH) {
+        let (x, z) = (s.x / 256 / SIDE, s.z / 256 / SIDE);
+        if x < m && z < m {
+            trees[(z * m + x) as usize] += 1;
+        }
+    }
+    let full: Vec<usize> = (0..wood.len()).filter(|i| wood[*i] > 200).collect();
+    let bald = full.iter().filter(|i| trees[**i] < 3).count();
+    assert!(full.len() > 1000 && bald * 100 < full.len(), "禿げた区画 {bald} / {}", full.len());
+}

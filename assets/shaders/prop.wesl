@@ -14,7 +14,7 @@ struct Prop {
     kind: vec4<f32>,
     base: vec4<f32>,
     // 貼る絵の番号（ground.wesl と同じ並び。負なら無し）、1枚の大きさ（m）、
-    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板、12 用水路の古いコンクリート）、色の残し方
+    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板、12 用水路の古いコンクリート、13 ガラス）、色の残し方
     skin: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
@@ -85,6 +85,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 }
     let ao = mix(1.0, c.r, 0.9);
     var base = pbr.material.base_color;
+    // 下の計算は色だけを変える。透けぐあいは最後に戻す（ガラスが不透明になると、運転席から何も見えない）
+    let alpha = base.a;
     // in.color は標準の処理で色に掛かっているので、いったん戻す
 @if(VERTEX_COLORS) {
     base = vec4(prop.base.rgb, base.a);
@@ -328,12 +330,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     } else if (kind == 4u) {
         glow = vec3(1.0, 0.03, 0.01) * min(900.0, 4.0 / max(view.exposure, 1e-9));
     }
+    var clear = alpha;
+    if (kind == 3u) {
+        // ガラス：それ自体の色はほとんど見えず、浅い角度で空を映すときだけ白くなる。
+        // 面の色を明るくすると、日が当たったとき白い板になって外が見えない
+        let v = normalize(view.world_position.xyz - p);
+        let edge = pow(1.0 - saturate(abs(dot(v, pbr.N))), 5.0);
+        base = vec4(base.rgb * 0.1, 1.0);
+        clear = mix(alpha * 0.4, 0.6, edge);
+        pbr.material.perceptual_roughness = 0.06;
+    }
     // 細かい凹凸が1画素より小さくなる遠くでは、その分だけ粗い面とみなす。屋根や手すりの光のちらつきを防ぐ
     let dn = fwidth(pbr.N);
     pbr.material.perceptual_roughness = sqrt(saturate(pbr.material.perceptual_roughness * pbr.material.perceptual_roughness + min(dot(dn, dn) * 0.7, 0.45)));
     let wet = i1.y * (1.0 - cave);
     pbr.material.perceptual_roughness = clamp(mix(pbr.material.perceptual_roughness, 0.18, wet * 0.7), 0.06, 1.0);
-    base = vec4(base.rgb * (1.0 - wet * 0.3), base.a);
+    base = vec4(base.rgb * (1.0 - wet * 0.3), clear);
     pbr.material.base_color = base;
     // 足元の地面との間は、空があまり見えない
     let foot = mix(0.55, 1.0, smoothstep(0.0, 0.45, q.y)) + 0.45 * step(q.y, -0.02);

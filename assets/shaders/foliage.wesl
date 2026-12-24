@@ -124,6 +124,8 @@ fn hue(code: u32, v: f32) -> vec3<f32> {
     if (code == 23u) { return mix(vec3(1.35, 1.2, 0.95), vec3(2.5, 1.75, 1.15), v); }
     if (code == 24u) { return mix(vec3(0.95, 1.0, 0.8), vec3(1.5, 1.3, 0.9), v); }
     if (code == 12u || code == 20u) { return mix(vec3(0.78, 0.86, 0.6), vec3(1.2, 1.05, 0.62), v); }
+    // 松の針葉は、杉より黄みがある
+    if (code == 11u || code == 19u) { return mix(vec3(0.62, 0.72, 0.5), vec3(1.0, 0.94, 0.62), v); }
     let conifer = code <= 1u || code == 11u || code == 5u || code == 6u || code == 15u || code == 16u || code == 19u;
     if (conifer) { return mix(vec3(0.44, 0.58, 0.46), vec3(0.86, 0.86, 0.58), v); }
     let broad = code == 2u || code == 3u || code == 4u || code == 10u || (code >= 15u && code <= 24u) || code == 7u;
@@ -320,6 +322,14 @@ fn cut(in: VertexOutput) -> vec4<f32> {
     }
     // 低い解像度で描いて拡大するので、その分だけ細かい絵を読む
     var c = textureSampleBias(leaf_a, leaf_samp, in.uv, code, view.mip_bias);
+@if(!PREPASS_PIPELINE || MOTION_VECTOR_PREPASS) {
+    // 木の葉の板を真横から見ると、葉が引き伸ばされた筋になる。その向きの板は、葉をやせさせて消す。
+    // 影を描くときの目は太陽なので、そちらでは消さない
+    if (code <= 4u || (code >= 10u && code <= 12u)) {
+        let flat_ = normalize(cross(dpdx(in.world_position.xyz), dpdy(in.world_position.xyz)) + vec3(0.0, 1e-9, 0.0));
+        c.a *= smoothstep(0.04, 0.24, abs(dot(flat_, normalize(view.world_position.xyz - in.world_position.xyz))));
+    }
+}
     // すすきの穂は、小さく縮めた絵では1枚の板につぶれる。根元から広がる筋に沿って、間を抜く
     if (code == 14u && in.uv.x > 0.49 && in.uv.y < 0.44) {
         let q = in.uv - vec2(0.75, 0.46);
@@ -487,35 +497,87 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let ao = in.color.r;
     if (code >= 28u) {
         // 幹：28 赤松、29 竹、30 広葉樹や枝、31 杉
-        let uv = in.uv * select(vec2(1.0), vec2(1.0, 0.6), code == 30u);
-        let a = textureSampleBias(bark_a, leaf_samp, uv, 14u, view.mip_bias);
-        let b = textureSampleBias(bark_b, leaf_samp, uv, 14u, view.mip_bias);
-        let up = vec3(0.0, 1.0, 0.0);
-        let side = normalize(cross(up, n) + vec3(1e-5, 0.0, 0.0));
-        let d = (b.rg * 2.0 - 1.0) * select(1.7, 0.12, code == 29u);
+        // 絵は1枚が約0.5m。幹でも横に張った枝でも、伸びる向きに沿って貼る
+        let a = textureSampleBias(bark_a, leaf_samp, in.uv, 14u, view.mip_bias);
+        let b = textureSampleBias(bark_b, leaf_samp, in.uv, 14u, view.mip_bias);
+        let dx = dpdx(in.world_position.xyz);
+        let dy = dpdy(in.world_position.xyz);
+        let ux = dpdx(in.uv);
+        let uy = dpdy(in.uv);
+        let det = sign(ux.x * uy.y - uy.x * ux.y);
+        let side = normalize((dx * uy.y - dy * ux.y) * det + vec3(1e-7, 0.0, 0.0));
+        let up = normalize((dy * ux.x - dx * uy.x) * det + vec3(0.0, 1e-7, 0.0));
+        let d = (b.rg * 2.0 - 1.0) * select(select(1.7, 0.7, code == 30u), 0.12, code == 29u);
         n = normalize(n + side * d.x + up * d.y);
         let p = in.world_position.xyz;
         let grey = dot(a.rgb, vec3(0.2126, 0.7152, 0.0722));
         let patchy = fbm2(vec2(p.x + p.z, p.y * 0.6) * 1.9 + in.color.g * 40.0);
         color = a.rgb * vec3(1.12, 0.88, 0.74) * mix(0.72, 1.12, in.color.g);
-        if (code == 30u) { color = mix(vec3(grey), a.rgb, 0.35) * mix(vec3(0.72, 0.7, 0.64), vec3(1.5, 1.5, 1.4), smoothstep(0.4, 0.68, patchy)); }
-        if (code == 28u) { color = mix(vec3(grey) * vec3(1.0, 0.86, 0.74), vec3(0.42, 0.17, 0.075) * (0.45 + a.a), 0.75); }
         if (code == 29u) {
             // 節：白い粉をふいた輪と、その下の影
             let k = fract(in.uv.y / 0.31);
             color = mix(vec3(0.085, 0.15, 0.035), vec3(0.17, 0.18, 0.05), smoothstep(0.35, 0.75, patchy)) * (1.0 - 0.45 * smoothstep(0.05, 0.0, abs(k - 0.5)));
             color = mix(color, vec3(0.42, 0.45, 0.36), smoothstep(0.06, 0.02, abs(k - 0.57)) * 0.7);
         }
-        if ((code == 31u || code == 30u) && distance(p, view.world_position.xyz) < 60.0) {
+        let far = distance(p, view.world_position.xyz);
+        if (code == 31u && far < 60.0) {
             // 縦に長く裂けた樹皮。細い帯が重なり、間に深い溝ができる
-            let q = vec2(in.uv.x * 13.0 + vnoise2(vec2(in.uv.x * 6.0, in.uv.y * 2.4)) * 1.3, in.uv.y * 1.5);
+            let q = vec2(in.uv.x * 13.0 + vnoise2(vec2(in.uv.x * 6.0, in.uv.y * 1.6)) * 1.3, in.uv.y * 0.9);
             let strip = vnoise2(q) * 0.62 + vnoise2(q * vec2(2.7, 2.1) + 9.0) * 0.38;
-            let strong = select(0.55, 1.0, code == 31u) * smoothstep(60.0, 12.0, distance(p, view.world_position.xyz));
+            let strong = smoothstep(60.0, 12.0, far);
             let gx = (vnoise2(q + vec2(0.25, 0.0)) - vnoise2(q - vec2(0.25, 0.0))) * 1.6;
             n = normalize(n - side * gx * strong);
             color *= mix(1.0, mix(0.28, 1.35, smoothstep(0.28, 0.66, strip)), strong);
             // 古い皮は灰色にさらされる
             color = mix(color, vec3(dot(color, vec3(0.33))) * vec3(1.12, 1.02, 0.92), 0.45 * smoothstep(0.45, 0.7, strip));
+        }
+        if (code == 28u) {
+            // 赤松：根元は灰色の厚い皮が亀の甲のように割れ、上へ行くほど薄くはがれて赤い肌が出る（ao は根元 0.6 → 上 1）
+            let old = 1.0 - smoothstep(0.7, 0.84, ao + (patchy - 0.5) * 0.14);
+            let thin = vnoise2(in.uv * vec2(6.0, 3.6) + in.color.g * 30.0) * 0.6 + vnoise2(in.uv * vec2(17.0, 9.0)) * 0.4;
+            let red = mix(vec3(0.27, 0.105, 0.05), vec3(0.4, 0.19, 0.1), smoothstep(0.34, 0.62, thin));
+            let plate_c = mix(vec3(0.15, 0.115, 0.095), vec3(0.23, 0.185, 0.155), smoothstep(0.3, 0.7, thin));
+            color = mix(red, plate_c, old) * (0.6 + 0.7 * a.a);
+            let strong = smoothstep(45.0, 9.0, far);
+            if (strong > 0.0) {
+                // 皮の板の境目。板ごとに位置をずらした升目で、いちばん近い境目までの距離を測る
+                let q = in.uv * mix(vec2(9.0, 5.0), vec2(6.0, 3.0), old) + (vec2(vnoise2(in.uv * 11.0), vnoise2(in.uv * 11.0 + 5.0)) - 0.5) * 0.7;
+                let cell = floor(q);
+                var one = vec3(9.0, 0.0, 0.0);
+                var two = 9.0;
+                for (var i = -1; i <= 1; i++) {
+                    for (var j = -1; j <= 1; j++) {
+                        let g = cell + vec2(f32(i), f32(j));
+                        let o = g + 0.5 + (vec2(hash21(g), hash21(g + 17.0)) - 0.5) * 0.8 - q;
+                        let l = length(o);
+                        if (l < one.x) { two = one.x; one = vec3(l, o); } else if (l < two) { two = l; }
+                    }
+                }
+                let gap = two - one.x;
+                // 溝は、古い皮で深く黒く、赤い皮では浅い段だけ
+                let groove = 1.0 - smoothstep(0.03, mix(0.13, 0.24, old), gap);
+                color *= mix(1.0, mix(1.0, mix(0.62, 0.22, old), groove) * mix(0.84, 1.16, hash21(cell + one.yz * 0.0 + round(q + one.yz))), strong);
+                n = normalize(n - (side * one.y + up * one.z) * groove * strong * mix(0.35, 0.95, old));
+            }
+        }
+        if (code == 30u) {
+            // 広葉樹：縦に網目のようにつながる割れ目。木によって、深く裂けたものと、なめらかなものがある
+            color = mix(vec3(grey), a.rgb, 0.22) * mix(vec3(0.8, 0.76, 0.69), vec3(1.25, 1.24, 1.17), smoothstep(0.36, 0.66, patchy));
+            let strong = smoothstep(40.0, 8.0, far) * mix(0.3, 1.0, smoothstep(0.25, 0.6, fract(in.color.g * 7.3)));
+            if (strong > 0.0) {
+                let q = in.uv * vec2(8.0, 2.4) + (vec2(vnoise2(in.uv * vec2(17.0, 9.0)), vnoise2(in.uv * vec2(15.0, 8.0) + 7.0)) - 0.5) * 0.9;
+                let e = 0.12;
+                let h0 = abs(vnoise2(q) - 0.5);
+                let hx = abs(vnoise2(q + vec2(e, 0.0)) - 0.5) - h0;
+                let hy = abs(vnoise2(q + vec2(0.0, e)) - 0.5) - h0;
+                let rim = 1.0 - smoothstep(0.1, 0.2, h0);
+                n = normalize(n - (side * hx * 5.0 + up * hy * 2.2) * rim * strong);
+                let plate = smoothstep(0.015, 0.13, h0);
+                color *= mix(1.0, mix(0.3, 1.0, plate) * mix(0.86, 1.14, vnoise2(in.uv * vec2(43.0, 21.0))), strong);
+            }
+            // 地衣：うすい灰緑の、丸い広がり
+            let lichen = smoothstep(0.6, 0.74, fbm2(in.uv * 3.1 + in.color.g * 50.0) * 0.66 + vnoise2(in.uv * 13.0) * 0.18 + vnoise2(in.uv * 41.0) * 0.16);
+            color = mix(color, vec3(0.3, 0.33, 0.27) * (0.55 + 0.7 * a.a), lichen * 0.5);
         }
         // くぼみは暗く、日の当たらない側には苔が付く
         color *= mix(0.42, 1.12, a.a);
@@ -523,7 +585,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         color = mix(color, vec3(0.055, 0.085, 0.024) * (0.5 + a.a), moss);
         pbr.material.perceptual_roughness = select(0.92, 0.42, code == 29u);
         pbr.material.diffuse_transmission = 0.0;
-        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(b.a * ao));
+        pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(b.a * select(ao, 0.8, code == 28u)));
     } else {
         let a = cut(in);
         let b = textureSampleBias(leaf_b, leaf_samp, in.uv, code, view.mip_bias).rgb * 2.0 - 1.0;
@@ -544,7 +606,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         if (code == 14u && in.uv.x > 0.49) { color *= vec3(0.62, 0.52, 0.38); }
         pbr.material.perceptual_roughness = 0.62;
         // 大きくすると、斜めから日を受けた葉が粉をふいたように白く照る
-        pbr.material.reflectance = vec3(0.2);
+        pbr.material.reflectance = vec3(0.11);
         pbr.material.diffuse_transmission = 0.32;
         pbr.diffuse_occlusion = min(max(pbr.diffuse_occlusion, vec3(0.3)), vec3(ao));
         // 葉の集まりは互いに隠し合うので、縁に映る空は1枚の板よりずっと弱い。

@@ -121,23 +121,27 @@ def maple(S, seed):
     branch((0, 0, 0), math.pi / 2, 0.62, 0.01, 0)
 
 def pine(S, seed):
-    """赤松。枝の先ごとに、長い針の葉が丸く束になる。"""
+    """赤松。今年の枝の先ごとに、長い針の葉が扇のように開く。扇と扇のあいだは透けて、枝が見える。"""
     rnd.seed(seed); bark = (0.17, 0.085, 0.045)
-    def tuft(p, ang):
-        for i in range(120):
-            a = ang + rnd.gauss(0, 0.85); el = rnd.uniform(-0.9, 0.9); L = rnd.uniform(0.07, 0.115); q = Vector(p) - Vector((math.cos(ang), math.sin(ang), 0)) * rnd.uniform(0, 0.07); d = Vector((math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el))); s = d.cross(Vector((0, 0, 1))).normalized() * 0.0021
-            S.add([q - s, q + s, q + d * L + s * 0.3, q + d * L - s * 0.3], jit([v * rnd.uniform(0.7, 1.35) for v in (0.055, 0.105, 0.04)], 0.1))
-    def branch(p, ang, Lb, r, depth):
-        n = max(3, int(Lb / 0.07)); pts = [Vector(p)]; a = ang
-        for i in range(n): a += rnd.uniform(-0.25, 0.25); pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), 0)) * Lb / n)
+    def tuft(p, d0, n, k):
+        """枝の先 7cm ほどに付く針葉。根元の古い葉ほど横へ開き、色が濃い。"""
+        x = d0.cross(Vector((0, 0, 1))).normalized(); y = d0.cross(x); tone = rnd.uniform(0.8, 1.2)
+        for i in range(n):
+            t = i / n; c = i * 2.39996; o = x * math.cos(c) + y * math.sin(c); open_ = 1.15 - 0.95 * t; d = (d0 * math.cos(open_) + o * math.sin(open_) + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1))) * 0.09).normalized()
+            q = p - d0 * 0.075 * (1 - t) * k; L = rnd.uniform(0.088, 0.125) * k; s = d.cross(Vector((0, 0, 1))).normalized() * 0.0021; m = q + d * L * 0.5 + d0 * L * 0.03; e = q + d * L + d0 * L * 0.09
+            # 奥の葉と根元は暗く、手前の葉先は明るい。1枚の板でも厚みが見える
+            lit = tone * (0.6 + 0.55 * t) * (0.8 + 3.0 * max(-0.1, min(0.1, d.z * 0.1 + p.z))); g = jit((0.07 * lit, 0.115 * lit, 0.034 * lit), 0.12)
+            S.add([q - s, q + s, m + s, m - s], [v * 0.62 for v in g]); S.add([m - s, m + s, e + s * 0.35, e - s * 0.35], [v * 1.2 for v in g])
+    def branch(p, ang, Lb, r, depth, z):
+        n = max(3, int(Lb / 0.06)); pts = [Vector(p)]; a = ang
+        for i in range(n): a += rnd.uniform(-0.2, 0.2) + (math.pi / 2 - a) * 0.06; pts.append(pts[-1] + Vector((math.cos(a), math.sin(a), z)) * Lb / n)
         for i, (q, w) in enumerate(zip(pts, pts[1:])): stick(S, q, w, r * (1 - i / n * 0.6), r * (1 - (i + 1) / n * 0.6), jit(bark, 0.2))
         if depth < 2:
-            for i in range(1, n):
-                for sg in (-1, 1):
-                    if rnd.random() < 0.72: branch(pts[i], a + sg * rnd.uniform(0.5, 0.95), Lb * rnd.uniform(0.35, 0.5), r * 0.55, depth + 1)
-        tuft(pts[-1], a)
-        if depth: tuft(pts[len(pts) // 2], a)
-    branch((0, 0, 0), math.pi / 2, 0.62, 0.014, 0)
+            side = 1
+            for i in range(1 if depth else 2, n):
+                side = -side; branch(pts[i], a + side * rnd.uniform(0.55, 0.95), Lb * rnd.uniform(0.34, 0.48) * (1.25 - 0.5 * i / n), r * 0.55, depth + 1, rnd.uniform(-0.5, 0.5))
+        tuft(pts[-1], (pts[-1] - pts[-2]).normalized(), 74 if depth < 2 else 58, 1.0 if depth < 2 else 0.86)
+    branch((0, 0, 0), math.pi / 2, 0.72, 0.012, 0, 0)
 
 def bamboo_leaf(S, seed):
     """竹の小枝。細長い葉が、先から房になって垂れる。"""

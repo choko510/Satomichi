@@ -135,8 +135,11 @@ def cab(p, x, y, z, w, d, h, glass=True, col=I, car=False):
         p.box((x, y0 + 0.03, z + h * 0.68), (w - 0.2, g, h * 0.46), G, 0)
         for q in (-1, 1): f.tube([(x + q * (w / 2 - P - 0.004), y1 + 0.024, z + 0.1), (x + q * (w / 2 - P - 0.004), y1 + 0.05, z + h * 0.45), (x + q * (w / 2 - P - 0.004), y1 - 0.112, z + h - 0.05)], 0.007, "ink", 6, False)
     # ワイパー：腕、押さえの骨、ゴム
-    a, b = Vector((x + 0.12, y1 + 0.075, z + h * 0.47)), Vector((x - 0.1, y1 - 0.0, z + h * 0.8)); p.cyl(a - Vector((0, 0.03, 0)), a + Vector((0, 0.012, 0)), 0.016, D, n=12); f.tube([a, a.lerp(b, 0.5) + Vector((0, 0.022, 0)), b + Vector((0, 0.012, 0))], 0.006, D, 6)
-    e = Vector((0.0, -0.09, 0.2)); f.tube([b - e * 0.9 + Vector((0, 0.004, 0)), b + Vector((0, 0.01, 0)), b + e * 0.9 + Vector((0, 0.004, 0))], 0.004, "ink", 5)
+    # 使わないときは、重機では窓の左の柱ぎわに立て、車では窓の下の縁に寝かせる。前の見通しをふさがない
+    if car: a, b, e = Vector((x + 0.3, y1 + 0.075, z + h * 0.455)), Vector((x - 0.06, y1 + 0.055, z + h * 0.475)), Vector((0.2, 0, 0.004))
+    else: a, b, e = Vector((x0 + P + 0.045, y1 + 0.075, z + h * 0.44)), Vector((x0 + P + 0.05, y1 + 0.005, z + h * 0.74)), Vector((0, -0.09, 0.2))
+    p.cyl(a - Vector((0, 0.03, 0)), a + Vector((0, 0.012, 0)), 0.016, D, n=12); f.tube([a, a.lerp(b, 0.5) + Vector((0, 0.022, 0)), b + Vector((0, 0.012, 0))], 0.006, D, 6)
+    f.tube([b - e * 0.9 + Vector((0, 0.004, 0)), b + Vector((0, 0.01, 0)), b + e * 0.9 + Vector((0, 0.004, 0))], 0.004, "ink", 5)
     Part("eye", Vector((x, y + 0.02, z + 1.16)) - p.world(), p)
 
 def cylinder(a_part, b_part, name, A, B, r, stroke=0.62):

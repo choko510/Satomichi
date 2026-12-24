@@ -3,7 +3,7 @@
 import re, numpy as np
 from PIL import Image
 P, F = 10, "crates/game/src/foliage.rs"
-size = {n: (float(h), float(w)) for n, h, w in re.findall(r'"(\w+)": \(lambda.*?\), ([\d.]+), ([\d.]+)\)(?=}|,\s*["\n])', open("tools/blender/trees.py", encoding="utf8").read())}
+size = {n: (float(h), float(w)) for n, h, w in re.findall(r'"(\w+)": \(lambda.*?\), ([\d.]+), ([\d.]+)\)(?=}|,\s*["\n])', open("tools/blender/trees.py", encoding="utf8").read().split("\nCARDS")[0])}
 out = []
 for n, (H, W) in size.items():
     im = np.asarray(Image.open(f"assets/foliage/imp_{n}_color.png").convert("RGBA"))[..., 3] > 127

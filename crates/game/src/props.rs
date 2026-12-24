@@ -62,6 +62,8 @@ fn skin_in(file: &str, name: &str) -> Vec4 {
         "white" | "persimmon" | "ivory" | "stripe" | "frame" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
         "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
         "rubber" | "belt" | "dark" | "seat" => (-1, 1.0, 7, 0.0),
+        // どの汚れも付けない
+        "glass" => (-1, 1.0, 13, 0.0),
         // 看板や字など、色で読ませるもの
         _ => (-1, 1.0, 10, 0.0),
     };

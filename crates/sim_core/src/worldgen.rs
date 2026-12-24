@@ -883,15 +883,15 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
         house(440, 334, 72, 0),
         house(402, 184, 20, 1),
         house(446, 196, 60, 0),
-        // 川合の2軒
-        house(k + 52, 318 - S, 128, 1),
-        house(k + 30, 294 - S, 200, 2),
-        // 奥の集落
-        house(518, 256 - S, 128, 0),
-        house(550, 234 - S, 0, 1),
-        house(558, 274 - S, 140, 0),
-        house(582, 238 - S, 10, 2),
-        house(594, 262 - S, 120, 1),
+        // 川合の2軒。道より一段低い、支流のわきの平らな所
+        house(k + 32, 284 - S, 196, 1),
+        house(k + 26, 299 - S, 200, 2),
+        // 奥の集落。山すその斜面には置かず、道のまわりの平らな所に集める
+        house(519, 254 - S, 4, 0),
+        house(550, 234 - S, 126, 1),
+        house(525, 225 - S, 122, 0),
+        house(581, 230 - S, 134, 2),
+        house(602, 218 - S, 150, 1),
     ];
     // 田は畦を共有してならび、南へ一段ずつ下がる
     for row in 0..6i64 {
@@ -949,6 +949,29 @@ pub fn farm_tracks(canals: &[Canal], roads: &[Road]) -> Vec<Vec<[i64; 3]>> {
     out
 }
 
+/// 車の道から、離れた家の庭先まで歩く細い道の中心線（x, z, 高さ）。`pads` は宅地の中心と高さ（`houses` と同じ並び）。
+fn lanes(roads: &[Road], pads: &[([i64; 2], i64, i64)]) -> Vec<Vec<[i64; 3]>> {
+    let mut out = Vec::new();
+    // 川合：道の下の斜面を、斜めにゆっくり下りて2軒の前を通る
+    if let (Some(road), Some([a, b])) = (roads.get(4), pads.get(14..16)) {
+        let top = road.points.iter().min_by_key(|q| (q[1] - 270 * MG).abs()).copied().unwrap_or_default();
+        let bends = [[-7, 3], [-12, 11], [-16, 19], [-19, 27], [-24, 33], [-28, 34]];
+        let last = bends.len() as i64;
+        let mut line = vec![[top[0] - road.half - MG / 2, top[1], top[2]]];
+        line.extend(bends.iter().enumerate().map(|(k, d)| [top[0] + d[0] * MG, top[1] + d[1] * MG, mix(top[2], b.1, (k as i64 + 1) * ONE / last)]));
+        line.extend([[b.0[0] + 15 * MG / 2, b.0[1], b.1], [a.0[0] + 7 * MG, a.0[1] + 2 * MG, a.1]]);
+        out.push(smooth(&line, 6));
+    }
+    // 奥の集落：道の北の3軒へ
+    if let (Some(road), Some(pads)) = (roads.get(5), pads.get(17..21)) {
+        for (at, lv, _) in pads {
+            let q = road.points.iter().min_by_key(|q| (q[0] - at[0]).pow(2) + (q[1] - at[1]).pow(2)).copied().unwrap_or_default();
+            out.push(vec![[q[0], q[1] - road.half - MG / 2, q[2]], [at[0], at[1] + 6 * MG, *lv]]);
+        }
+    }
+    out
+}
+
 /// 細かい格子（25cm）を作り、道、川、田、宅地をならす。
 fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, Features) {
     let seed = cfg.seed;
@@ -999,6 +1022,8 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
     let roads: Vec<(Line, i64)> = feat.roads.iter().map(|r| (Line::new(&r.points, r.half + 9 * MG), r.half)).collect();
     let track_pts = farm_tracks(&feat.canals, &feat.roads);
     let tracks: Vec<Line> = track_pts.iter().map(|p| Line::new(p, 16 * MG / 5)).collect();
+    let lane_pts = if full { lanes(&feat.roads, &sites) } else { Vec::new() };
+    let lanes: Vec<Line> = lane_pts.iter().map(|p| Line::new(p, 3 * MG)).collect();
 
     let cells = rows(size, size, |x, z| {
         let (x, z) = (x as i64, z as i64);
@@ -1218,6 +1243,22 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                     mown = true;
                 }
             }
+            // 家へ下りる細い道。人が歩いて土が出たところと、短い草の縁
+            for line in &lanes {
+                let Some((d, lv)) = line.near(at).filter(|n| n.0 < 3 * MG) else { continue };
+                if kind == Kind::Gravel || kind == Kind::River {
+                    continue;
+                }
+                h = mix(lv, h, smoothstep(MG * 7 / 10, 3 * MG, d));
+                if d < MG {
+                    let worn = d < MG * 45 / 100 + patch * (MG / 8) / ONE;
+                    kind = if worn { Kind::Dirt } else { Kind::Grass };
+                    soil = soil.clamp(MH / 5, MH / 2);
+                    moist = 60;
+                    bare |= worn;
+                    mown = true;
+                }
+            }
         }
         let soil = soil.clamp(0, 4 * MH);
         (
@@ -1321,6 +1362,8 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
     }
     let size = w.terrain.size as i32;
     let step = 11; // 約2.75m間隔
+    // 岩の斜面の木は、あとでまとめて足す。土の上の木の並びを変えない
+    let mut late = Vec::new();
     for gz in 1..size / step - 1 {
         for gx in 1..size / step - 1 {
             let r = hash3(gx, gz, 0, seed ^ 0x81);
@@ -1332,10 +1375,21 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
             if kind != Kind::Forest && !grass {
                 continue;
             }
-            if w.terrain.soil[i] < 12_000 {
-                continue;
-            }
             let at = [x as i64 * 256, z as i64 * 256];
+            let rocky = w.terrain.soil[i] < 12_000;
+            if rocky {
+                // 土の薄い急な斜面にも、岩の割れ目に根を張って木は茂る。岩肌が残るのは、特に切り立った所だけ
+                let h = |dx: i32, dz: i32| w.terrain.height_clamped(x + dx, z + dz) as i64;
+                let (ex, ez) = (h(4, 0) - h(-4, 0), h(0, 4) - h(0, -4));
+                let face = MH * 17 / 10 + gnoise(at[0], at[1], 34 * MG, seed ^ 0x83) * (MH * 3 / 10) / ONE;
+                if grass || isqrt64(ex * ex + ez * ez) / 2 > face {
+                    continue;
+                }
+                // 水ぎわの岩場と、これから切り開く所はあけておく
+                if polyline(at, &feat.river).0 < feat.river_half + 9 * MG || feat.places.iter().any(|q| polyline(at, &q.line).0 < 11 * MG) {
+                    continue;
+                }
+            }
             if feat.places.iter().filter_map(Place::spur).any(|q| polyline(at, &q).0 < 7 * MG) {
                 continue;
             }
@@ -1346,6 +1400,11 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
                 continue;
             }
             if feat.canals.iter().any(|c| c.near(at, 4 * MG).is_some()) {
+                continue;
+            }
+            // 人が踏む細い道のわき
+            let trodden = |dx: i32, dz: i32| { let i = w.terrain.idx((x + dx).clamp(0, size - 1), (z + dz).clamp(0, size - 1)); w.terrain.kind(i) == Kind::Dirt && crate::soil::compaction_of(w.terrain.meta[i]) >= 200 };
+            if [(-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (3, 3), (-3, 3), (3, -3)].iter().any(|d| trodden(d.0, d.1)) {
                 continue;
             }
             // 工事の範囲は、見通しのために少し間引いてある
@@ -1362,6 +1421,20 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
                 kind: k,
                 scale: 100 + (r >> 24 & 63) as u8,
             };
+            if rocky {
+                let stunted = |lo: i32, hi: i32, k: u8| Site { scale: (lo + (hi - lo) * (r >> 24) as i32 / 255) as u8, ..site(k) };
+                // 根を深く張れないので、土の上より低く、数は多い
+                late.extend(if wood > 0 && roll < 130 {
+                    Some(stunted(78, 128, tree::CEDAR))
+                } else if wood <= 0 && roll < 74 {
+                    Some(stunted(84, 158, tree::BROADLEAF))
+                } else if (130..196).contains(&roll) {
+                    Some(site(tree::BUSH))
+                } else {
+                    None
+                });
+                continue;
+            }
             // 林の縁か。6m 先が林でなければ縁とみなす
             let edge = [(24, 0), (-24, 0), (0, 24), (0, -24)].iter().any(|(dx, dz)| w.terrain.kind(w.terrain.idx((x + dx).clamp(0, size - 1), (z + dz).clamp(0, size - 1))) == Kind::Grass);
             // 広葉樹は枝が横に広がるので、道からは幹を離す
@@ -1395,6 +1468,7 @@ fn plant(w: &World, mut feat: Features, seed: u32) -> Features {
             }
         }
     }
+    feat.trees.extend(late);
     feat
 }
 

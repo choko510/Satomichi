@@ -46,7 +46,7 @@ pub const FOLIAGE: [&str; 28] = [
 ];
 const SIZE: usize = 2048;
 const FOLIAGE_SIZE: usize = 1024;
-const VERSION: u32 = 16;
+const VERSION: u32 = 18;
 
 /// 素材のフォルダ。配布したものは実行ファイルの隣、開発中はその親をたどった先（リポジトリ）にある。
 pub fn find_assets() -> Option<PathBuf> {
