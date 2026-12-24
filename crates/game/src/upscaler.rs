@@ -190,6 +190,8 @@ struct Slot {
     fsr: Option<Fsr>,
     #[cfg(feature = "dlss")]
     dlss: Option<crate::dlss::Dlss>,
+    /// `shrink` 用のバインドグループキャッシュ（出力テクスチャが変わったときだけ作り直す）
+    shrink_bg: Option<(AssetId<Image>, BindGroup)>,
     /// 直前のコマの、世界の番号と目の位置
     last: Option<(u32, Vec3)>,
 }
@@ -377,12 +379,19 @@ fn upscale(
         return;
     }
     let write = target.post_process_write();
-    let group = device.create_bind_group("shrink", &cache.get_bind_group_layout(&shrink.layout), &BindGroupEntries::sequential((&full.texture_view, &shrink.sampler)));
+    let full_id = u.full.id();
+    let group = match &slot.shrink_bg {
+        Some((id, bg)) if *id == full_id => bg,
+        _ => {
+            let bg = device.create_bind_group("shrink", &cache.get_bind_group_layout(&shrink.layout), &BindGroupEntries::sequential((&full.texture_view, &shrink.sampler)));
+            &slot.shrink_bg.insert((full_id, bg)).1
+        }
+    };
     let to = |view| Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations::default() });
     let span = clock.time_span(ctx.command_encoder(), "shrink");
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor { label: Some("shrink"), color_attachments: &[to(write.destination), to(&small.texture_view)], ..default() });
     pass.set_render_pipeline(pipeline);
-    pass.set_bind_group(0, &group, &[]);
+    pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
     drop(pass);
     span.end(ctx.command_encoder());
