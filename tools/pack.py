@@ -8,6 +8,10 @@ from pathlib import Path
 root = Path(__file__).resolve().parent.parent
 os.chdir(root)
 out = root / "dist" / "SATOMICHI"
+zip_ = out.with_suffix(".zip")
+# 試しに遊んだ保存が入っていることがある。そのフォルダは触らず、別の場所で組み立てて、zip だけを新しくする
+if (out / "saves").exists():
+    out = root / "dist" / "new" / "SATOMICHI"
 
 # 開発PCのフォルダ名が実行ファイルに残らないよう、置き換える
 home = Path.home()
@@ -27,7 +31,6 @@ for b in baked:
         sys.exit(f"{b} がありません。先にゲームを1回起動して、素材を作ってください")
 
 if out.exists():
-    # 試しに遊んだ保存が入っていることがある。勝手には消さない
     if (out / "saves").exists():
         sys.exit(f"{out / 'saves'} に保存があります。要るものを移して、フォルダを消してからやり直してください")
     shutil.rmtree(out)
@@ -81,7 +84,7 @@ with open(out / "THIRD_PARTY.txt", "w", encoding="utf-8") as f:
     encoding="utf-8-sig")
 
 files = [p for p in out.rglob("*") if p.is_file()]
-with zipfile.ZipFile(out.with_suffix(".zip"), "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+with zipfile.ZipFile(zip_, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
     for p in files:
         z.write(p, p.relative_to(out.parent))
-print(f"{out.with_suffix('.zip')} {out.with_suffix('.zip').stat().st_size >> 20}MB（展開後 {sum(p.stat().st_size for p in files) >> 20}MB）")
+print(f"{zip_} {zip_.stat().st_size >> 20}MB（展開後 {sum(p.stat().st_size for p in files) >> 20}MB）")
