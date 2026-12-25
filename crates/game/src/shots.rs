@@ -74,11 +74,16 @@ pub fn views(sim: &Sim) -> Vec<View> {
     // 工事の入口：看板、仮囲い、ゲート
     let way: Vec<Vec3> = sim.feat.roads[1].points.iter().map(|p| crate::sim::feature_point(*p)).collect();
     let beside = |k: usize, side: f32, up: f32| way[k] + (way[k + 1] - way[k]).with_y(0.0).normalize().cross(Vec3::Y) * side + Vec3::Y * up;
+    // 工事の道の先。草の土手が川原へ下りる
+    let end = way.len() - 1;
+    let past = |far: f32, up: f32| way[end] + (way[end] - way[end - 1]).with_y(0.0).normalize() * far + Vec3::Y * up;
+    let side = (way[end] - way[end - 1]).with_y(0.0).normalize().cross(Vec3::Y);
     // 集落の側の行き止まり
     let goal = crate::sim::feature_point(sim.feat.places[0].goal);
     let out = (crate::sim::feature_point(sim.feat.roads[2].points[1]) - crate::sim::feature_point(sim.feat.roads[2].points[0])).with_y(0.0).normalize();
     vec![
         v("gate", beside(4, 3.4, 1.7), beside(7, 2.9, 1.3), 13.0, 0.0, 0.2),
+        v("verge", past(13.0, 3.2) + side * 13.0, past(2.0, -1.0) + side * 6.0, 14.0, 0.0, 0.2),
         // 用水路：道の側から、角の柵、暗渠の口
         v("canal", g(376.2, 866.0, 1.9), g(374.2, 800.0, 0.0), 10.0, 0.0, 0.2),
         v("canal_end", g(376.9, 893.0, 1.7), g(376.6, 885.0, -0.4), 14.0, 0.0, 0.2),

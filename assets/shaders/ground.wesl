@@ -385,7 +385,7 @@ fn fine(layer: u32, t: Tri, scale: f32) -> Fine {
     let d = vec2(d0.x * 0.829 + d0.y * 0.559, -d0.x * 0.559 + d0.y * 0.829);
     const LUMA = vec3(0.2126, 0.7152, 0.0722);
     var o: Fine;
-    o.k = clamp(dot(a.rgb, LUMA) / max(dot(m.rgb, LUMA), 1e-3), 0.35, 2.2);
+    o.k = clamp(dot(a.rgb, LUMA) / max(dot(m.rgb, LUMA), 1e-3), 0.4, 1.6);
     o.h = a.a - m.a;
     o.n = select(select(vec3(d.x, d.y, 0.0), vec3(d.x, 0.0, -d.y), ax == 1), vec3(0.0, d.y, d.x), ax == 0);
     return o;
@@ -522,9 +522,9 @@ fn recipe(kind: u32, p: vec3<f32>, st: Strata, loose: f32, up: f32) -> Recipe {
             // 急な斜面には芝が張れない。土と小石が出て、草は株ごとに残る
             let bare = smoothstep(0.86, 0.66, up + (fbm3(p * 1.7) - 0.5) * 0.34);
             if (bare > 0.02) {
-                r.b = Lay(3u, 1.35, 0.8, vec3(0.42, 0.35, 0.27) * mix(0.6, 1.15, fbm3(p * 0.9 + 4.0)));
-                r.k = max(r.k, bare);
-                r.sharp = 0.2;
+                r.b = Lay(3u, 1.35, 1.0, vec3(0.27, 0.215, 0.145) * mix(0.6, 1.15, fbm3(p * 0.9 + 4.0)));
+                r.k = max(r.k, bare * 0.72);
+                r.sharp = 0.35;
             }
         }
         case 2u: {
@@ -575,13 +575,17 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     if (kind <= 1u && t.dist < 36.0) {
         // 芝や下草、落ち葉のひとつひとつ。板の草が生えていない所でも、塗った面に見えないように
         let near = 1.0 - smoothstep(16.0, 36.0, t.dist);
-        let g = vnoise3(t.p * 52.0) * 0.42 + vnoise3(t.p * 21.0) * 0.33 + s.height * 0.35;
-        s.color *= mix(1.0, mix(0.4, 1.6, smoothstep(0.26, 0.8, g)), near);
-        s.normal += (vnoise33(t.p * 34.0) - 0.5) * 1.1 * near;
-        s.ao *= mix(1.0, smoothstep(0.15, 0.6, g), 0.6 * near);
+        // 計算で作ったむらを強く掛けると、粒のそろった白黒の点になって目に刺さる。本物の葉の絵を細かく重ねる
+        // （絵は遠いほど自動でならされるので、画素より細かい点も残らない）
+        let q = fine(select(4u, 5u, kind == 1u), t, select(0.9, 0.75, kind == 1u));
+        s.color *= mix(1.0, pow(q.k, 1.15) * mix(0.8, 1.08, smoothstep(-0.2, 0.15, q.h)), near);
+        s.normal += q.n * 0.55 * near;
+        s.ao *= 1.0 - saturate(-q.h * 1.5) * 0.35 * near;
+        // 枯れ葉と芝の重なりは、つやがない。粒ごとに日を照り返すと、白い点になる
+        s.rough = mix(s.rough, max(s.rough, 0.92), near);
         // 薄い所は、土と枯れ葉がのぞく
-        let thin = smoothstep(0.5, 0.66, fbm3(t.p * 1.3 + 8.0) + (vnoise3(t.p * 13.0) - 0.5) * 0.35);
-        s.color = mix(s.color, vec3(0.085, 0.06, 0.036) * mix(0.45, 1.5, g), thin * 0.75 * near);
+        let thin = smoothstep(0.5, 0.7, fbm3(t.p * 1.3 + 8.0) + (s.height + q.h - 0.5) * -0.22);
+        s.color = mix(s.color, vec3(0.085, 0.066, 0.042) * clamp(q.k, 0.6, 1.35), thin * 0.6 * near);
     }
     if (kind == 9u) {
         s.normal *= 1.7;
@@ -616,8 +620,8 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
         if (near > 0.0) { grit = vnoise2(t.p.xz * 95.0) * 0.6 + vnoise2(t.p.xz * 210.0) * 0.4; }
         s.color *= mix(1.0, 0.42 + grit * 1.16, near);
         // 骨材の集まり方のむら。少し離れても、のっぺりした灰色にならない
-        let patch_ = vnoise2(t.p.xz * 11.0) * 0.5 + vnoise2(t.p.xz * 29.0) * 0.5 * (1.0 - smoothstep(18.0, 40.0, t.dist));
-        s.color *= mix(0.72, 1.16, smoothstep(0.2, 0.75, patch_));
+        let patch_ = vnoise2(t.p.xz * 11.0) * 0.5 + mix(0.5, vnoise2(t.p.xz * 29.0), 1.0 - smoothstep(0.008, 0.018, max(length(t.dx), length(t.dy)))) * 0.5;
+        s.color *= mix(0.8, 1.12, smoothstep(0.2, 0.75, patch_));
         s.ao *= mix(1.0, smoothstep(0.1, 0.5, grit) * 0.4 + 0.6, near);
         s.rough = clamp(0.95 - grit * 0.25 * near, 0.6, 1.0);
     }
@@ -646,7 +650,7 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
         let close = 1.0 - smoothstep(18.0, 48.0, t.dist);
         if (close > 0.0) {
             let q = fine(3u, t, 0.52);
-            s.color *= mix(1.0, pow(q.k, 2.1) * mix(0.58, 1.2, smoothstep(-0.16, 0.1, q.h)), close);
+            s.color *= mix(1.0, pow(q.k, 1.5) * mix(0.7, 1.12, smoothstep(-0.16, 0.1, q.h)), close);
             s.normal += q.n * 0.8 * close;
         }
         // 粒の間は、泥がたまって暗い

@@ -38,7 +38,8 @@ fn grade(quality: u8) -> Grade {
     use ScreenSpaceAmbientOcclusionQualityLevel::*;
     match quality {
         0 => Grade { pixels: 1440.0 * 810.0, scale: 0.75, over: 1.0, fog: 16, shadow: 1536, ao: Low },
-        1 => Grade { pixels: 1920.0 * 1080.0, scale: 0.75, over: 1.0, fog: 16, shadow: 2048, ao: Medium },
+        // 1440p の画面では 1920×1080、4K の画面では 2200×1238。4K で縦横半分より小さく描くと、どの拡大でもぼやける
+        1 => Grade { pixels: 2200.0 * 1238.0, scale: 0.75, over: 1.0, fog: 16, shadow: 2048, ao: Medium },
         // 1440p の画面ではそのままの細かさ、4K の画面では6割あまりで描いて引き伸ばす。4K の全画素を塗ると、この環境では30fps前後に落ちる
         _ => Grade { pixels: 2560.0 * 1440.0, scale: 1.0, over: 0.88, fog: 20, shadow: 2048, ao: Medium },
     }
@@ -75,8 +76,12 @@ impl Material2d for Present {
     }
 }
 
+// 小さく描いて引き伸ばすと、そのままでは甘い。DLSS の絵と、隣どうしの画素の差が同じくらいになる強さにする。
+// これ以上強くすると、輪郭がぎらついて目に刺さる
 /// FSR の絵を締める強さ（0〜1）
-const SHARP: f32 = 0.2;
+const SHARP: f32 = 0.5;
+/// 標準の拡大（TAA と upscale.wesl）の絵を締める強さ（0〜1）
+const SHARP_PLAIN: f32 = 0.9;
 
 #[derive(Component)]
 struct Canvas;
@@ -114,7 +119,9 @@ fn fit(
 ) {
     let Some(mut w) = windows.iter_mut().next() else { return };
     // 表示倍率が 100% でない画面でも、撮影と計測はいつも同じ大きさにする
-    let want = UVec2::new(2560, 1440);
+    // 調べもの用：`SHOT_SIZE=3840x2160` で撮る大きさ、`SHOT_SCALE=1.0` で描く画素の割合を変えられる
+    let env = |k: &str| std::env::var(k).ok().filter(|_| args.auto());
+    let want = env("SHOT_SIZE").and_then(|v| v.split_once('x').and_then(|(a, b)| Some(UVec2::new(a.parse().ok()?, b.parse().ok()?)))).unwrap_or(UVec2::new(2560, 1440));
     if args.auto() && args.bench.is_none() && w.physical_size() != want {
         w.resolution.set_physical_resolution(want.x, want.y);
         return;
@@ -145,6 +152,7 @@ fn fit(
         Way::Dlss => (s * 8.0 / 9.0).max(0.5),
         Way::Plain => s,
     };
+    let s = env("SHOT_SCALE").and_then(|v| v.parse().ok()).unwrap_or(s);
     let size = (full.as_vec2() * s).round().as_uvec2().max(UVec2::splat(16));
     // 表示倍率だけが変わっても、絵を貼る板の大きさは変わる
     let model = args.model.unwrap_or(set.model);
@@ -178,7 +186,7 @@ fn fit(
     for e in &screen_cams {
         // FSR は present.wesl で締め、DLSS は自分で締めるため、使わないときは CAS コンポーネントを外して余計なポストパスを省く
         if use_cas {
-            commands.entity(e).insert(ContrastAdaptiveSharpening { enabled: true, sharpening_strength: 0.45, ..default() });
+            commands.entity(e).insert(ContrastAdaptiveSharpening { enabled: true, sharpening_strength: SHARP_PLAIN, ..default() });
         } else {
             commands.entity(e).remove::<ContrastAdaptiveSharpening>();
         }
