@@ -67,7 +67,9 @@ pub struct Settings {
     pub fullscreen: bool,
     pub hints: bool,
     pub quality: u8,
-    /// 拡大のしかた（upscaler::Way の番号）
+    /// 拡大のしかた（upscaler::Way の番号）。初めて遊ぶ人は DLSS にしておき、使えない環境では `Way::usable` が FSR、標準の順に替える。
+    /// この項目がない古い設定ファイルは、これまでどおり標準
+    #[serde(default)]
     pub way: u8,
     /// DLSS のモデル（upscaler::MODELS の番号）
     pub model: u8,
@@ -76,7 +78,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1, way: 0, model: 2, fast: false }
+        Self { volume: 0.7, sensitivity: 1.0, fov: 66.0, collapse: CollapseMode::Standard, fullscreen: true, hints: true, quality: 1, way: Way::Dlss as u8, model: 2, fast: false }
     }
 }
 impl Settings {
@@ -1218,6 +1220,20 @@ pub fn first_page(args: &Args) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 初めて遊ぶ人は、使える中でいちばんきれいな拡大になる。すでにある設定は変えない
+    #[test]
+    fn first_run_picks_the_best_upscaler() {
+        assert!(Way::of(Settings::default().tidy().way) == Way::Dlss);
+        // テストでは DLSS を開かないので、FSR に替わる
+        assert!(Way::of(Settings::default().way).usable() == Way::Fsr);
+        for k in 0..3 {
+            let s: Settings = ron::from_str(&format!("(quality:2,way:{k})")).unwrap();
+            assert_eq!((s.tidy().way, k), (k, k));
+        }
+        let old: Settings = ron::from_str("(quality:2)").unwrap();
+        assert!(Way::of(old.way) == Way::Plain);
+    }
 
     #[test]
     fn labels_do_not_overlap() {
