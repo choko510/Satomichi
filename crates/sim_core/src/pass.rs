@@ -175,6 +175,11 @@ pub fn shape(x: i64, z: i64, h: i64, b: i64, seed: u32) -> i64 {
     let k = 6 * MH;
     let up = -blend_min(-h, -fan, k);
     h = mix(h, up, smoothstep(82 * MG, 100 * MG, r));
+    // 最初の折り返しにかかる岩の尾根は低くする。道を広げるときに、高い岩を抱え込まない
+    let d = isqrt64((x - 465 * MG).pow(2) + (z - 627 * MG).pow(2));
+    if d < 32 * MG {
+        h = mix(blend_min(h, fan + 2 * MH, k), h, smoothstep(15 * MG, 32 * MG, d));
+    }
     // 沢と鞍部
     let mut line = [[0; 3]; DRAWS.len()];
     for (l, d) in line.iter_mut().zip(DRAWS) {

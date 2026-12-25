@@ -8,7 +8,7 @@ use crate::sim::{Sim, from_g};
 use bevy::prelude::*;
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
-use sim_core::EditKind;
+use sim_core::{EditKind, worldgen::SiteKind};
 
 pub struct SitePlugin;
 impl Plugin for SitePlugin {
@@ -212,6 +212,14 @@ pub fn trail(mut belt: ResMut<Belt>, machines: Res<Machines>, mut sim: ResMut<Si
         belt.path = h.path;
     }
     let out = placed.outlet_now();
+    // つづら折りでは、起点から掘削機まで、道に沿って伸ばす
+    if mission.kind == SiteKind::Bends && belt.home.is_none() && placed.outlet == 0 && let Some((s, lat)) = crate::finish::project(&mission.cliff.plan, m.pose.pos) && lat.abs() < 6.0 && s > 1.0 {
+        if digging {
+            let n = ((s - 3.0).max(0.0) / PITCH) as usize;
+            belt.path = (0..=n).filter_map(|k| crate::finish::at(&mission.cliff.plan, k as f32 * PITCH)).map(|q| q.p).collect();
+        }
+        return;
+    }
     // 崖では、掘削機のすぐ後ろから谷側へ落とす短いベルトだけ
     let cliff = mission.kind.cliff() && open(m.pose.pos) && belt.home.is_none();
     if cliff && mission.cliff.plan.iter().any(|q| q.p.distance(m.pose.pos) < 6.0) {
@@ -322,7 +330,7 @@ fn belt(
 ) {
     let belt = &mut *belt;
     // 舗装が始まれば、残りの土を流し終えたところで片付ける
-    let gone = mission.did(Stage::Shape) && sim.world.conveyor.queue == 0 && belt.home.is_none();
+    let gone = mission.did(if mission.kind == SiteKind::Bends { Stage::Cut } else { Stage::Shape }) && sim.world.conveyor.queue == 0 && belt.home.is_none();
     let outlet = sim.world.conveyor.outlet.filter(|_| !gone);
     let run = if sim.world.conveyor.queue > 0 || sim.world.conveyor.flowing > 0 { 1.0 } else { 0.0 };
     belt.lift += (run - belt.lift) * (time.delta_secs() * 3.0).min(1.0);

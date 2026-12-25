@@ -124,6 +124,12 @@ pub struct Job {
     pub cliff: Cliff,
     #[serde(default)]
     pub old: crate::old::Old,
+    /// 写真を撮ったか（着工前、開通後）
+    #[serde(default)]
+    pub photo: [bool; 2],
+    /// 着工前の写真を撮った時刻。開通後も同じ光で撮る
+    #[serde(default)]
+    pub light: Option<f32>,
     /// 今のおすすめの作業。ほかの作業も、できる所から進めてよい
     pub stage: Stage,
     pub done: BTreeSet<Stage>,
@@ -207,7 +213,10 @@ impl Job {
         let whole = if f.whole { 1.0 } else { 0.5 };
         let near = |v: f32| (v / crate::finish::ENOUGH).min(0.99);
         match s {
-            Stage::Cut => (c.cut / CUT_ENOUGH).min(0.99),
+            Stage::Cut => {
+                let from = c.from.unwrap_or(0.0).min(0.9);
+                ((c.cut - from) / (cut_enough(self.kind) - from)).clamp(0.0, 0.99)
+            }
             Stage::Scale if !c.rocks.is_empty() => c.rocks.iter().filter(|r| r.fell).count() as f32 / c.rocks.len() as f32,
             Stage::Peel => self.old.peeled().min(0.99),
             Stage::Through if self.kind == SiteKind::Old => near(self.old.wide),
@@ -246,6 +255,10 @@ impl Job {
 
 /// 切り開いたとみなす割合
 const CUT_ENOUGH: f32 = 0.97;
+/// つづら折りの土は切った後に少し崩れるので、少し甘くする
+fn cut_enough(k: SiteKind) -> f32 {
+    if k == SiteKind::Bends { 0.93 } else { CUT_ENOUGH }
+}
 
 /// すべての場所の依頼。`now` は、今いる場所の番号で、その依頼の中身は直接読み書きできる。
 #[derive(Resource, Clone, Serialize, Deserialize)]
@@ -514,13 +527,21 @@ pub fn cavity(w: &World, line: &[crate::works::Sta]) -> (usize, Vec<Vec3>) {
     best
 }
 
+/// 舗装されていない所か。`renew` なら、敷き直していない昔の舗装も含める。
+pub fn unpaved(sim: &Sim, p: Vec3, renew: bool) -> bool {
+    let t = &sim.world.terrain;
+    let (x, z) = ((p.x * 4.0) as i32, (p.z * 4.0) as i32);
+    if !t.inside(x, z) {
+        return false;
+    }
+    let i = t.idx(x, z);
+    t.kind(i) != sim_core::Kind::Asphalt || renew && sim_core::soil::compaction_of(t.meta[i]) == sim_core::world::ANCIENT_ROAD
+}
+
 /// 舗装が終点に着いたら、元の道の舗装に届くまで、残った砂利をすりつける。終点の手前 2m で「着いた」とみなすため、そこだけ残る。
 pub fn join(sim: &mut Sim, plan: &[crate::works::Sta]) {
     let Some(end) = plan.last().map(|q| q.s) else { return };
-    let bare = |s: &f32| {
-        let t = &sim.world.terrain;
-        crate::finish::at(plan, *s).map(|q| ((q.p.x * 4.0) as i32, (q.p.z * 4.0) as i32)).is_some_and(|(x, z)| t.inside(x, z) && t.kind(t.idx(x, z)) != sim_core::Kind::Asphalt)
-    };
+    let bare = |s: &f32| crate::finish::at(plan, *s).is_some_and(|q| unpaved(sim, q.p, *s <= end));
     // 終点の前後で、舗装されていない区間。両側の舗装に少し重ねる
     let gap: Vec<f32> = (-16..32).map(|k| end + k as f32 / 4.0).filter(bare).collect();
     let (Some(a), Some(b)) = (gap.first().map(|s| s - 0.75), gap.last().map(|s| s + 0.75)) else { return };
@@ -625,7 +646,7 @@ fn progress(mut sim: ResMut<Sim>, mut m: ResMut<Mission>, mut say: MessageWriter
     if !m.did(Stage::Bus) && m.stage != Stage::Bus {
         m.ticks += 1;
     }
-    if m.kind.cliff() && !m.did(Stage::Cut) && m.cliff.cut >= CUT_ENOUGH {
+    if m.kind.cliff() && !m.did(Stage::Cut) && m.cliff.cut >= cut_enough(m.kind) {
         m.finish(Stage::Cut, &mut say);
     }
     // 穴が外へ抜けたら、すぐに調べる

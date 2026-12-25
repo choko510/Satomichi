@@ -827,7 +827,7 @@ mod tests {
     use super::*;
 
     fn road(n: usize, cover: std::ops::Range<usize>) -> Vec<Sta> {
-        (0..n).map(|i| Sta { p: Vec3::new(i as f32, 0.0, (i as f32 * 0.05).sin()), d: Vec3::X, half: 2.75, s: i as f32, covered: cover.contains(&i) }).collect()
+        (0..n).map(|i| Sta { p: Vec3::new(i as f32, 0.0, (i as f32 * 0.05).sin()), d: Vec3::X, half: 2.75, s: i as f32, side: 1.0, covered: cover.contains(&i) }).collect()
     }
 
     #[test]

@@ -235,7 +235,7 @@ impl LineMap {
         let n = [r[2] + 1 - r[0], r[3] + 1 - r[1]];
         let mut m = Self { lo: [r[0], r[1]], n, data: vec![[0.0; 4]; n[0] * n[1]] };
         for (i, r) in sim.feat.roads.iter().enumerate() {
-            let paint = if r.old { Paint::Old } else { [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None, Paint::Edge, Paint::None, Paint::None, Paint::Edge, Paint::None, Paint::None, Paint::Edge][i.min(10)] };
+            let paint = if r.old { Paint::Old } else { [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None, Paint::Edge, Paint::None, Paint::None, Paint::None, Paint::None, Paint::None, Paint::None][i.min(10)] };
             let half = r.half as f32 / 1024.0;
             let mut s = 0.0;
             let pts: Vec<Vec3> = r.points.iter().map(|p| feature_point(*p)).collect();
@@ -266,10 +266,13 @@ impl LineMap {
                 if t < -0.6 || t > l + 0.6 {
                     continue;
                 }
-                let lat = -d.y * q.x + d.x * q.y;
+                // 区間の線までの、ほんとうの距離で測る。延長線で測ると、急な曲がりで線が波打つ
+                let on = t.clamp(0.0, l);
+                let lat = q.distance(d * on).copysign(-d.y * q.x + d.x * q.y);
                 if lat.abs() > r {
                     continue;
                 }
+                let t = on;
                 let c = &mut self.data[z * self.n[0] + x];
                 let old = (c[2] / 16.0).floor();
                 let new = [lat, s + t, edge + paint as u32 as f32 * 16.0, wear * 0.98 + done(s + t, lat) as f32];

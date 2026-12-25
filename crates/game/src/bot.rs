@@ -61,6 +61,10 @@ enum Step {
     See([f32; 3], [f32; 3]),
     /// 浮いた石を全部落とす
     Poke,
+    /// 工事の前か後の写真が撮れるのを待つ
+    Photo(bool),
+    /// 古い石積みを、手持ちの削岩機ではがす
+    Peel,
     /// 法面を守る。前の7割は網、残りは吹き付け
     Guard,
     Press,
@@ -152,7 +156,11 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
     let what = args.bot.as_deref().unwrap_or("all");
     // 奥の道は木が深いので、道の上から見る
     let views = |n: [&'static str; 4]| {
-        let list = if what.contains("deep") || what == "cut2" || what == "last" {
+        let list = if what.starts_with("old") {
+            [([40.0, -1.2, 2.3], [70.0, 0.0, 2.6]), ([92.0, 0.6, 2.0], [110.0, 0.0, 2.2]), ([138.0, 0.0, 2.0], [122.0, 0.0, 2.2]), ([212.0, 1.0, 2.6], [186.0, 0.0, 2.8])]
+        } else if what.starts_with("bends") {
+            [([6.0, -1.0, 2.2], [30.0, 1.0, 2.6]), ([64.0, 1.0, 2.4], [92.0, 0.0, 1.6]), ([150.0, 0.0, 2.4], [178.0, 0.0, 2.0]), ([300.0, 0.0, 2.4], [330.0, 0.0, 2.0])]
+        } else if what.contains("deep") || what == "cut2" || what == "last" {
             [([22.0, -1.5, 2.2], [40.0, 1.5, 3.0]), ([50.0, -1.0, 2.2], [66.0, 0.5, 3.0]), ([92.0, 0.0, 1.8], [110.0, 0.0, 2.2]), ([160.0, -1.5, 2.6], [142.0, 1.0, 2.8])]
         } else {
             [([48.0, -27.0, 7.0], [78.0, 4.0, 4.0]), ([58.0, -1.5, 2.2], [92.0, 2.5, 4.0]), ([8.0, -10.0, 9.0], [34.0, 5.0, 5.0]), ([128.0, -12.0, 9.0], [150.0, 5.0, 4.0])]
@@ -251,6 +259,47 @@ fn begin(mut commands: Commands, args: Res<Args>, mut sim: ResMut<Sim>, mut time
             s.extend([Coat, Form, Shot("lined"), Lamps, Save]);
         }
         s.extend([Board(Kind::Roller), Press, Shot("rolled"), Park, Posts, Shot("rail"), Save, Line, Shot("line"), Save, Ride, Shot("done"), Save]);
+        s.extend(views(["done_a", "done_b", "done_c", "done_d"]));
+        s.extend([Board(Kind::Truck), Cruise, Shot("truck")]);
+    } else if what == "old" || what == "bends" {
+        // 古い峠の隧道と、つづら折り
+        let k = if what == "old" { 3 } else { 4 };
+        s = vec![Wait(2.0), Goto(k), Photo(false), Wait(3.0), Shot("yard")];
+        s.extend(views(["now_a", "now_b", "now_c", "now_d"]));
+        s.extend([Board(Kind::Digger), Outside(true), Bench, Shot("cut"), Park, Save]);
+        if k == 3 {
+            s.extend([Peel, Shot("peeled"), Save, Board(Kind::Digger), Outside(true), Bench, Shot("wide"), Park, Save]);
+        }
+        s.extend(views(["cut_a", "cut_b", "cut_c", "cut_d"]));
+        s.extend([Board(Kind::Dozer), Level, Shot("level"), Park, Board(Kind::Paver), Lay, Shot("paved"), Park, Save, Keep, Poke, Board(Kind::Lift), Outside(true), Guard, Shot("slope"), Park, Save]);
+        if k == 3 {
+            s.extend([Coat, Form, Shot("lined"), Lamps, Save]);
+        }
+        s.extend([Board(Kind::Roller), Press, Shot("rolled"), Park, Posts, Shot("rail"), Save, Line, Shot("line"), Save, Ride, Shot("done"), Photo(true), Wait(12.0), Shot("pair"), Save]);
+        s.extend(views(["done_a", "done_b", "done_c", "done_d"]));
+        s.extend([Board(Kind::Truck), Cruise, Shot("truck")]);
+    } else if what == "old0" {
+        // 石積みをはがした保存から、切り広げだけ
+        s = vec![Load, Wait(1.0), Board(Kind::Digger), Outside(true), Bench, Shot("wide"), Park, Save];
+        s.extend(views(["cut_a", "cut_b", "cut_c", "cut_d"]));
+    } else if what == "probe" {
+        s = vec![Load, Wait(1.0), Board(Kind::Dozer), Level];
+    } else if what == "old3" || what == "bends3" {
+        // 白線まで終えた保存から、支柱と開通だけ
+        s = vec![Load, Wait(1.0), Posts, Shot("rail"), Save, Ride, Shot("done"), Photo(true), Wait(12.0), Shot("pair"), Save];
+        s.extend(views(["done_a", "done_b", "done_c", "done_d"]));
+        s.extend([Board(Kind::Truck), Cruise, Shot("truck")]);
+    } else if what == "old1" || what == "bends1" {
+        // 切り終えた保存から、舗装まで
+        s = vec![Load, Wait(1.0), Board(Kind::Dozer), Level, Shot("level"), Park, Board(Kind::Paver), Lay, Shot("paved"), Park, Save, Keep];
+        s.extend(views(["cut_a", "cut_b", "cut_c", "cut_d"]));
+    } else if what == "old2" || what == "bends2" {
+        // 舗装まで終えた保存から、開通まで
+        s = vec![Kept, Load, Wait(1.0), Poke, Board(Kind::Lift), Outside(true), Guard, Shot("slope"), Park, Save];
+        if what == "old2" {
+            s.extend([Coat, Form, Shot("lined"), Lamps, Save]);
+        }
+        s.extend([Board(Kind::Roller), Press, Shot("rolled"), Park, Posts, Shot("rail"), Save, Line, Shot("line"), Save, Ride, Shot("done"), Photo(true), Wait(12.0), Shot("pair"), Save]);
         s.extend(views(["done_a", "done_b", "done_c", "done_d"]));
         s.extend([Board(Kind::Truck), Cruise, Shot("truck")]);
     } else if what == "cut1" || what == "cut2" {
@@ -391,7 +440,8 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         let plan = &all.mission.cliff.plan;
         let p = |v: &[f32; 3]| {
             let q = crate::finish::at(plan, v[0]).map_or(Vec3::ZERO, |q| q.p + q.right() * v[1] + Vec3::Y * v[2]);
-            q.with_y(q.y.max(all.sim.surface(q.x, q.z) + 1.6))
+            // 坑内では、天井の上の地面へ出ない
+            if all.sim.world.solid(crate::sim::to_g(q)) || all.sim.surface(q.x, q.z) < q.y + 2.0 { q.with_y(q.y.max(all.sim.surface(q.x, q.z) + 1.6)) } else { q }
         };
         local.fly = Some(crate::player::Fly::toward(p(a), p(b)));
         bot.steps.pop_front();
@@ -451,6 +501,7 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
     let fill_y = |q: Vec3| road_y(q) + ((q - start).dot(line) / 22.0).clamp(0.0, 1.0) * (1.0 - ((q - start).dot(line) / 100.0).clamp(0.0, 1.0)) * 1.4;
     match step {
         Step::Wait(s) => next = bot.t > s,
+        Step::Photo(after) => next = m.photo[usize::from(after)] && local.fly.is_none() || bot.t > 200.0,
         Step::Hold(s) => {
             p.input.primary = true;
             next = bot.t > s;
@@ -726,8 +777,15 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             p.input.wheel = ((want - mc.grade) / 0.005).clamp(-3.0, 3.0);
             let far = d.with_y(0.0).length() > 9.0 || lat.abs() > 5.0;
             p.input.primary = !far && turn.abs() < 0.9 && s > -1.0;
-            p.yaw = (bot.t / 2.6 * std::f32::consts::TAU).sin() * 0.44;
-            p.pitch = [0.30, 0.02, -0.12][(bot.t / 2.6) as usize % 3];
+            let sweep = (bot.t / 2.6 * std::f32::consts::TAU).sin();
+            p.yaw = if m.kind == sim_core::worldgen::SiteKind::Old && m.did(Stage::Peel) {
+                // 外からの視点は車体の横にあるので、腕の向きを見ながら左右へ同じだけ振る
+                (p.yaw + (sweep * 0.55 - mc.j.a[0]) * 0.12).clamp(-1.1, 1.1)
+            } else {
+                sweep * 0.44
+            };
+            // 登りでは、その分だけ上を向く。下を向いたままだと床を深く掘ってしまう
+            p.pitch = [0.30, 0.02, -0.12][(bot.t / 2.6) as usize % 3] + ((a.p.y - q.p.y) / 6.0).max(0.0) * 1.4;
             // もろい岩の所では、天井を吹き付けで支えてから進む
             let f = mc.forward();
             let roof = sim.surface(mc.pose.pos.x + f.x * 3.0, mc.pose.pos.z + f.z * 3.0) > y + 6.0;
@@ -745,6 +803,16 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 return;
             }
             p.input.go.y = if turn.abs() > 0.7 { 0.0 } else { 1.0 };
+            // もう穴が開いているので、広げ終わるまで前へ出ない
+            if m.kind == sim_core::worldgen::SiteKind::Old && m.did(Stage::Peel) && plan.iter().any(|q| q.covered && (s + 3.6..s + 4.7).contains(&q.s) && crate::old::shut(sim, q) != [false; 5]) && bot.stuck < 12.0 {
+                p.input.go.y = 0.0;
+                if sim.world.tick.is_multiple_of(120) {
+                    let c = mc.cutter();
+                    let v = crate::finish::project(plan, c).unwrap_or_default();
+                    let left: Vec<String> = plan.iter().filter(|q| q.covered && (s + 3.6..s + 4.7).contains(&q.s)).map(|q| format!("{:.1}{:?}", q.s, crate::old::shut(sim, q).map(u8::from))).collect();
+                    info!("残り 車{s:.1} 刃{:.1},{:.1},{:.1} {left:?}", v.0, v.1, c.y - q.p.y);
+                }
+            }
             if s > bot.best + 0.5 {
                 (bot.best, bot.stuck) = (s, 0.0);
             }
@@ -757,9 +825,12 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 let _ = std::fs::create_dir_all("shots/work");
                 commands.spawn(Screenshot::primary_window()).observe(save_to_disk("shots/work/bot_bench.png"));
             }
-            next = s > len - 1.0 || bot.stuck > 50.0;
+            let first = m.kind == sim_core::worldgen::SiteKind::Old && !m.did(Stage::Peel);
+            next = if first { m.did(Stage::Cut) } else { s > len - 1.0 } || bot.stuck > 50.0;
             if next {
-                info!("切り開き {:.0}秒 {s:.0}m 切れた{:.0}% できた{} {}", bot.t, m.cliff.cut * 100.0, m.did(Stage::Cut), if bot.stuck > 50.0 { mc.why(sim) } else { String::new() });
+                let left: Vec<String> = plan.iter().filter(|q| !q.covered).filter_map(|q| { let h = [0.4, 2.0, 3.0].map(|k| { let v = q.p + q.up() * k; ((sim.surface(v.x, v.z) - q.p.y) * 10.0).round() / 10.0 }); h.iter().any(|h| *h >= 0.75).then(|| format!("{:.0}{h:?}", q.s)) }).collect();
+                info!("切れていない {left:?}");
+                info!("切り開き {:.0}秒 {s:.0}m 切れた{:.0}% 広げた{:.0}% 残り{:?} 土{:?} できた{} {}", bot.t, m.cliff.cut * 100.0, m.old.wide * 100.0, m.old.short, (m.old.dump, m.cliff.dump, sim.world.ledger.loosened / 1_600_000), m.did(Stage::Cut), if bot.stuck > 50.0 { mc.why(sim) } else { String::new() });
             }
         }
         Step::Level | Step::Lay | Step::Press | Step::Cruise => {
@@ -821,6 +892,20 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 Step::Press => m.did(Stage::Roll) || bot.k >= 9,
                 _ => bot.k >= 1,
             } || bot.t > 700.0;
+            if next || matches!(step, Step::Level) && (bot.t % 60.0) < dt {
+                // 床のでこぼこ。左、真ん中、右の、計画からの高さと、ほぐれた土の厚さ
+                let rows: Vec<String> = road
+                    .iter()
+                    .map(|q| (q.s, [-1.25, 0.0, 1.25].map(|x| sim.ground(q.p + q.right() * x + Vec3::Y * 1.2) - q.p.y), sim.world.terrain.soil[sim.world.terrain.idx((q.p.x * 4.0) as i32, (q.p.z * 4.0) as i32)] as f32 / 1e5))
+                    .filter(|r| r.1.iter().any(|h| *h > 0.12))
+                    .map(|r| format!("{:.0}:{:+.1}/{:+.1}/{:+.1}土{:.1}", r.0, r.1[0], r.1[1], r.1[2], r.2))
+                    .collect();
+                info!("床の盛り上がり {} {}", bot.k, rows.join(" "));
+                if let Some((g, _)) = m.gap(if matches!(step, Step::Level) { Stage::Shape } else { Stage::Pave }).and_then(|g| crate::finish::project(road, g)) {
+                    let rows: Vec<String> = (-3..=5).filter_map(|k| crate::finish::at(road, g + k as f32)).map(|q| format!("{:.0}:{}", q.s, [-2.0, -1.25, 0.0, 1.25, 2.0].map(|x| { let v = q.p + q.right() * x; let y = sim.ground(v + Vec3::Y * 1.2); let up = (4..30).map(|k| k as f32 * 0.2).find(|h| sim.world.solid(crate::sim::to_g(v.with_y(y + h)))).unwrap_or(9.9); format!("{:+.2}^{up:.1}", y - q.p.y) }).join("/"))).collect();
+                    info!("途切れの床 {}", rows.join(" "));
+                }
+            }
             if next {
                 info!("{step:?} 終わり {:.0}秒 {} 形{} 舗装{} 転圧{:.0}%", bot.t, bot.k, m.did(Stage::Shape), m.did(Stage::Pave), m.cliff.rolled_part(&m.fin) * 100.0);
             }
@@ -831,7 +916,11 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             if let Some(r) = c.rocks.iter().filter(|r| !r.fell).min_by(|a, b| a.at.distance_squared(p.pos).total_cmp(&b.at.distance_squared(p.pos))) {
                 let foot = crate::finish::project(&c.plan, r.at).and_then(|(s, _)| crate::finish::at(&c.plan, s)).map_or(r.at, |q| q.p);
                 if p.pos.with_y(0.0).distance(foot.with_y(0.0)) > 1.6 {
-                    look_at(p, 0.0, foot + Vec3::Y * 1.6);
+                    // 坑道は曲がっているので、道に沿って歩く
+                    let s = |v: Vec3| crate::finish::project(&c.plan, v).map_or(0.0, |v| v.0);
+                    let (a, b) = (s(p.pos), s(foot));
+                    let to = if (b - a).abs() > 5.0 { crate::finish::at(&c.plan, a + (b - a).signum() * 4.0).map_or(foot, |q| q.p) } else { foot };
+                    look_at(p, 0.0, to + Vec3::Y * 1.6);
                     p.input.go.y = 1.0;
                     p.input.run = true;
                 } else {
@@ -845,7 +934,37 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
             }
             next = m.did(Stage::Scale) || bot.t > 180.0;
             if next {
-                info!("浮石 {:.0}秒 {}/{} できた{}", bot.t, c.rocks.iter().filter(|r| r.fell).count(), c.rocks.len(), m.did(Stage::Scale));
+                info!("浮石 {:.0}秒 足{:.0} 残り{:?} {}/{} できた{}", bot.t, p.pos, c.rocks.iter().filter(|r| !r.fell).map(|r| r.at.round()).collect::<Vec<_>>(), c.rocks.iter().filter(|r| r.fell).count(), c.rocks.len(), m.did(Stage::Scale));
+            }
+        }
+        Step::Peel => {
+            p.tool = Tool::Drill;
+            let o = &m.old;
+            let plan = &m.cliff.plan;
+            // 坑内は道の真ん中を歩く
+            let line = |v: Vec3| (0..o.line.len()).min_by(|a, b| o.line[*a].distance_squared(v).total_cmp(&o.line[*b].distance_squared(v))).unwrap_or(0);
+            let here = line(p.pos);
+            let far = p.pos.distance(o.line[here]) > 6.0;
+            if let Some(s) = o.stones.iter().filter(|s| !o.fell.contains(&s.group) && s.group % 100 % 3 < 2 && (0.9..1.9).contains(&(s.at.translation.y - o.line[line(s.at.translation)].y))).min_by(|a, b| a.at.translation.distance_squared(p.pos).total_cmp(&b.at.translation.distance_squared(p.pos))) {
+                let to = line(s.at.translation);
+                let ahead = to as i32 - here as i32;
+                if far || ahead.abs() > 2 {
+                    let q = if far { plan[(0..plan.len()).min_by(|a, b| plan[*a].p.distance_squared(p.pos).total_cmp(&plan[*b].p.distance_squared(p.pos))).unwrap_or(0).max(3)].p.lerp(o.line[here], 0.5) } else { o.line[(here as i32 + ahead.signum() * 3) as usize] };
+                    look_at(p, 0.0, q + Vec3::Y * 1.6);
+                    p.input.go.y = 1.0;
+                    p.input.run = ahead.abs() > 8;
+                } else {
+                    look_at(p, 0.0, s.at.translation);
+                    p.input.primary = true;
+                    if bot.k == 0 && o.fell.len() > 3 && !o.poke.is_empty() {
+                        bot.k = 1;
+                        commands.spawn(Screenshot::primary_window()).observe(save_to_disk("shots/work/bot_peel.png"));
+                    }
+                }
+            }
+            next = m.did(Stage::Peel) || bot.t > 200.0;
+            if next || sim.world.tick.is_multiple_of(900) {
+                info!("石積み {:.0}秒 {}/{} 足元{here}m できた{}", bot.t, o.fell.len(), o.groups.len(), m.did(Stage::Peel));
             }
         }
         Step::Guard => {
@@ -868,7 +987,9 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 let far = ahead.abs() > 12.0;
                 p.input.wheel = if far { -1.0 } else { 1.0 };
                 let low = mc.j.a[1] < 0.0;
-                if ahead.abs() > 1.3 && (low || !far) {
+                // かごが岩の上に乗って下がらないときは、上げたまま少し動く
+                bot.stuck = if far && !low { bot.stuck + dt } else { 0.0 };
+                if ahead.abs() > 1.3 && (low || !far || bot.stuck > 6.0) {
                     p.input.go = Vec2::new((-turn * 2.5).clamp(-1.0, 1.0), if turn.abs() > 0.6 { 0.0 } else { ahead.signum() });
                 }
                 let spray = k * 10 >= n * 7;
@@ -883,7 +1004,8 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                 }
             }
             if sim.world.tick.is_multiple_of(900) {
-                info!("法面 {:.0}秒 {s:.0}m {:.0}% 列{n}", bot.t, c.slope_part() * 100.0);
+                let what = todo.map(|(k, q)| format!("{k}番 {:.0}m {:?} 網{:.1} 杭{} 塗{:b}/{}", crate::finish::project(&c.plan, q.pts[0]).map_or(0.0, |v| v.0), q.pts, q.net, q.pins, q.sprayed, q.rows()));
+                info!("法面 {:.0}秒 {s:.0}m {:.0}% 列{n} {what:?} {}", bot.t, c.slope_part() * 100.0, machines.0[i].why(sim));
                 if s < 0.0 {
                     let near: Vec<String> = machines.0.iter().map(|m| format!("{:?}({:.1},{:.1})", m.kind, m.pose.pos.x, m.pose.pos.z)).collect();
                     info!("出口 {:?} 入力{:?} {} {}", way_out(sim, m.now, machines.0[i].pose.pos, s), p.input.go, machines.0[i].why(sim), near.join(" "));
@@ -897,11 +1019,16 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
         Step::Posts => {
             p.tool = Tool::Fit;
             let c = &m.cliff;
-            let slots = c.slots(&m.fin);
+            let mut slots = c.slots(&m.fin);
+            slots.extend(c.mirror_slots(&m.fin));
             if let Some((_, q, r)) = slots.iter().filter(|s| !c.posts.contains(&s.0)).min_by(|a, b| a.1.distance_squared(p.pos).total_cmp(&b.1.distance_squared(p.pos))) {
                 let stand = *q + *r * 1.9;
                 if p.pos.with_y(0.0).distance(stand.with_y(0.0)) > 2.4 {
-                    look_at(p, 0.0, stand + Vec3::Y * 1.6);
+                    // 道に沿って歩く。まっすぐ向かうと、斜面に当たる
+                    let s = |v: Vec3| crate::finish::project(&c.plan, v).map_or(0.0, |v| v.0);
+                    let (a, b) = (s(p.pos), s(stand));
+                    let to = if (b - a).abs() > 6.0 { crate::finish::at(&c.plan, a + (b - a).signum() * 4.0).map_or(stand, |q| q.p) } else { stand };
+                    look_at(p, 0.0, to + Vec3::Y * 1.6);
                     p.input.go.y = 1.0;
                     p.input.run = p.pos.distance(stand) > 6.0;
                 } else {
@@ -913,9 +1040,9 @@ fn act(mut commands: Commands, mut bot: ResMut<Bot>, mut all: crate::save::Every
                     }
                 }
             }
-            next = m.did(Stage::Rail) || bot.t > 240.0;
+            next = m.did(Stage::Rail) && (c.bends.is_empty() || m.did(Stage::Mirror)) || bot.t > 420.0;
             if next {
-                info!("支柱 {:.0}秒 {}/{} できた{}", bot.t, c.posts.len(), slots.len(), m.did(Stage::Rail));
+                info!("支柱 足{:?} 残り{:?} {:.0}秒 {}/{} できた{}", p.pos, slots.iter().filter(|s| !c.posts.contains(&s.0)).map(|s| (s.1, sim.surface(s.1.x, s.1.z))).collect::<Vec<_>>(), bot.t, c.posts.len(), slots.len(), m.did(Stage::Rail));
             }
         }
         Step::Coat => {
@@ -1095,12 +1222,20 @@ fn way_out(sim: &Sim, k: usize, pos: Vec3, s: f32) -> Option<Vec3> {
     let place = &sim.feat.places[k];
     let (yard, start) = (feature_point(place.yard), feature_point(place.start));
     let gate = place.spur().map_or(start, |p| feature_point(p[0]));
-    if s > 1.0 || pos.with_y(0.0).distance(start.with_y(0.0)) < 6.0 {
+    // 置き場が道の横にあると、道の上の距離だけでは出たかどうか分からない
+    let d = (pos - yard).abs();
+    let inside = d.x < place.yard_half[0] as f32 / 1024.0 + 1.0 && d.z < place.yard_half[1] as f32 / 1024.0 - 2.0;
+    let far = place.kind == sim_core::worldgen::SiteKind::Bends && s < 12.0 && pos.with_y(0.0).distance(start.with_y(0.0)) > 9.0 && pos.x < start.x - 4.0;
+    if !inside && !far && s > 1.0 || pos.with_y(0.0).distance(start.with_y(0.0)) < 6.0 {
         None
-    } else if pos.z > yard.z - 7.5 {
+    } else if pos.z > yard.z - 7.5 && !(place.kind == sim_core::worldgen::SiteKind::Bends && pos.x > gate.x) {
         Some(pos - Vec3::Z * 6.0)
     } else {
-        Some(if pos.z > gate.z + 1.0 || (pos.x - gate.x).abs() > 3.0 && pos.z > gate.z - 4.0 { gate } else { start })
+        // 砂利の道に乗ってから、道に沿って起点へ
+        let d = (start - gate).with_y(0.0);
+        let t = ((pos - gate).with_y(0.0).dot(d) / d.length_squared()).clamp(0.0, 1.0);
+        let on = gate + d * t;
+        Some(if on.with_y(0.0).distance(pos.with_y(0.0)) > 3.5 { on } else { gate + d * (t + 7.0 / d.length()).min(1.0) })
     }
 }
 

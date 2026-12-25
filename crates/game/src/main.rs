@@ -170,7 +170,7 @@ fn main() {
         ui::UiPlugin,
         screen::ScreenPlugin,
     ))
-    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, old::OldPlugin, yard::YardPlugin, build::BuildPlugin, tracks::TracksPlugin));
+    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, old::OldPlugin, photo::PhotoPlugin, yard::YardPlugin, build::BuildPlugin, tracks::TracksPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }

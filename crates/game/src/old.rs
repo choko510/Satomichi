@@ -4,12 +4,13 @@
 use crate::finish::{Cue, Sfx, at, project};
 use crate::machines::{CUT_R, Kind, Machines};
 use crate::mission::{Mission, Stage};
-use crate::player::{Players, Tool};
+use crate::player::{Placed, Players, Tool};
 use crate::props::Models;
-use crate::sim::{Sim, feature_point, to_g};
+use crate::sim::{Sim, dir_g, feature_point, len_g, to_g};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_core::pass::STONE;
+use sim_core::{EditKind, Shape, Sink};
 use sim_core::worldgen::SiteKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
@@ -56,6 +57,90 @@ pub struct Old {
     pub line: Vec<Vec3>,
     #[serde(skip)]
     pub mouths: [usize; 2],
+    /// 坑内で削った土を積む谷。道に積もらない所を1度だけ選ぶ
+    #[serde(default)]
+    pub dump: Option<Vec3>,
+    /// 削り足りない理由ごとの数（左の下、右の下、左の上、右の上、天井、外）
+    #[serde(skip)]
+    pub short: [u32; 6],
+}
+
+/// 計画の断面のうち、まだ岩の残っている所（左の下、右の下、左の上、右の上、天井）。
+pub fn shut(sim: &Sim, q: &crate::works::Sta) -> [bool; 5] {
+    [(-2.5, 1.1), (2.5, 1.1), (-2.4, 2.5), (2.4, 2.5), (0.0, 4.3)].map(|(x, y)| sim.world.solid(to_g(q.p + q.right() * x + Vec3::Y * y)))
+}
+
+/// 積もった土の勾配。安息角より少しゆるく見ておく
+const FALL: f32 = 0.62;
+
+/// 土をかぶせてはいけない所：道、置き場、川、家。
+fn keep(sim: &Sim, place: usize, line: &[Vec3]) -> Vec<Vec3> {
+    let q = &sim.feat.places[place];
+    let yard = feature_point(q.yard);
+    let half = Vec2::new(q.yard_half[0] as f32, q.yard_half[1] as f32) / 1024.0;
+    let house = |h: &sim_core::worldgen::Site| { let (x, z) = (h.x as f32 / 1024.0, h.z as f32 / 1024.0); Vec3::new(x, sim.base_height(x, z), z) };
+    let mut all: Vec<Vec3> = sim.feat.roads.iter().flat_map(|r| r.points.iter()).chain(sim.feat.places.iter().flat_map(|p| p.line.iter())).map(|p| feature_point(*p)).chain(line.iter().copied()).collect();
+    all.extend(sim.feat.river.iter().chain(&sim.feat.stream).map(|p| feature_point(*p) + Vec3::Y).chain(sim.feat.houses.iter().map(house)));
+    all.retain(|p| p.xz().distance(line[0].xz()) < 130.0);
+    all.extend([-1.0, 0.0, 1.0].iter().flat_map(|x| [-1.0, 0.0, 1.0].map(|z| yard + Vec3::new(half.x * x, 0.0, half.y * z))));
+    all
+}
+/// そこを頂にして土を積んでも、道にかからない高さ。
+fn top(keep: &[Vec3], c: Vec2) -> f32 {
+    keep.iter().map(|p| p.y - 0.4 + (p.xz().distance(c) - 5.0) * FALL).fold(f32::MAX, f32::min)
+}
+
+/// 道と置き場にかぶらずに、いちばん多く土を積める所。安息角の円すいを置いてみて、体積を比べる。
+pub fn valley(sim: &Sim, place: usize, line: &[Vec3], need: f32) -> Option<Vec3> {
+    let from = *line.first()?;
+    let keep = keep(sim, place, line);
+    let mut best: Option<(f32, Vec3)> = None;
+    for i in -18..=18 {
+        for j in -18..=18 {
+            let c = from + Vec3::new(i as f32, 0.0, j as f32) * 4.0;
+            let ground = sim.base_height(c.x, c.z);
+            let top = top(&keep, c.xz()).min(ground + 16.0);
+            if top < ground + 2.0 {
+                continue;
+            }
+            let mut room = 0.0;
+            for x in -9..=9 {
+                for z in -9..=9 {
+                    let q = c.xz() + Vec2::new(x as f32, z as f32) * 3.0;
+                    room += (top - q.distance(c.xz()) * FALL - sim.base_height(q.x, q.y)).max(0.0) * 9.0;
+                }
+            }
+            // 足りるなら、近い所ほどよい。道より高い山は目立つので、谷に沈む所を選ぶ
+            let score = room.min(need) - c.xz().distance(from.xz()) * 25.0 - (top - from.y).max(0.0) * 160.0;
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, c.with_y(top + 1.0)));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// 土を長い台の形に積む所。出口を片端から反対の端へ動かしながら積むと、高い山にならない。
+pub fn terrace(sim: &Sim, place: usize, line: &[Vec3], long: f32, high: f32) -> Option<[Vec3; 2]> {
+    let from = *line.first()?;
+    let keep = keep(sim, place, line);
+    let mut best: Option<(f32, [Vec3; 2])> = None;
+    for i in -20..=20 {
+        for j in -20..=20 {
+            let c = from + Vec3::new(i as f32, 0.0, j as f32) * 5.0;
+            for k in 0..8 {
+                let d = Quat::from_rotation_y(k as f32 * PI / 8.0) * Vec3::X;
+                let pts = [-0.5, -0.25, 0.0, 0.25, 0.5].map(|t| { let p = c + d * long * t; p.with_y(sim.base_height(p.x, p.z)) });
+                let room = pts.iter().map(|p| top(&keep, p.xz()) - p.y).fold(f32::MAX, f32::min).min(high);
+                let tilt = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max) - pts.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+                let score = room * 30.0 - tilt * 6.0 - c.xz().distance(from.xz());
+                if best.is_none_or(|b| score > b.0) {
+                    best = Some((score, [pts[0], pts[4]].map(|p| p + Vec3::Y * (high + 1.0))));
+                }
+            }
+        }
+    }
+    best.map(|b| b.1)
 }
 
 fn rnd(a: i32, b: i32) -> f32 {
@@ -103,7 +188,7 @@ impl Old {
                 let (p, d) = frame(&self.line, self.mouths[end], end == 1, mid);
                 let r = d.cross(Vec3::Y);
                 // 面の真ん中、道の側への向き、段の上がる向き
-                let (at, inward, up, high) = if row < WALLS || row >= WALLS + ARCH {
+                let (at, inward, up, high) = if !(WALLS..WALLS + ARCH).contains(&row) {
                     let (side, j) = if row < WALLS { (-1.0, row) } else { (1.0, row - WALLS - ARCH) };
                     let h = WALL / WALLS as f32;
                     (r * side * HALF + Vec3::Y * (h * (j as f32 + 0.5)), -r * side, Vec3::Y, h)
@@ -204,13 +289,19 @@ impl Old {
         let from = plan.iter().find(|q| q.covered).map_or(0.0, |q| q.s - 3.0);
         let end = plan.last().map_or(0.0, |q| q.s) - 2.0;
         let (mut all, mut ok, mut left) = (0, 0, None);
+        self.short = [0; 6];
         for q in plan.iter().filter(|q| q.s >= from && q.s < end) {
             all += 1;
             let good = if q.covered {
-                let open = |x: f32, y: f32| !sim.world.solid(to_g(q.p + q.right() * x + Vec3::Y * y));
-                [(-2.7, 1.0), (2.7, 1.0), (-2.6, 2.6), (2.6, 2.6), (0.0, 4.5)].iter().all(|(x, y)| open(*x, *y))
+                let shut = shut(sim, q);
+                for (n, s) in self.short.iter_mut().zip(shut) {
+                    *n += u32::from(s);
+                }
+                shut == [false; 5]
             } else {
-                [-1.2, 0.4, 2.0].iter().all(|k| { let v = q.p + q.right() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 })
+                let good = [0.4, 2.0, 3.0].iter().all(|k| { let v = q.p + q.up() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 });
+                self.short[5] += u32::from(!good);
+                good
             };
             if good {
                 ok += 1;
@@ -245,7 +336,7 @@ impl Old {
 }
 
 /// 60Hz の刻みで進める。突く、崩れる、削れた広さを測る。
-pub fn work(sim: Res<Sim>, mut mission: ResMut<Mission>, mut players: ResMut<Players>, machines: Res<Machines>, mut cue: MessageWriter<Cue>) {
+pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: ResMut<Players>, mut machines: ResMut<Machines>, mut placed: ResMut<Placed>, mut cue: MessageWriter<Cue>) {
     if sim.paused {
         return;
     }
@@ -262,6 +353,45 @@ pub fn work(sim: Res<Sim>, mut mission: ResMut<Mission>, mut players: ResMut<Pla
     let (o, plan) = (&mut job.old, &job.cliff.plan);
     if !through && sim.world.tick.is_multiple_of(30) {
         o.measure(&sim, plan);
+    }
+    // 古い穴のまわりの岩はゆるんでいる。刃を当てると、計画の線の内側がまとまって崩れる
+    if !through && o.peeled() >= 1.0 && sim.world.tick.is_multiple_of(2) {
+        for p in &players.0 {
+            let Some((id, m)) = p.on.and_then(|i| Some((i, machines.0.get(i)?))).filter(|(_, m)| m.kind == Kind::Digger && m.working > 0.4 && p.input.primary) else { continue };
+            let c = m.cutter();
+            let Some((s, lat)) = project(plan, c) else { continue };
+            let Some(q) = at(plan, s).filter(|q| lat.abs() < 4.0 && plan.iter().any(|p| p.covered && (p.s - q.s).abs() < 0.6)) else { continue };
+            let next = at(plan, s + 1.0).map_or(q.p, |n| n.p);
+            // 床から刃の少し上まで、縦にまとめて。床に段が残ると、車が通れない
+            let (lo, hi) = (0.03, (c.y - q.p.y + 1.2).clamp(3.2, 4.55));
+            let mid = q.p + q.right() * lat.clamp(-1.35, 1.35) + Vec3::Y * (lo + hi) / 2.0;
+            sim.push(p.id, id as u8, EditKind::Dig {
+                shape: Shape { center: to_g(mid), ax: dir_g(q.right()), az: dir_g((next - q.p).try_normalize().unwrap_or(q.d)), half: [1.05, (hi - lo) / 2.0 - 0.4, 0.6].map(len_g), round: len_g(0.4) },
+                power: 2400,
+                sink: Sink::Conveyor,
+            });
+        }
+    }
+    // もとの床が通っているので、床の勾配は計画にひとりでに合う
+    if !through {
+        for m in machines.0.iter_mut().filter(|m| m.kind == Kind::Digger && m.driver.is_some()) {
+            if let Some((s, lat)) = project(plan, m.pose.pos) && lat.abs() < 4.0 && let (Some(q), Some(n)) = (at(plan, s), at(plan, s + 4.0)) {
+                m.grade = ((n.p.y - q.p.y) / 4.0 + ((q.p.y - m.pose.pos.y) * 0.1).clamp(-0.06, 0.06)).clamp(-0.18, 0.18);
+            }
+        }
+    }
+    // 坑内で削った土は、ベルトで谷へ送る。遊ぶ人が離れた所に決めた出口は、そのまま使う
+    if let Some(m) = machines.0.iter().find(|m| m.kind == Kind::Digger && m.working > 0.3)
+        && placed.outlet == 0
+        && project(plan, m.pose.pos).and_then(|v| at(plan, v.0)).is_some_and(|q| q.covered)
+        && project(plan, placed.outlets[0]).is_some_and(|(_, lat)| lat.abs() < 16.0)
+    {
+        if o.dump.is_none() {
+            o.dump = valley(&sim, place, &plan.iter().map(|q| q.p).collect::<Vec<_>>(), 4800.0);
+        }
+        if let Some(d) = o.dump {
+            (placed.outlets[0], placed.gone, placed.told, placed.swing) = (d, 0.0, true, Vec3::ZERO);
+        }
     }
     if o.peeled() >= 1.0 {
         return;

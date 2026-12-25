@@ -112,8 +112,14 @@ pub struct Cliff {
     /// 切れた割合と、まだ切れていない所
     #[serde(skip)]
     pub cut: f32,
+    /// 工事を始める前から開いていた割合
+    #[serde(default)]
+    pub from: Option<f32>,
     #[serde(skip)]
     pub uncut: Option<Vec3>,
+    /// つづら折りで切った土を積む、ふもとの低い所
+    #[serde(default)]
+    pub dump: Option<[Vec3; 2]>,
     /// 打っている途中の杭
     #[serde(skip)]
     pub driving: Option<(u32, f32)>,
@@ -225,13 +231,16 @@ impl Cliff {
         let end = self.plan.iter().find(|q| q.covered).map_or(f32::MAX, |q| q.s - 3.0);
         for q in self.plan.iter().filter(|q| self.open(q) && q.s < end) {
             all += 1;
-            if [-1.2, 0.4, 2.0].iter().all(|k| { let v = q.p + q.up() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 }) {
+            // 旧道は、もともと半分ほど開いている。広げた道の、山側の端まで調べる
+            let to = if self.kind == SiteKind::Bends { [0.4, 1.6, 2.6] } else if self.kind.widen() { [0.4, 2.0, 3.0] } else { [-1.2, 0.4, 2.0] };
+            if to.iter().all(|k| { let v = q.p + q.up() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 }) {
                 ok += 1;
             } else if left.is_none() {
                 left = Some(q.p);
             }
         }
         self.cut = if all == 0 { 1.0 } else { ok as f32 / all as f32 };
+        self.from.get_or_insert(self.cut);
         self.uncut = left;
     }
     pub fn slope_part(&self) -> f32 {
@@ -258,7 +267,8 @@ impl Cliff {
             .filter_map(|i| {
                 let q = list[((i as f32 + 0.15 + r(i, 1) * 0.7) * list.len() as f32 / n as f32) as usize];
                 let y = q.p.y + if low { 1.5 + r(i, 2) * 1.6 } else { 2.3 + r(i, 2) * 4.2 };
-                let at = Self::face(sim, &q, y)?;
+                // ゆるい斜面では、同じ高さでも道から遠い。道から突いて届く所まで下げる
+                let at = [1.0, 0.75, 0.55, 0.4].iter().filter_map(|k| Self::face(sim, &q, q.p.y + (y - q.p.y) * k)).find(|v| v.distance(q.p) < 7.6)?;
                 Some(Rock { at: at + q.up() * 0.24 * (0.8 + r(i, 4) * 0.7), yaw: r(i, 3) * 6.2, size: 0.8 + r(i, 4) * 0.7, fell: false, poke: 0.0 })
             })
             .collect();
@@ -285,7 +295,9 @@ impl Cliff {
                 if v.distance(last) >= 1.0 {
                     // 上がり方がゆるくなったら、そこが法面の肩
                     let rise = (v.y - last.y) / v.distance(last);
-                    if (rise < 0.5 && pts.len() > 2) || v.y > q.p.y + 10.5 || pts.len() > 13 {
+                    // 旧道の山側はゆるい所がある。道から届かないほど奥までは守らない
+                    let deep = self.kind.widen() && v.with_y(0.0).distance(q.p.with_y(0.0)) > 9.5;
+                    if (rise < 0.5 && pts.len() > 2) || v.y > q.p.y + 10.5 || pts.len() > 13 || deep {
                         break;
                     }
                     // 一度に大きく上がったところは、段を分ける
@@ -297,7 +309,8 @@ impl Cliff {
                 }
             }
             pts.truncate(15);
-            if pts.len() >= 3 {
+            // つづら折りは長いので、低い切り口は守らなくてよい
+            if pts.len() >= if self.kind == SiteKind::Bends { 5 } else { 3 } {
                 self.cols.push(Col { pts, out: -q.up(), ..default() });
             }
         }
@@ -325,9 +338,16 @@ impl Cliff {
 impl Cliff {
     /// カーブミラーを立てる所。舗装がそこまで来ている分だけ。
     pub fn mirror_slots(&self, f: &Finish) -> Vec<(u32, Vec3, Vec3)> {
-        let near = |b: &Bend| f.road.iter().any(|q| q.p.with_y(0.0).distance(b.at.with_y(0.0)) < 5.5);
+        let near = |b: &Bend| f.road.iter().any(|q| q.p.with_y(0.0).distance(b.at.with_y(0.0)) < 9.0);
         self.bends.iter().enumerate().filter(|(_, b)| near(b)).map(|(k, b)| (MIRROR + k as u32, b.at, b.look)).collect()
     }
+}
+
+/// 支柱の土台の天端。道の面からの高さ（m）
+const CURB: f32 = -0.03;
+/// 支柱の足元。外が谷になっている所では、土台の上に立つ。
+fn foot(sim: &Sim, p: Vec3) -> Vec3 {
+    p.with_y(sim.surface(p.x, p.z).max(p.y + CURB))
 }
 
 /// いちばん近づくところの、線からの離れと、線に沿った距離。
@@ -358,7 +378,13 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
     if !did.contains(&Stage::Cut) && tick.is_multiple_of(30) {
         c.measure(&sim);
     }
-    bench(&mut sim, c, &players, &machines, &mut placed);
+    if c.kind == SiteKind::Bends && c.dump.is_none() && !did.contains(&Stage::Cut) {
+        c.dump = crate::old::terrace(&sim, place, &c.plan.iter().map(|q| q.p).collect::<Vec<_>>(), 44.0, 8.0);
+    }
+    if c.kind == SiteKind::Old && job.old.dump.is_none() && machines.0.iter().any(|m| m.kind == Kind::Digger && m.working > 0.3) {
+        job.old.dump = crate::old::valley(&sim, place, &c.plan.iter().map(|q| q.p).collect::<Vec<_>>(), 4800.0);
+    }
+    bench(&mut sim, place, c, job.old.dump, &players, &machines, &mut placed);
     // 道の形ができたら、ベルトの出口を谷の下へ離す。型枠を張るときに削った岩が、できた道に積もらないように
     let digging = players.0.iter().filter_map(|p| machines.0.get(p.on?)).any(|m| m.kind == Kind::Digger);
     if did.contains(&Stage::Shape)
@@ -517,7 +543,7 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
 }
 
 /// 掘削機が崖を進む間、上の岩を勾配どおりに切りそろえ、出た土を谷側へ落とす。
-fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, placed: &mut Placed) {
+fn bench(sim: &mut Sim, place: usize, c: &Cliff, valley: Option<Vec3>, players: &Players, machines: &Machines, placed: &mut Placed) {
     for p in &players.0 {
         let Some((id, m)) = p.on.and_then(|i| Some((i, machines.0.get(i)?))).filter(|(_, m)| m.kind == Kind::Digger) else { continue };
         let f = m.forward();
@@ -529,19 +555,25 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
         }
         // 道の高さまで積もった所を避けて、谷の側へ落とす
         let back = m.pose.pos - f * 3.0;
+        // 置き場には落とさない
+        let y = &sim.feat.places[place].yard;
+        let h = sim.feat.places[place].yard_half;
+        let yard = |v: &Vec3| { let d = *v - crate::sim::feature_point(*y); d.x.abs() < h[0] as f32 / 1024.0 + 2.5 && d.z.abs() < h[1] as f32 / 1024.0 + 2.5 };
         // 折り返しでは山の側が入れ替わるので、両側を切る
         let turning = c.kind == SiteKind::Bends && tight(&c.plan, s + 1.0);
         let r = c.bends.iter().find(|b| turning && (-18.0..3.0).contains(&(s - b.s))).map_or(q.up(), |b| q.right() * -b.out);
         let lat = lat * r.dot(q.right()).signum();
-        let drop = if c.kind == SiteKind::Bends {
-            // 下の段の道に落とさない
-            let off = |v: &Vec3| c.plan.iter().filter(|p| (p.s - s).abs() > 14.0).map(|p| p.p.with_y(0.0).distance(v.with_y(0.0))).fold(f32::MAX, f32::min);
-            let list = [-4.3f32, -5.0, -5.8, -6.8, -8.0, -9.5].map(|k| back + r * (k - lat));
-            list.into_iter().filter(|v| off(v) > 5.6).find(|v| sim.surface(v.x, v.z) < q.p.y - 0.3).or(list.into_iter().filter(|v| off(v) > 4.2).min_by(|a, b| sim.surface(a.x, a.z).total_cmp(&sim.surface(b.x, b.z)))).unwrap_or(list[1])
+        // つづら折りでは、脇へ落とすと下の段の道に積もる。道沿いのベルトで、ふもとへ流す
+        // 古い隧道の坑口の近くでは、坑口を埋めないように、坑内の土と同じ谷へ送る
+        let away = valley.filter(|_| c.plan.iter().any(|p| p.covered && (p.s - s).abs() < 25.0));
+        let drop = if let Some([a, b]) = c.dump {
+            a.lerp(b, (s / c.plan.last().map_or(1.0, |l| l.s)).clamp(0.0, 1.0))
+        } else if let Some(v) = away {
+            v
         } else {
-            [-4.4, -5.8, -7.6, -9.6, -12.0].map(|k| back + r * (k - lat)).into_iter().find(|v| sim.surface(v.x, v.z) < q.p.y - 0.35).unwrap_or(back - r * (13.0 + lat))
+            [-4.4, -5.8, -7.6, -9.6, -12.0].map(|k| back + r * (k - lat)).into_iter().find(|v| sim.surface(v.x, v.z) < q.p.y - 0.35 && !yard(v)).unwrap_or(back - r * (13.0 + lat))
         };
-        let to = drop.with_y(q.p.y + 1.6);
+        let to = if c.dump.is_some() || away.is_some() { drop } else { drop.with_y(q.p.y + 1.6) };
         if placed.outlet != 0 || placed.outlets[0].distance(to) > 1.0 || placed.gone != 0.0 {
             (placed.outlet, placed.gone, placed.told, placed.swing) = (0, 0.0, true, Vec3::ZERO);
             placed.outlets[0] = to;
@@ -563,7 +595,9 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
         let power = 520 * TURN as u16;
         let turn = sim.world.tick % TURN;
         // 道の幅の上を、すっかり開ける
-        let (lo, hi) = (-5.2, TOE);
+        // つづら折りの斜面は土が多く、切った後に少し崩れるので、足元に余裕をとる
+        let toe = if c.kind == SiteKind::Bends { TOE + 0.8 } else { TOE };
+        let (lo, hi) = (-5.2, toe);
         if turn == 0 { sim.push(who, id as u8, EditKind::Dig {
             shape: Shape { center: to_g(floor + r * (lo + hi) / 2.0 + Vec3::Y * 4.6), ax: dir_g(r), az, half: [len_g((hi - lo) / 2.0 - 0.1), len_g(4.5), len_g(1.5)], round: len_g(0.1) },
             power,
@@ -573,7 +607,7 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
         let up = (r * LEAN + Vec3::Y).normalize();
         let n = (Vec3::Y * LEAN - r).normalize();
         if turn == 2 { sim.push(who, id as u8, EditKind::Dig {
-            shape: Shape { center: to_g(floor + r * TOE + up * 6.5 + n * 2.2), ax: dir_g(up), az: dir_g(q.d), half: [len_g(6.5), len_g(2.1), len_g(1.5)], round: len_g(0.1) },
+            shape: Shape { center: to_g(floor + r * toe + up * 6.5 + n * 2.2), ax: dir_g(up), az: dir_g(q.d), half: [len_g(6.5), len_g(2.1), len_g(1.5)], round: len_g(0.1) },
             power,
             sink: Sink::Conveyor,
         }); }
@@ -582,7 +616,7 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
             let up = (Vec3::Y - r * LEAN).normalize();
             let n = (Vec3::Y * LEAN + r).normalize();
             sim.push(who, id as u8, EditKind::Dig {
-                shape: Shape { center: to_g(floor - r * TOE + up * 6.5 + n * 2.2), ax: dir_g(up), az: dir_g(q.d), half: [len_g(6.5), len_g(2.1), len_g(1.5)], round: len_g(0.1) },
+                shape: Shape { center: to_g(floor - r * toe + up * 6.5 + n * 2.2), ax: dir_g(up), az: dir_g(q.d), half: [len_g(6.5), len_g(2.1), len_g(1.5)], round: len_g(0.1) },
                 power,
                 sink: Sink::Conveyor,
             });
@@ -591,12 +625,12 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
         let roof = [-4.5, -3.0, -1.5, 0.0, 1.5, 3.0, 4.5, 6.0, 7.5].iter().any(|x| {
             [-1.0, 0.0, 1.0].iter().any(|z| {
                 let v = floor + r * *x + q.d * *z;
-                sim.surface(v.x, v.z) > floor.y + ((x - TOE) / LEAN).max(7.0) + 0.8
+                sim.surface(v.x, v.z) > floor.y + ((x - toe) / LEAN).max(7.0) + 0.8
             })
         });
         if turn == 1 && roof {
             sim.push(who, id as u8, EditKind::Dig {
-                shape: Shape { center: to_g(floor + r * TOE + up * 14.5 + n * 4.1), ax: dir_g(up), az: dir_g(q.d), half: [len_g(7.5), len_g(4.0), len_g(1.6)], round: len_g(0.1) },
+                shape: Shape { center: to_g(floor + r * toe + up * 14.5 + n * 4.1), ax: dir_g(up), az: dir_g(q.d), half: [len_g(7.5), len_g(4.0), len_g(1.6)], round: len_g(0.1) },
                 power,
                 sink: Sink::Conveyor,
             });
@@ -622,6 +656,8 @@ pub struct Shown {
     marks: BTreeMap<u32, Entity>,
     now: usize,
     walls: BTreeMap<usize, Entity>,
+    /// 路肩の下がっている所で、支柱を支えるコンクリート
+    curbs: BTreeMap<usize, Entity>,
     leaves: BTreeMap<usize, Entity>,
     shade: Option<Handle<StandardMaterial>>,
     litter: Option<Handle<StandardMaterial>>,
@@ -755,7 +791,7 @@ fn show(
     if sh.epoch != sim.epoch {
         let old = std::mem::take(sh);
         let all = old.rocks.into_values().chain(old.falling.into_iter().map(|f| f.0)).chain(old.nets.into_values().map(|n| n.0)).chain(old.rolls.into_values()).chain(old.weeps);
-        for e in all.chain(old.posts.into_values().flat_map(|p| [Some(p.0), p.1]).flatten()).chain(old.marks.into_values()).chain(old.walls.into_values()).chain(old.leaves.into_values()).chain(old.hammer) {
+        for e in all.chain(old.posts.into_values().flat_map(|p| [Some(p.0), p.1]).flatten()).chain(old.marks.into_values()).chain(old.walls.into_values()).chain(old.curbs.into_values()).chain(old.leaves.into_values()).chain(old.hammer) {
             commands.entity(e).despawn();
         }
         (sh.epoch, sh.net, sh.shade, sh.white, sh.litter) = (sim.epoch, old.net, old.shade, old.white, old.litter);
@@ -848,7 +884,7 @@ fn show(
             if !c.posts.contains(k) || sh.posts.contains_key(&key) {
                 continue;
             }
-            let p = p.with_y(sim.surface(p.x, p.z).max(p.y - 0.25));
+            let p = foot(&sim, *p);
             let e = models.spawn(&mut commands, if k % 5 == 0 { "guardpost_eye" } else { "guardpost" }, Transform::from_translation(p).looking_to(*r, Vec3::Y));
             sh.posts.insert(key, (e, None));
         }
@@ -857,12 +893,36 @@ fn show(
             if b.0 != a.0 + 1 || !c.posts.contains(&a.0) || !c.posts.contains(&b.0) || sh.posts.get(&(j, a.0)).is_none_or(|p| p.1.is_some()) {
                 continue;
             }
-            let y = |p: Vec3| p.with_y(sim.surface(p.x, p.z).max(p.y - 0.25));
-            let m = crate::works::beam(y(a.1), y(b.1), a.2, b.2, a.0 as f32 * POST);
+            let m = crate::works::beam(foot(&sim, a.1), foot(&sim, b.1), a.2, b.2, a.0 as f32 * POST);
             let e = commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(white.clone()), Transform::default())).id();
             if let Some(p) = sh.posts.get_mut(&(j, a.0)) {
                 p.1 = Some(e);
             }
+        }
+        // 路肩の外がすぐ谷になっている所は、支柱が宙に浮かないよう、コンクリートの土台を続けて置く
+        if f.whole && !slots.is_empty() && !sh.curbs.contains_key(&j) {
+            let low = |p: Vec3| sim.surface(p.x, p.z) < p.y - 0.2;
+            let near = |i: usize| (i.saturating_sub(1)..=(i + 1).min(slots.len() - 1)).any(|n| slots[n].0.abs_diff(slots[i].0) < 2 && low(slots[n].1));
+            let list: Vec<usize> = (0..slots.len()).filter(|i| near(*i)).collect();
+            let mut s = Form::default();
+            for run in list.chunk_by(|a, b| slots[*b].0 == slots[*a].0 + 1) {
+                if run.len() < 2 {
+                    continue;
+                }
+                let side = |k: f32| run.iter().enumerate().map(|(i, n)| { let s = &slots[*n]; Frame(s.1 + Vec3::Y * CURB, s.2 * k, Vec3::Y, i as f32 * POST) }).collect::<Vec<_>>();
+                s.sweep_out(&side(1.0), &[Vec2::new(0.0, 0.0), Vec2::new(0.2, 0.0), Vec2::new(0.22, -0.7)], [1.0, -1.0, 0.0, 1.0]);
+                s.sweep_out(&side(-1.0), &[Vec2::new(0.0, 0.0), Vec2::new(0.2, 0.0), Vec2::new(0.3, -1.9)], [1.0, -1.0, 0.0, 1.0]);
+                for (end, next) in [(run[0], run[1]), (run[run.len() - 1], run[run.len() - 2])] {
+                    let (p, r) = (slots[end].1 + Vec3::Y * CURB, slots[end].2);
+                    let n = (p - slots[next].1).with_y(0.0).normalize_or(Vec3::X);
+                    let mut q = [p + r * 0.2, p - r * 0.2, p - r * 0.3 - Vec3::Y * 1.9, p + r * 0.22 - Vec3::Y * 1.9];
+                    if (q[1] - q[0]).cross(q[2] - q[0]).dot(n) < 0.0 {
+                        q.reverse();
+                    }
+                    s.sheet(q, [[0.0, 0.0], [0.4, 0.0], [0.4, 1.9], [0.0, 1.9]], n);
+                }
+            }
+            sh.curbs.insert(j, commands.spawn((Mesh3d(meshes.add(s.mesh())), MeshMaterial3d(ground.lining.clone()), Transform::default())).id());
         }
         // カーブミラー
         for (k, p, look) in c.mirror_slots(f) {
@@ -923,7 +983,7 @@ fn show(
                 keep
             });
             for (k, p, r) in want {
-                sh.marks.entry(*k).or_insert_with(|| models.spawn(&mut commands, "post_mark", Transform::from_translation(p.with_y(sim.surface(p.x, p.z).max(p.y - 0.25))).looking_to(*r, Vec3::Y)));
+                sh.marks.entry(*k).or_insert_with(|| models.spawn(&mut commands, "post_mark", Transform::from_translation(foot(&sim, *p)).looking_to(*r, Vec3::Y)));
             }
             let at = c.driving.filter(|_| players.0.iter().any(|p| p.input.primary)).and_then(|(k, t)| {
                 let s = slots.iter().find(|s| s.0 == k)?;

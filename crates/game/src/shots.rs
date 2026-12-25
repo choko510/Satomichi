@@ -60,12 +60,14 @@ pub fn views(sim: &Sim) -> Vec<View> {
     let k = road.len() / 2;
     let yard = crate::sim::feature_point(sim.feat.places[0].yard);
     // 工事の道筋に沿った視点：進んだ距離、右、高さ
-    let plans = [1, 2].map(|k| crate::cliff::plan(sim, k));
+    let plans = [1, 2, 3, 4].map(|k| crate::cliff::plan(sim, k));
     let over = crate::cliff::across(sim, &plans[0]);
+    let mid = plans[3].iter().map(|q| q.p).sum::<Vec3>() / plans[3].len().max(1) as f32;
+    let bends = (mid + Vec3::new(-10.0, 52.0, 74.0), mid + Vec3::new(2.0, 0.0, -2.0));
     let on = |k: usize, name, a: [f32; 3], b: [f32; 3], hour| {
         let p = |v: [f32; 3]| {
             let q = crate::finish::at(&plans[k - 1], v[0]).map_or(Vec3::ZERO, |q| q.p + q.right() * v[1] + Vec3::Y * v[2]);
-            q.with_y(q.y.max(sim.surface(q.x, q.z) + 1.6))
+            if sim.world.solid(crate::sim::to_g(q)) || sim.surface(q.x, q.z) < q.y + 2.0 { q.with_y(q.y.max(sim.surface(q.x, q.z) + 1.6)) } else { q }
         };
         v(name, p(a), p(b), hour, 0.0, 0.2)
     };
@@ -109,6 +111,11 @@ pub fn views(sim: &Sim) -> Vec<View> {
         on(1, "cliff", [58.0, -1.5, 2.0], [88.0, 2.0, 3.2], 14.5),
         v("across", over.0, over.1, 16.0, 0.0, 0.2),
         on(2, "inner", [48.0, -1.0, 2.0], [66.0, 0.5, 3.0], 15.0),
+        // 古い隧道の坑門、坑内の石積み、つづら折りの途中と、全体
+        on(3, "old", [44.0, -1.0, 2.2], [70.0, 0.0, 3.0], 11.0),
+        on(3, "old_in", [78.0, 0.0, 1.7], [94.0, 0.0, 1.8], 11.0),
+        on(4, "bends", [64.0, 1.0, 2.2], [92.0, 0.0, 1.6], 10.0),
+        v("bends_all", bends.0, bends.1, 15.0, 0.0, 0.3),
         // 法面が折れる角。枠が浮いていないかを見る
         v("corner", yard + Vec3::new(4.0, 2.0, 2.0), yard + Vec3::new(20.0, 5.0, -14.0), 14.6, 0.0, 0.2),
         v("sun", road[k] + Vec3::Y * 3.0, road[k] + Vec3::Y * 3.0 + crate::sky::sun_direction(16.8) * 50.0 - Vec3::Y * 9.0, 16.8, 0.0, 0.2),

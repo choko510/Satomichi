@@ -93,9 +93,15 @@ pub struct Trunk {
     pub r: f32,
     /// もとの地表（0.01mm）
     base: i32,
+    /// もとの、根元のまわりでいちばん低い所（0.01mm）
+    low: i32,
     /// 根元の広がり（m）。竹は、ひと株に何本も生える
     wide: f32,
     pub up: bool,
+}
+/// 根元から 50cm の4か所のマス。
+fn around(at: Vec2) -> [(i32, i32); 4] {
+    [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].map(|d| { let v = (at + d * 0.5) * 4.0; (v.x as i32, v.y as i32) })
 }
 impl Trunk {
     fn cell(&self) -> [i32; 2] {
@@ -116,7 +122,8 @@ impl Trees {
             let at = Vec2::new(s.x as f32, s.z as f32) / METER_G as f32;
             let y = base.height_clamped(x, z);
             let bamboo = crate::foliage::look(s.kind, Vec3::new(at.x, y as f32 / METER as f32, at.y), seed) == 9;
-            t.list.push(Trunk { at, r, base: y, wide: if bamboo { 2.3 * k } else { 0.7 }, up: true });
+            let low = around(at).map(|(x, z)| base.height_clamped(x, z)).into_iter().min().unwrap_or(y);
+            t.list.push(Trunk { at, r, base: y, low, wide: if bamboo { 2.3 * k } else { 0.7 }, up: true });
         }
         t
     }
@@ -145,7 +152,10 @@ impl Trees {
                     let c = |v: f32| ((v * 4.0) as i32).clamp(0, t.size as i32 - 1);
                     t.kind(t.idx(c(v.x), c(v.y))) == sim_core::Kind::Asphalt
                 });
-                let up = !paved && (-METER * 45 / 100..METER * 16 / 10).contains(&d);
+                // 真下は残っていても、すぐ横が切り取られたら立っていられない
+                let low = around(q.at).map(|(x, z)| t.height_clamped(x, z)).into_iter().min().unwrap_or(q.base);
+                let hang = low < q.low - METER / 10 && low < q.base - METER;
+                let up = !paved && (-METER * 28 / 100..METER * 16 / 10).contains(&d) && low > q.low - METER * 55 / 100 && !hang;
                 if !all && !up {
                     // 低いほうへ倒れる
                     let down = Vec2::new((h(-1.0, 0.0) - h(1.0, 0.0)) as f32, (h(0.0, -1.0) - h(0.0, 1.0)) as f32);

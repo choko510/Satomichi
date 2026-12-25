@@ -247,19 +247,19 @@ fn 読み込むと手の中のものを放す() {
     assert_eq!((p.id, p.pos, p.yaw), (3, Vec3::X, 1.0));
 }
 
-/// 新しい舗装と元の道の間に、砂利が残らない。
+/// 新しい舗装と元の道の間に、砂利も、敷き直していない昔の舗装も残らない。
 #[test]
 fn 終点で元の道につながる() {
     let mut sim = start();
     for place in 1..sim.feat.places.len() {
         let plan = crate::cliff::plan(&sim, place);
         let end = plan.last().unwrap().s;
+        // 広げる道では、終点までに残った昔の舗装も、敷き残しに数える
         let bare = |sim: &Sim| {
-            let t = &sim.world.terrain;
             (-16..32)
                 .filter(|k| {
                     let p = crate::finish::at(&plan, end + *k as f32 / 4.0).unwrap().p;
-                    t.kind(t.idx((p.x * 4.0) as i32, (p.z * 4.0) as i32)) != sim_core::Kind::Asphalt
+                    crate::mission::unpaved(sim, p, *k <= 0)
                 })
                 .count()
         };
