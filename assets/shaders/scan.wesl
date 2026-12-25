@@ -53,7 +53,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // 足元は、はねた土と細かい砂で汚れている
     if (above < 0.85) {
         let foot = smoothstep(0.55, 0.0, above + (vnoise3(p * 3.0) - 0.5) * 0.6);
-        color = mix(color, vec3(0.085, 0.07, 0.052) * (0.7 + b.a * 0.5), foot * 0.6);
+        color = mix(color, vec3(0.13, 0.102, 0.074) * (0.6 + b.a * 0.6), foot * 0.6);
     }
     // 苔：上を向いた面と、くぼみに沿って広がる
     var moss = 0.0;

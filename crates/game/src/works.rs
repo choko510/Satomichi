@@ -811,7 +811,7 @@ fn rails(
     for e in works.rails.drain(..) {
         commands.entity(e).despawn();
     }
-    let white = white.get_or_insert_with(|| models.worn("guardpost", Color::srgb(0.76, 0.76, 0.73), &mut mats)).clone();
+    let white = white.get_or_insert_with(|| models.worn("guardpost", crate::props::RAIL, &mut mats)).clone();
     for l in &lines {
         let middle = l.iter().fold(Vec3::ZERO, |a, b| a + *b) / l.len() as f32;
         // 道の側（左右どちらか）は、近い道の中心の方向で決める

@@ -112,6 +112,9 @@ struct PartDef {
     extras: Option<String>,
 }
 
+/// 色あせたガードレール。
+pub const RAIL: Color = Color::srgb(0.66, 0.67, 0.65);
+
 /// これより遠くでは、影は軽い形だけが落とす（m）。
 const FAR_SHADE: f32 = 74.0;
 
@@ -455,6 +458,16 @@ fn load(
                 stack.extend(n.children.iter().filter_map(|c| nodes.get(c)).map(|c| (c, Some(i))));
             }
             out.defs.insert(list[0].name.clone(), list);
+        }
+    }
+    // ガードレールは、長く雨ざらしの色と質感にする。同じ「白」でも、看板はきれいなまま
+    for (_, p) in out.defs.iter_mut().filter(|(n, _)| n.starts_with("guardpost")).flat_map(|(n, d)| d.iter_mut().map(move |p| (n, p))) {
+        for q in &mut p.prims {
+            let Some(mut m) = mats.get(&q.1).filter(|m| m.extension.params.skin.z == 11.0).cloned() else { continue };
+            m.base.base_color = RAIL;
+            m.extension.params.base = RAIL.to_linear().to_vec4();
+            m.extension.params.skin.z = 15.0;
+            q.1 = mats.add(m);
         }
     }
     // 軽い形は、並列にまとめて作る

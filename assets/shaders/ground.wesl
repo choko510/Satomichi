@@ -507,9 +507,9 @@ fn recipe(kind: u32, p: vec3<f32>, st: Strata, loose: f32, up: f32) -> Recipe {
             r.b = Lay(13u, 3.1, 1.0, vec3(0.246, 0.304, 0.15));
             r.k = smoothstep(0.42, 0.62, fbm2(p.xz * 0.23));
             // 急な所では落ち葉がすべり落ち、崩れた土と小石が出る
-            let bare = smoothstep(0.9, 0.7, up + (fbm3(p * 1.9) - 0.5) * 0.4);
+            let bare = smoothstep(0.94, 0.78, up + (fbm3(p * 1.9) - 0.5) * 0.4);
             if (bare > 0.02) {
-                r.b = Lay(3u, 0.95, 0.85, vec3(0.44, 0.345, 0.255) * mix(0.55, 1.2, fbm3(p * 1.1 + 4.0)));
+                r.b = Lay(3u, 0.95, 0.9, vec3(0.5, 0.4, 0.31) * mix(0.55, 1.2, fbm3(p * 1.1 + 4.0)));
                 r.k = max(r.k * (1.0 - bare), bare);
                 r.sharp = 0.2;
             }
@@ -539,12 +539,12 @@ fn recipe(kind: u32, p: vec3<f32>, st: Strata, loose: f32, up: f32) -> Recipe {
             r.a = Lay(7u, 1.5, 1.0, mix(vec3(0.4, 0.375, 0.34), vec3(0.72, 0.66, 0.58), fbm3(p * 0.8)));
         }
         case 4u: {
-            // 敷砂利：3〜4cmの砕石。よく踏まれたところは、細かい粒が浮いて平らに見える
-            r.a = Lay(7u, mix(0.8, 1.05, step(0.5, loose)), 0.6, vec3(0.6, 0.555, 0.49) * mix(0.62, 1.15, fbm2(p.xz * 0.5)));
-            // 踏み固められた所：泥に埋まった砕石
-            r.b = Lay(3u, 1.25, 0.62, vec3(0.42, 0.395, 0.36) * mix(0.72, 1.12, fbm2(p.xz * 0.9 + 4.0)));
-            r.k = smoothstep(0.34, 0.62, fbm2(p.xz * 0.33 + 7.0) * 0.75 + fbm2(p.xz * 1.9) * 0.3) * 0.9 * (1.0 - loose);
-            r.sharp = 0.25;
+            // 敷砂利：何年も踏まれて、角ばった砕石が土に埋まっている
+            r.a = Lay(3u, 2.6, 0.55, vec3(0.43, 0.42, 0.405) * mix(0.72, 1.14, fbm2(p.xz * 0.5)));
+            // ところどころに、敷き足した新しい砕石
+            r.b = Lay(7u, 0.62, 0.35, vec3(0.47, 0.455, 0.43) * mix(0.75, 1.15, fbm2(p.xz * 0.9 + 4.0)));
+            r.k = max(smoothstep(0.6, 0.72, fbm2(p.xz * 0.41 + 7.0) * 0.75 + fbm2(p.xz * 2.3) * 0.32) * 0.8, loose * 0.7);
+            r.sharp = 0.2;
         }
         // 置き場の砂利についた、重機とダンプの轍
         case 5u: { r.a = Lay(9u, 2.4, 0.8, vec3(0.52, 0.47, 0.4)); }
@@ -572,9 +572,9 @@ fn unseen(sharp: f32, gap: f32) -> f32 { return (0.5 - sharp * 0.5) / (1.0 + gap
 // 画像を混ぜたあとの、種類ごとの仕上げ
 fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     var s = s0;
-    if (kind <= 1u && t.dist < 60.0) {
+    if (kind <= 1u && t.dist < 36.0) {
         // 芝や下草、落ち葉のひとつひとつ。板の草が生えていない所でも、塗った面に見えないように
-        let near = 1.0 - smoothstep(22.0, 60.0, t.dist);
+        let near = 1.0 - smoothstep(16.0, 36.0, t.dist);
         let g = vnoise3(t.p * 52.0) * 0.42 + vnoise3(t.p * 21.0) * 0.33 + s.height * 0.35;
         s.color *= mix(1.0, mix(0.4, 1.6, smoothstep(0.26, 0.8, g)), near);
         s.normal += (vnoise33(t.p * 34.0) - 0.5) * 1.1 * near;
@@ -615,6 +615,9 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
         var grit = 0.5;
         if (near > 0.0) { grit = vnoise2(t.p.xz * 95.0) * 0.6 + vnoise2(t.p.xz * 210.0) * 0.4; }
         s.color *= mix(1.0, 0.42 + grit * 1.16, near);
+        // 骨材の集まり方のむら。少し離れても、のっぺりした灰色にならない
+        let patch_ = vnoise2(t.p.xz * 11.0) * 0.5 + vnoise2(t.p.xz * 29.0) * 0.5 * (1.0 - smoothstep(18.0, 40.0, t.dist));
+        s.color *= mix(0.72, 1.16, smoothstep(0.2, 0.75, patch_));
         s.ao *= mix(1.0, smoothstep(0.1, 0.5, grit) * 0.4 + 0.6, near);
         s.rough = clamp(0.95 - grit * 0.25 * near, 0.6, 1.0);
     }
@@ -639,10 +642,18 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
         s.color *= mix(vec3(1.0), vec3(0.6, 0.56, 0.5), rut);
         s.normal *= 1.0 - rut * 0.35;
         s.height -= rut * 0.2;
+        // 手のひらほどの尺度の細かい粒。近くでは1粒ずつ、離れるとざらつきとして見える
+        let close = 1.0 - smoothstep(18.0, 48.0, t.dist);
+        if (close > 0.0) {
+            let q = fine(3u, t, 0.52);
+            s.color *= mix(1.0, pow(q.k, 2.1) * mix(0.58, 1.2, smoothstep(-0.16, 0.1, q.h)), close);
+            s.normal += q.n * 0.8 * close;
+        }
         // 粒の間は、泥がたまって暗い
-        s.color *= mix(0.5, 1.12, smoothstep(0.12, 0.62, s.height + rut * 0.2));
+        s.color *= mix(0.72, 1.1, smoothstep(0.2, 0.62, s.height + rut * 0.2));
         // 油と泥のしみ
-        s.color *= mix(0.55, 1.08, smoothstep(0.3, 0.55, fbm2(t.p.xz * 0.37 + 33.0)));
+        let stain = fbm2(t.p.xz * 0.23 + 33.0) * 0.6 + fbm2(vec2(t.p.x * 0.8 + t.p.z * 0.6, t.p.z * 0.8 - t.p.x * 0.6) * 0.71) * 0.4;
+        s.color *= mix(0.62, 1.04, smoothstep(0.36, 0.56, stain));
     }
     if (kind == 2u || kind == 3u) {
         // 斜面をすべり落ちた筋、湿ってまだらな土、散らばった石
@@ -659,14 +670,14 @@ fn finish(kind: u32, s0: Surface, t: Tri, st: Strata, fresh: f32) -> Surface {
     if (kind == 8u) {
         if (st.rock == 2u) { s.rough = max(s.rough, 0.55); }
         // 岩の絵を、手のひら大と、身の丈より大きい尺度でも重ねる。遠くでも近くでも、割れ目と欠けが見える
-        let close = 1.0 - smoothstep(14.0, 34.0, t.dist);
+        let close = 1.0 - smoothstep(9.0, 18.0, t.dist);
         if (close > 0.0) {
             let q = fine(select(st.rock, 0u, st.rock == 1u), t, 0.62);
             s.color *= mix(1.0, pow(q.k, 1.6), close);
             s.normal += q.n * 0.75 * close;
             s.ao *= 1.0 - saturate(-q.h * 1.6) * 0.5 * close;
         }
-        let wide_ = smoothstep(5.0, 16.0, t.dist) * (1.0 - smoothstep(180.0, 320.0, t.dist));
+        let wide_ = smoothstep(9.0, 18.0, t.dist) * (1.0 - smoothstep(110.0, 190.0, t.dist));
         if (wide_ > 0.0) {
             let q = fine(1u, t, 7.4);
             s.color *= mix(1.0, pow(q.k, 1.5), 0.85 * wide_);
@@ -772,7 +783,7 @@ fn paint_tracks(s0: Surface, p: vec3<f32>, soft: f32, fw: f32) -> Surface {
 }
 
 // 日に焼けた舗装の色
-const DULL = vec3(0.6, 0.635, 0.69);
+const DULL = vec3(0.5, 0.535, 0.59);
 
 // 路面の線。25cmごとの表を補間するので、マスの形は見えない。
 fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surface {
@@ -1299,6 +1310,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let road = select(in_pave(kinds, part), 1.0, kinds[0] == 7u || kinds[0] == 10u);
     if (road > 0.5 && t.dist < 260.0) {
         s = paint_lines(s, p, t.dx, t.dy);
+        // 坑内の舗装は雨に洗われず、土ぼこりとタイヤの粉をかぶって灰色になる
+        let dust = (1.0 - smoothstep(0.3, 0.9, light.a)) * mix(0.35, 0.75, fbm2(p.xz * vec2(0.9, 0.9)));
+        s.color = mix(s.color, max(s.color, vec3(0.27, 0.268, 0.265)), dust);
         // 路肩に吹き寄せられた落ち葉
         let e = road_edge(p.xz);
         if (e.x < 1.0 && e.y > 0.0) {
@@ -1333,7 +1347,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     s.rough = mix(s.rough, 0.22 + s.rough * 0.25, wet);
     let n = normalize(mix(n0, geo, pool));
     // 重機が走る所の水は、細かい土が混じって底が見えない。澄んだ水は、深い色に沈む
-    s.color = mix(s.color, mix(s.color * vec3(0.34, 0.31, 0.26), vec3(0.088, 0.06, 0.03), f32(is_top > 0.5) * 0.85), pool);
+    s.color = mix(s.color, mix(s.color * vec3(0.34, 0.31, 0.26), vec3(0.082, 0.058, 0.03), f32(is_top > 0.5) * 0.92), pool);
     s.rough = mix(s.rough, 0.04, pool);
     // 広い範囲の色むら
     s.color *= mix(0.82, 1.15, fbm2(p.xz * 0.035));
@@ -1351,7 +1365,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // 坑内では向きのある空の光をやめ、坑口から回り込む光（無彩色）に置き換える
     let cave = 1.0 - smoothstep(0.8, 0.98, light.a);
     pbr.diffuse_occlusion = min(pbr.diffuse_occlusion, vec3(ao)) * (1.0 - cave);
-    pbr.specular_occlusion *= light.a * ao * (1.0 - cave * 0.8);
+    // 水たまりに映るのは空だけではない。まわりの崖と木が、低い空をふさいでいる
+    pbr.specular_occlusion *= light.a * ao * (1.0 - cave * 0.8) * (1.0 - pool * 0.5);
     let sky_in = vec3(0.86, 0.95, 1.06) * light.a * P.vol_size.w * cave;
     var inner = (light.rgb + sky_in) * s.color * ao;
     if (cave > 0.01) {

@@ -14,7 +14,7 @@ struct Prop {
     kind: vec4<f32>,
     base: vec4<f32>,
     // 貼る絵の番号（ground.wesl と同じ並び。負なら無し）、1枚の大きさ（m）、
-    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板、12 用水路の古いコンクリート、13 ガラス）、色の残し方
+    // 質感（0 そのほか、1 コンクリートや石、2 塗った鉄板、3 地の金属、4 瓦、5 木、6 しっくい、7 ゴム、8 岩、9 トタン、10 看板の色や字、11 塗った板、12 用水路の古いコンクリート、13 ガラス、14 運転席の内張り、15 ガードレール）、色の残し方
     skin: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> prop: Prop;
@@ -296,6 +296,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let film = exp(-max(q.y, 0.0) / 0.08) * steep * mix(0.1, 0.25, n) * prop.kind.y;
         base = vec4(mix(base.rgb, vec3(0.2, 0.165, 0.12), film), 1.0);
         pbr.material.perceptual_roughness *= mix(0.9, 1.15, n);
+    }
+    if (class_ == 15u) {
+        // ガードレール：色あせた塗装と亜鉛めっき。波の谷とふちに黒い汚れ、上の面に土ぼこり、ところどころに錆
+        let g = abs(fract(p / 64.0) * 64.0 - 32.0);
+        let n = fbm3(g * vec3(1.3, 5.0, 1.3));
+        let speck = vnoise3(g * 31.0) * 0.6 + vnoise3(g * 83.0) * 0.4;
+        base = vec4(base.rgb * mix(0.7, 1.05, n) * mix(0.86, 1.06, speck), 1.0);
+        let under = smoothstep(0.35, -0.5, gn.y);
+        let grime = saturate(smoothstep(0.42, 0.7, n * 0.6 + speck * 0.3 + up * 0.35) * 0.7 + under * 0.35 * smoothstep(0.35, 0.6, n));
+        base = vec4(mix(base.rgb, vec3(0.075, 0.068, 0.052), grime * 0.75), 1.0);
+        let rust = smoothstep(0.66, 0.74, fbm3(g * vec3(0.7, 2.0, 0.7) + 21.0) + (speck - 0.5) * 0.35);
+        base = vec4(mix(base.rgb, mix(vec3(0.05, 0.022, 0.011), vec3(0.17, 0.08, 0.035), speck), rust * 0.8), 1.0);
+        pbr.material.perceptual_roughness = clamp(mix(0.5, 0.88, max(grime, rust)), 0.3, 1.0);
     }
     if (class_ == 14u) {
         // 運転席の内張り、座席の布：しぼのある細かい面。手や足の触れる所だけ、すれて光る

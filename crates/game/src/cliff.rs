@@ -816,7 +816,7 @@ fn show(
             mats.add(StandardMaterial { base_color: Color::linear_rgba(0.012, 0.011, 0.01, 0.6), base_color_texture: tex, alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, reflectance: 0.0, double_sided: true, cull_mode: None, ..default() })
         })
         .clone();
-    let white = sh.white.get_or_insert_with(|| models.worn("guardpost", Color::srgb(0.76, 0.76, 0.73), &mut props)).clone();
+    let white = sh.white.get_or_insert_with(|| models.worn("guardpost", crate::props::RAIL, &mut props)).clone();
     let rope = models.mesh("net_pin").1;
     let t = sim.world.tick as f32 / 60.0;
     for (j, job) in mission.jobs.iter().enumerate().filter(|(_, j)| j.kind.cliff()) {

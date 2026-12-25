@@ -225,6 +225,9 @@ impl Forest {
 pub const WEEDS: [&str; 12] =
     ["fern_0", "sasa_0", "grass_1", "seedling_0", "grass_0", "mugwort_0", "fleabane_0", "horsetail_0", "plantain_0", "clover_0", "seri_0", "susuki_0"];
 
+/// [`WEEDS`] の次の番号。根元から放射状に茂る、丈のある草株
+pub const TUSSOCK: usize = WEEDS.len();
+
 /// 倒れていく木。
 #[derive(Component)]
 struct Falling {
@@ -1003,7 +1006,29 @@ fn prepare(
         return;
     };
     let Some(weeds) = WEEDS.iter().map(|n| raw(n)).collect::<Option<Vec<_>>>() else { return };
-    let base_plants = [&gr, &gr2, &fern, &sasa, &tall, &herb, &young];
+    // 根元から放射状に茂る草株。1本ずつの草を寄せて作る
+    let bunch = |n: i32, wide: f32, seed: i32| {
+        let mut out = Merge::default();
+        for k in 0..n {
+            let u = |c: i32| rnd(seed + k, c, 61);
+            let a = (k as f32 + u(1) * 0.7) / n as f32 * std::f32::consts::TAU;
+            let away = Vec3::new(a.cos(), 0.0, a.sin());
+            let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + away * (0.25 + 0.4 * u(2))).normalize());
+            let size = 0.75 + 0.5 * u(4);
+            out.add(if u(5) < 0.7 { &gr2 } else { &gr }, Transform::from_translation(away * wide * (0.3 + 0.7 * u(3))).with_rotation(lean * Quat::from_rotation_y(u(6) * 6.3)).with_scale(Vec3::new(size, size * 1.15, size)), |_, _| {});
+        }
+        out.mesh()
+    };
+    let mut weeds = weeds;
+    weeds.push(bunch(7, 0.16, 5));
+    // 野に生える長い草も、2株ずつ寄り合う
+    let pair = bunch(2, 0.1, 40);
+    // 笹は、下のほうにも葉が付く。茎だけが並ぶと、竹馬のように見える
+    let mut low = Merge::default();
+    low.add(&sasa, Transform::default(), |_, _| {});
+    low.add(&thin(&sasa, 2, 1.25), Transform::from_rotation(Quat::from_rotation_y(2.2)).with_scale(Vec3::new(1.05, 0.5, 1.05)), |_, _| {});
+    let sasa = low.mesh();
+    let base_plants = [&gr, &pair, &fern, &sasa, &tall, &herb, &young];
     let plant_tpls = [0, 1, 2, 3].map(|ring| {
         std::array::from_fn(|k| {
             let p = &PLANTS[k];

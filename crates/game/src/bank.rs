@@ -84,6 +84,8 @@ const FINE: f32 = 60.0;
 
 /// 崩れ石のまとまりの種類
 const SCREE: usize = 8;
+/// 崖の足元にたまった、細かい砕けた石のまとまりの種類。番号は `SCREE` の次から
+const RUBBLE: usize = 6;
 
 /// 1つの岩の形。
 struct Shape {
@@ -202,7 +204,7 @@ fn prepare(
         let Some(a) = read(&n[..n.len() - 2]) else { return };
         shapes[usize::from(n.starts_with("rock"))].push(a);
     }
-    let scree = (0..SCREE).map(|i| [merge(&shapes, i as i32, 0.0), merge(&shapes, i as i32, 0.21)]).collect::<Vec<_>>().into_iter().map(|m| m.map(|m| meshes.add(m))).collect();
+    let scree = (0..SCREE + RUBBLE).map(|i| [merge(&shapes, i, 0.0), merge(&shapes, i, if i < SCREE { 0.21 } else { 0.11 })]).collect::<Vec<_>>().into_iter().map(|m| m.map(|m| meshes.add(m))).collect();
     let [a, b] = std::mem::take(&mut tex.0);
     commands.remove_resource::<ScanTextures>();
     let mat = mats.add(ScanMat {
@@ -283,20 +285,38 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
             if matches!(kind(x, z), 2 | 3) && soil(x, z) > 0.5 {
                 continue;
             }
-            // 切り立った面の足元。落ちた小石と土がたまり、草が根を張る。道や砂利のすぐそばまで広がる
-            let back = -n.with_y(0.0).normalize_or(Vec3::X);
-            let foot = pass == 2 && rel > 0.9 && n.y > 0.62 && sim.surface(x + back.x * 2.4, z + back.z * 2.4) > y + 2.8;
-            if foot && !made(0.3) {
-                if n.y < 0.97 && u(20) < 0.7 {
-                    let k = (u(21) * SCREE as f32) as usize % SCREE;
-                    let turn = Quat::from_rotation_arc(Vec3::Y, n) * Quat::from_rotation_y(u(22) * 6.3);
-                    let size = 0.5 + 0.55 * u(23);
-                    items.push(Item::new(sim, 2000 + k, Transform::from_translation(p).with_rotation(turn).with_scale(Vec3::splat(size)), p, u(24), true, size * 0.6));
-                }
-                if u(25) < 0.2 + 0.6 * cloud(x, z, 3.2, 76) {
-                    let kind = [0, 0, 2, 1, 0, 3][(u(26) * 5.99) as usize];
-                    let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + n.with_y(0.0) * 0.6).normalize());
-                    weeds.push((kind, Transform::from_translation(p - Vec3::Y * 0.03).with_rotation(lean * Quat::from_rotation_y(u(27) * 6.3)).with_scale(Vec3::splat(0.8 + 0.8 * u(28)))));
+            // 切り立った面の足元。落ちた小石と土がたまって裾になり、草が根を張る。裾の幅は1mほどしかないので、壁へ向かって探す
+            if pass == 2 && rel > 0.9 {
+                let back = -n.with_y(0.0).normalize_or(Vec3::X);
+                let at = |d: f32| { let q = p + back * d; q.with_y(sim.surface(q.x, q.z)) };
+                // 25cm 進むごとに 45cm より高く上がる所から先が壁
+                let toe = (-6..12).map(|k| k as f32 * 0.25).find(|d| at(d + 0.25).y - at(*d).y > 0.45 && at(d + 1.6).y - at(*d).y > 2.6);
+                if let Some(d) = toe {
+                    let heap = cloud(x, z, 5.5, 77);
+                    let wall = at(d + 1.0);
+                    let hard = |q: Vec3| nets.iter().any(|n| n.distance(q) < 2.6) || matches!(kind(q.x, q.z), 5 | 7..);
+                    for m in 0..if heap > 0.32 && kind(wall.x, wall.z) != 9 { 2 + i32::from(heap > 0.5) } else { 0 } {
+                        let u = |c: i32| rnd(gx * 4 + m, gz, 2200 + c);
+                        // 山の高い所は壁ぎわ、すそは少し外へ広がる
+                        let q = at(d + 0.2 - 1.5 * u(29) * heap) + n.cross(Vec3::Y).normalize_or(Vec3::X) * (u(31) - 0.5) * 1.4;
+                        let q = q.with_y(sim.surface(q.x, q.z));
+                        // 壁の途中には、たまらない
+                        let rise = sim.surface(q.x + back.x * 0.4, q.z + back.z * 0.4) - sim.surface(q.x - back.x * 0.4, q.z - back.z * 0.4);
+                        if !hard(q) && rise < 2.4 && (soil(q.x, q.z) > 0.12 || kind(q.x, q.z) == 4) {
+                            let k = SCREE + (u(21) * RUBBLE as f32) as usize % RUBBLE;
+                            let turn = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y - back * 0.55).normalize()) * Quat::from_rotation_y(u(22) * 6.3);
+                            let size = 0.45 + 0.5 * u(23) * heap;
+                            items.push(Item::new(sim, 2000 + k, Transform::from_translation(q).with_rotation(turn).with_scale(Vec3::splat(size)), q, 0.35 + 0.45 * u(24), true, size * 0.5));
+                        }
+                    }
+                    if u(25) < 0.15 + 0.75 * cloud(x, z, 3.2, 76) {
+                        let q = at(d - 0.7 * u(30));
+                        if !hard(q) && kind(q.x, q.z) != 4 {
+                            let kind = [4, 4, 4, 2, 0, 1][(u(26) * 5.99) as usize];
+                            let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y - back * 0.45).normalize());
+                            weeds.push((kind, Transform::from_translation(q - Vec3::Y * 0.03).with_rotation(lean * Quat::from_rotation_y(u(27) * 6.3)).with_scale(Vec3::splat(0.7 + 0.7 * u(28)))));
+                        }
+                    }
                 }
             }
             if n.y > if river.is_some() { 0.93 } else { 0.84 } && rel > 1.2 {
@@ -368,7 +388,7 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
                             let v = |c: i32| rnd(gx * 16 + k, gz, 1500 + c);
                             let q = Vec2::new(x + (v(0) - 0.5) * 1.7, z + (v(1) - 0.5) * 1.7);
                             let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + n.with_y(0.0) * 0.9).normalize());
-                            let kind = [0, 0, 2, 2, 1, 3][((cloud(x, z, 5.0, 74) * 0.7 + v(2) * 0.45) * 5.9).clamp(0.0, 5.0) as usize];
+                            let kind = [0, 4, 2, 4, 1, 3][((cloud(x, z, 5.0, 74) * 0.7 + v(2) * 0.45) * 5.9).clamp(0.0, 5.0) as usize];
                             let at = Transform::from_translation(Vec3::new(q.x, sim.surface(q.x, q.y) - 0.03, q.y)).with_rotation(lean * Quat::from_rotation_y(v(3) * 6.3)).with_scale(Vec3::splat(0.75 + 0.8 * v(4)));
                             weeds.push((kind, at));
                         }
@@ -381,12 +401,13 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
 }
 
 /// 崩れてたまった石のひとまとまりを作る。真ん中ほど込み合い、大きい石は少ない。`least`（m）より小さい石は省く。
-fn merge(shapes: &Shapes, seed: i32, least: f32) -> Mesh {
+fn merge(shapes: &Shapes, kind: usize, least: f32) -> Mesh {
+    let (seed, fine) = (kind as i32, kind >= SCREE);
     let (mut pos, mut nor, mut uv, mut uv1, mut idx) = (vec![], vec![], vec![], vec![], vec![]);
-    for k in 0..15 {
+    for k in 0..if fine { 44 } else { 15 } {
         let v = |c: i32| rnd(seed * 64 + k, c, 1400);
         let s = &shapes[1][(v(3) * shapes[1].len() as f32) as usize % shapes[1].len()];
-        let size = 0.12 + 0.55 * v(2).powi(3);
+        let size = if fine { 0.06 + 0.36 * v(2).powi(3) } else { 0.12 + 0.55 * v(2).powi(3) };
         if size < least {
             continue;
         }
@@ -415,7 +436,7 @@ fn merge(shapes: &Shapes, seed: i32, least: f32) -> Mesh {
 fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, machines: Res<Machines>, forest: Res<Forest>, players: Res<Players>, mission: Res<Mission>, cams: Query<&Transform, With<MainCamera>>, mut meshes: ResMut<Assets<Mesh>>) {
     let b = &mut *bank;
     if b.weeds.is_empty() {
-        b.weeds = (0..4).map(|k| { let (m, mat) = forest.weed(k); (m.map(|m| meshes.add(m)), mat) }).collect();
+        b.weeds = [0, 1, 2, 3, crate::foliage::TUSSOCK].into_iter().map(|k| { let (m, mat) = forest.weed(k); (m.map(|m| meshes.add(m)), mat) }).collect();
     }
     if b.epoch != sim.epoch {
         b.epoch = sim.epoch;
@@ -457,16 +478,17 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, 
         } else if i == look || i == look + 1 || (i + look).is_multiple_of(8) && players.0.iter().any(|q| q.pos.xz().distance(mid) < 40.0) || tools.iter().any(|q| q.xz().distance(mid) < SIDE) {
             let at = |v: f32| ((v * 4.0).round().max(0.0) as usize).min(sim.world.terrain.size - 1);
             let nets: Vec<Vec3> = nets.iter().filter(|n| n.xz().distance(mid) < SIDE + 4.0).copied().collect();
-            let same = |q: Vec3, y: f32| (sim.surface(q.x, q.z) - y).abs() < 0.3 && !matches!(kind_of(sim.world.terrain.meta[at(q.z) * sim.world.terrain.size + at(q.x)]), 4 | 5 | 7..) && !nets.iter().any(|n| n.distance(q) < 3.0);
+            // 崖の裾の石だけは、砂利の上まで転がり出ている
+            let same = |q: Vec3, y: f32, out: bool| (sim.surface(q.x, q.z) - y).abs() < 0.3 && !matches!(kind_of(sim.world.terrain.meta[at(q.z) * sim.world.terrain.size + at(q.x)]), 5 | 7..) && (out || kind_of(sim.world.terrain.meta[at(q.z) * sim.world.terrain.size + at(q.x)]) != 4) && !nets.iter().any(|n| n.distance(q) < 3.0);
             let (a, w) = (p.items.len(), p.weeds.len());
             p.items.retain(|i| {
                 let hit = i.shape < 2000 && tools.iter().any(|q| q.distance(i.foot) < i.r.min(1.6) + 0.5);
                 if hit {
                     b.broken.insert(spot(i.foot));
                 }
-                !hit && same(i.foot, i.foot.y) && i.rests(&sim) && !i.near(&nets)
+                !hit && same(i.foot, i.foot.y, i.shape >= 2000 + SCREE) && i.rests(&sim) && !i.near(&nets)
             });
-            p.weeds.retain(|(_, t)| same(t.translation, t.translation.y));
+            p.weeds.retain(|(_, t)| same(t.translation, t.translation.y, false));
             if (a, w) != (p.items.len(), p.weeds.len()) {
                 p.state = State::Changed;
                 redo.push(*key);
@@ -532,7 +554,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, 
                 }
             }
             for (kind, at) in &weeds {
-                let (mesh, mat) = &b.weeds[*kind % 4];
+                let (mesh, mat) = &b.weeds[*kind];
                 // 現れる距離を株ごとにずらす。同じ距離でそろって出ると、近づいたときに目に付く
                 for (k, r) in two(FINE - 8.0 - 22.0 * crate::foliage::rnd((at.translation.x * 16.0) as i32, (at.translation.z * 16.0) as i32, 7)).into_iter().enumerate() {
                     p.fine.push(commands.spawn((Mesh3d(mesh[k].clone()), MeshMaterial3d(mat.clone()), *at, r, NotShadowCaster)).id());
