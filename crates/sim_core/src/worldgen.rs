@@ -27,6 +27,8 @@ pub struct Road {
     /// 中心線（g単位の x, z と、0.01mm の高さ）
     pub points: Vec<[i64; 3]>,
     pub half: i64,
+    /// 使われなくなった細い旧道か
+    pub old: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +70,10 @@ pub enum SiteKind {
     Cliff,
     /// 崖の道と、短いトンネル
     Deep,
+    /// 細い旧道と、曲がった古い隧道を広げる
+    Old,
+    /// 旧道のつづら折りを広げる
+    Bends,
 }
 impl SiteKind {
     /// 崖の仕事があるか
@@ -76,7 +82,11 @@ impl SiteKind {
     }
     /// 山を貫くか
     pub fn bore(self) -> bool {
-        self != SiteKind::Cliff
+        !matches!(self, SiteKind::Cliff | SiteKind::Bends)
+    }
+    /// 古い道を広げる仕事か
+    pub fn widen(self) -> bool {
+        matches!(self, SiteKind::Old | SiteKind::Bends)
     }
 }
 #[derive(Clone, Debug)]
@@ -91,6 +101,10 @@ pub struct Place {
     pub yard_half: [i64; 2],
     /// おすすめの道筋。杭や自動操作が使うだけで、このとおりに作らなくてよい
     pub line: Vec<[i64; 3]>,
+    /// 広げる前の、細い道の中心線。1m ごと
+    pub old: Vec<[i64; 3]>,
+    /// 古い隧道の両端。`old` の点の番号
+    pub mouths: Option<[usize; 2]>,
 }
 impl Place {
     /// 崖の道で、置き場から工事の起点へ出る砂利の道の、両端。
@@ -229,7 +243,7 @@ pub struct Features {
     pub canals: Vec<Canal>,
 }
 
-fn isqrt64(v: i64) -> i64 {
+pub(crate) fn isqrt64(v: i64) -> i64 {
     if v <= 0 {
         return 0;
     }
@@ -244,7 +258,7 @@ fn isqrt64(v: i64) -> i64 {
 }
 
 /// 折れ線までの距離、いちばん近い点の高さ、始点からの割合の番号。
-fn polyline(q: [i64; 2], line: &[[i64; 3]]) -> (i64, i64) {
+pub(crate) fn polyline(q: [i64; 2], line: &[[i64; 3]]) -> (i64, i64) {
     let mut best = (i64::MAX, 0);
     for s in line.windows(2) {
         let (a, b) = (s[0], s[1]);
@@ -261,7 +275,7 @@ fn polyline(q: [i64; 2], line: &[[i64; 3]]) -> (i64, i64) {
 }
 
 /// 折れ線をなめらかな曲線に直す（中点どうしをつなぐ2次曲線）。
-fn smooth(points: &[[i64; 3]], steps: i64) -> Vec<[i64; 3]> {
+pub(crate) fn smooth(points: &[[i64; 3]], steps: i64) -> Vec<[i64; 3]> {
     let mut out = vec![points[0]];
     for i in 1..points.len() - 1 {
         let mid = |a: [i64; 3], b: [i64; 3]| [0, 1, 2].map(|k| (a[k] + b[k]) / 2);
@@ -280,7 +294,7 @@ fn smooth(points: &[[i64; 3]], steps: i64) -> Vec<[i64; 3]> {
     out
 }
 
-fn mix(a: i64, b: i64, t: i64) -> i64 {
+pub(crate) fn mix(a: i64, b: i64, t: i64) -> i64 {
     a + ((b - a) * t >> 16)
 }
 
@@ -418,6 +432,10 @@ fn river_x(z: i64, seed: u32) -> i64 {
 fn base_level(z: i64) -> i64 {
     let up = (560 * MG - z).clamp(0, 900 * MG);
     48 * MH - (z - (256 + S) * MG) * 11 / 1000 * MH / MG + up * 9 / 1000 * MH / MG
+}
+/// 峠道のふもと。里の北の谷の奥の高さ。
+fn foot() -> i64 {
+    base_level(640 * MG) + 36 * MH / 10
 }
 /// 峡谷の中で、支流が合わさる開けた所。
 const JOIN_Z: i64 = 282;
@@ -694,7 +712,7 @@ fn make(cfg: Config) -> crate::cache::Made {
                 h = mix(h, mix(cliff, h.max(cliff - 14 * MH), smoothstep(26 * MG, 60 * MG, d)), k);
             }
         }
-        (h, rough)
+        (crate::pass::shape(gx, gz, h, foot(), seed), rough)
     });
     let (mut fine, hard): (Vec<i64>, Vec<i64>) = cells.into_iter().unzip();
     erode(&mut fine, n, 1, 90_000, 60, seed ^ 0x42, &|i| hard[i] / 2);
@@ -704,6 +722,9 @@ fn make(cfg: Config) -> crate::cache::Made {
     let mut w = World::from_terrain(cfg, t);
     for r in &feat.roads {
         lay_existing_road(&mut w, r);
+    }
+    for q in &feat.places {
+        crate::pass::dig_old(&mut w, q, seed);
     }
     // 置いた直後に崩れる場所がなくなるまで落ち着かせる
     w.terrain.active.fill(true);
@@ -782,7 +803,7 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
     // 本道：峡谷の入口から、南の谷へ下りて、谷沿いに続く
     let mut main = vec![a2, shelf(540, 22, 84), shelf(570, 26, 66), shelf(604, 34, 44)];
     main.extend((2..=9).map(|k| so(126 + (gnoise(k * 64 * MG, 5, 170 * MG, seed ^ 0x62) * 20 >> 16), k * 64, 7)));
-    f.roads.push(Road { points: smooth(&main, 10), half: 11 * MG / 4 });
+    f.roads.push(Road { points: smooth(&main, 10), half: 11 * MG / 4, old: false });
     // 工事が止まったままの分岐
     let mid = f.roads[0].points.iter().min_by_key(|q| (q[1] - (236 + S) * MG).abs()).copied().unwrap();
     let (mx, mh) = (mid[0] / MG, mid[2]);
@@ -790,7 +811,7 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
     end[2] = end[2].max(mh);
     f.roads.push(Road {
         points: smooth(&[mid, [(mx + 6) * MG, (250 + S) * MG, mh], [150 * MG, (252 + S) * MG, (mh + end[2]) / 2], end], 10),
-        half: 11 * MG / 4,
+        half: 11 * MG / 4, old: false
     });
     // 集落の道
     let goal = so(314, 258, 5);
@@ -808,12 +829,14 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
             ],
             10,
         ),
-        half: 9 * MG / 4,
+        half: 9 * MG / 4, old: false
     });
+    // 奥の集落の道の端まで、峠を越えてつなぐ
+    let pass = crate::pass::Pass::new(foot(), on(604, 240, 6), &ground);
     let fork = f.roads[2].points[18];
     f.roads.push(Road {
-        points: smooth(&[fork, so(398, 236, 6), so(418, 212, 6), so(424, 176, 6)], 10),
-        half: 7 * MG / 4,
+        points: smooth(&[fork, so(398, 236, 6), so(418, 212, 6), so(424, 176, 6), so(427, 154, 6), pass.bends[1][0]], 10),
+        half: 7 * MG / 4, old: false
     });
     f.places.push(Place {
         kind: SiteKind::Tunnel,
@@ -823,6 +846,8 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
         yard: [199 * MG, (252 + S) * MG, end[2] + 16 * MH / 10],
         yard_half: [13 * MG, 17 * MG],
         line: vec![end, goal],
+        old: Vec::new(),
+        mouths: None,
     });
 
     // 川合（かわい）。支流が合わさる開けた所を通る、短い道
@@ -847,8 +872,8 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
         .collect();
     let line3 = smooth(&bank, 4);
     let (a3, b3) = (line3[0], line3[line3.len() - 1]);
-    f.roads.push(Road { points: smooth(&[b2, shelf(332, 23, 108), [(k + 40) * MG, 312 * MG, lv(100)], [(k + 54) * MG, 296 * MG, lv(104)], [(k + 57) * MG, 276 * MG, (lv(104) + a3[2]) / 2], a3], 10), half: 5 * MG / 2 });
-    f.places.push(Place { kind: SiteKind::Cliff, name: "川沿いの崖の道", start: a2, goal: b2, yard: { let q = shelf(548, 43, 84); [q[0], q[1], q[2]] }, yard_half: [11 * MG, 15 * MG], line: cliff });
+    f.roads.push(Road { points: smooth(&[b2, shelf(332, 23, 108), [(k + 40) * MG, 312 * MG, lv(100)], [(k + 54) * MG, 296 * MG, lv(104)], [(k + 57) * MG, 276 * MG, (lv(104) + a3[2]) / 2], a3], 10), half: 5 * MG / 2, old: false });
+    f.places.push(Place { kind: SiteKind::Cliff, name: "川沿いの崖の道", start: a2, goal: b2, yard: { let q = shelf(548, 43, 84); [q[0], q[1], q[2]] }, yard_half: [11 * MG, 15 * MG], line: cliff, old: Vec::new(), mouths: None });
     // 奥の集落からの道は、谷を下って、工事の終わりの所まで来ている
     let mut inner: Vec<[i64; 3]> = vec![b3];
     for x in [446, 470] {
@@ -856,8 +881,24 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
         inner.push([q[0] - 2 * MG, q[1] + 10 * MG, q[2] + 65 * MH / 10]);
     }
     inner.extend([on(492, 226, 6), on(512, 238, 6), on(540, 254, 6), on(574, 256, 6), on(604, 240, 6)]);
-    f.roads.push(Road { points: smooth(&inner, 10), half: 2 * MG });
-    f.places.push(Place { kind: SiteKind::Deep, name: "奥の集落への道", start: a3, goal: b3, yard: [(k + 74) * MG, 278 * MG, lv(104)], yard_half: [10 * MG, 11 * MG], line: line3 });
+    f.roads.push(Road { points: smooth(&inner, 10), half: 2 * MG, old: false });
+    f.places.push(Place { kind: SiteKind::Deep, name: "奥の集落への道", start: a3, goal: b3, yard: [(k + 74) * MG, 278 * MG, lv(104)], yard_half: [10 * MG, 11 * MG], line: line3, old: Vec::new(), mouths: None });
+
+    // ---- 古い峠道：場所4（隧道）と、場所5（つづら折り） ----
+    let old = |points: &[[i64; 3]]| Road { points: points.to_vec(), half: crate::pass::OLD_HALF, old: true };
+    let [a, b] = pass.mouths;
+    f.roads.push(old(&pass.bends[1]));
+    f.roads.push(Road { points: pass.link.clone(), half: 9 * MG / 4, old: false });
+    f.roads.push(old(&pass.old[1][..=a]));
+    f.roads.push(old(&pass.old[1][b..]));
+    f.roads.push(Road { points: pass.north.clone(), half: 2 * MG, old: false });
+    let ends = |l: &[[i64; 3]]| (l[0], l[l.len() - 1]);
+    let [line, thin] = pass.old;
+    let (start, goal) = ends(&line);
+    f.places.push(Place { kind: SiteKind::Old, name: "古い峠の隧道", start, goal, yard: [443 * MG, 552 * MG, start[2] - MH], yard_half: [9 * MG, 11 * MG], line, old: thin, mouths: Some([a, b]) });
+    let [line, thin] = pass.bends;
+    let (start, goal) = ends(&line);
+    f.places.push(Place { kind: SiteKind::Bends, name: "つづら折り", start, goal, yard: [402 * MG, 653 * MG, start[2] - MH / 10], yard_half: [10 * MG, 11 * MG], line, old: thin, mouths: None });
     f.stream = stream;
     f.stream_half = 2 * MG;
 
@@ -1019,7 +1060,8 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
     let stream_l = Line::new(&stream_pts, 14 * MG);
     let spur_pts: Vec<_> = feat.places.iter().filter_map(Place::spur).collect();
     let spurs: Vec<Line> = spur_pts.iter().map(|p| Line::new(p, 11 * MG)).collect();
-    let roads: Vec<(Line, i64)> = feat.roads.iter().map(|r| (Line::new(&r.points, r.half + 9 * MG), r.half)).collect();
+    // 道のわきを山へなじませる幅。旧道は、せまい棚を切っただけ
+    let roads: Vec<(Line, i64, i64, bool)> = feat.roads.iter().map(|r| { let far = r.half + if r.old { 5 } else { 9 } * MG; (Line::new(&r.points, far), r.half, far, r.old) }).collect();
     let track_pts = farm_tracks(&feat.canals, &feat.roads);
     let tracks: Vec<Line> = track_pts.iter().map(|p| Line::new(p, 16 * MG / 5)).collect();
     let lane_pts = if full { lanes(&feat.roads, &sites) } else { Vec::new() };
@@ -1159,7 +1201,7 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                 let y = q.yard;
                 let d = ((gx - y[0]).abs() - q.yard_half[0]).max((gz - y[1]).abs() - q.yard_half[1]);
                 // 沢や川の側は、削りも盛りもしない
-                if d >= 9 * MG || gx <= y[0] - q.yard_half[0] - 2 * MG {
+                if d >= 9 * MG || !q.kind.widen() && gx <= y[0] - q.yard_half[0] - 2 * MG {
                     // 崖の道の置き場と本道の間に、山を薄い板のように切り残さない。端は斜面にして山へつなぐ
                     let past = (gz - y[1]).abs() - q.yard_half[1];
                     if q.kind == SiteKind::Cliff && past < 14 * MG && gx <= y[0] - q.yard_half[0] - 2 * MG && gx > y[0] - 60 * MG {
@@ -1186,16 +1228,21 @@ fn build(cfg: Config, fine: &[i64], n: usize, mut feat: Features) -> (Terrain, F
                 }
             }
             // 道。沢の上には架けず、手前で終わる
-            for (line, half) in &roads {
+            for (line, half, far, old) in &roads {
                 let Some((d, lv)) = line.near(at) else {
                     continue;
                 };
-                if d < half + 9 * MG {
+                if d < *far {
                     let over = gully_l.near(at).map_or(20 * MG, |g| (g.0 - 5 * MG).max(0));
                     let cover = smoothstep(0, 4 * MG, over);
-                    let v = mix(lv, h, smoothstep(half + 3 * MG / 4, half + 9 * MG, d));
+                    let v = mix(lv, h, smoothstep(half + 3 * MG / 4, *far, d));
                     h = mix(h, v, cover);
-                    if d < half + 3 * MG / 4 && cover == ONE {
+                    if *old && d < half + MG * 6 / 10 + patch * MG / ONE / 2 {
+                        // 手入れのない路肩。落ち葉と土がたまり、草が生える
+                        kind = if patch > 0 { Kind::Dirt } else { Kind::Grass };
+                        soil = soil.max(MH / 3);
+                        moist = 150;
+                    } else if !old && d < half + 3 * MG / 4 && cover == ONE {
                         kind = Kind::Gravel;
                         soil = soil.max(MH / 3);
                         moist = 50;
@@ -1344,7 +1391,7 @@ fn lay_existing_road(w: &mut World, r: &Road) {
             let at = [s[0][0] + dx * k / steps, s[0][1] + dz * k / steps];
             let y = s[0][2] + (s[1][2] - s[0][2]) * k / steps;
             let grade = ((s[1][2] - s[0][2]) * 1024 / MH * MG / len) as i16;
-            w.pave_initial([at[0] as i32, h_to_g(y as i32), at[1] as i32], dir, half, grade);
+            w.pave_initial([at[0] as i32, h_to_g(y as i32), at[1] as i32], dir, half, grade, if r.old { crate::world::ANCIENT_ROAD } else { crate::world::OLD_ROAD });
         }
     }
 }
@@ -1483,9 +1530,9 @@ pub fn macro_at(macro_h: &[i32], x: f32, z: f32) -> f32 {
 }
 
 impl World {
-    fn pave_initial(&mut self, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16) {
+    fn pave_initial(&mut self, at: [i32; 3], dir: [i16; 2], half: [u16; 2], grade: i16, age: u8) {
         let before = self.ledger;
-        self.pave_rect((255, 255), at, dir, half, grade, crate::world::OLD_ROAD);
+        self.pave_rect((255, 255), at, dir, half, grade, age);
         self.ledger = before; // 最初からある道は帳簿に入れない
         self.feedback.clear();
     }

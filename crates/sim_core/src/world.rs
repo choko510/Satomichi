@@ -27,6 +27,8 @@ pub const PAVE_THICK: i32 = 8_000;
 /// 敷いたばかりの舗装と、昔からある舗装の見分け。
 pub const FRESH_ROAD: u8 = 255;
 pub const OLD_ROAD: u8 = 128;
+/// 使われなくなった細い旧道。ひび割れ、コケと草が入っている
+pub const ANCIENT_ROAD: u8 = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum CollapseMode {
@@ -296,7 +298,7 @@ impl World {
         (((t + 1) * q >> 8) - (t * q >> 8)) as i32
     }
 
-    fn dig(&mut self, who: Who, shape: &Shape, power: u16, sink: Sink) {
+    pub(crate) fn dig(&mut self, who: Who, shape: &Shape, power: u16, sink: Sink) {
         if sink == Sink::Bucket && self.buckets.get(&who.1).copied().unwrap_or(0) >= BUCKET_CAP {
             return;
         }

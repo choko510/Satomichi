@@ -32,6 +32,8 @@ fn main() {
     };
     for p in &f.places {
         for q in p.line.windows(2) { for k in 0..12 { dot(q[0][0] + (q[1][0] - q[0][0]) * k / 12, q[0][1] + (q[1][1] - q[0][1]) * k / 12, [230, 60, 40], 1); } }
+        for q in &p.old { dot(q[0], q[1], [250, 200, 60], 0); }
+        if let Some(m) = p.mouths { for k in m { let q = p.old[k]; dot(q[0], q[1], [255, 0, 255], 4); println!("口 {}m ({},{},{:.1})", k, q[0] / 1024, q[1] / 1024, q[2] as f64 / 1e5); } }
         dot(p.start[0], p.start[1], [255, 40, 40], 5);
         dot(p.goal[0], p.goal[1], [40, 80, 255], 5);
         dot(p.yard[0], p.yard[1], [255, 220, 40], 5);

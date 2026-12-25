@@ -9,6 +9,7 @@ pub mod edit;
 pub mod flow;
 pub mod geology;
 pub mod noise;
+pub mod pass;
 pub mod save;
 pub mod shape;
 pub mod soil;

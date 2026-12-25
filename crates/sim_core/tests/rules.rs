@@ -873,3 +873,60 @@ fn 山は木でおおわれる() {
     let bald = full.iter().filter(|i| trees[**i] < 3).count();
     assert!(full.len() > 1000 && bald * 100 < full.len(), "禿げた区画 {bald} / {}", full.len());
 }
+
+/// 古い峠道：細い旧道と曲がった隧道が、はじめから端から端まで通れて、里と奥の集落をつなぐ。
+#[test]
+fn 古い峠道は細いまま通り抜けられる() {
+    use sim_core::worldgen::SiteKind;
+    let (mut w, f) = sim_core::worldgen::generate(Config::default());
+    let (g, mh) = (METER_G as i64, METER as i64);
+    // 昔の仕事は帳簿に入れない。崩れる予告も出ていない
+    assert_eq!(w.ledger, Ledger::default());
+    assert!(w.conveyor.queue == 0 && w.ceiling.weak.is_empty() && w.ceiling.check.is_empty());
+    let dist = |a: [i64; 3], b: [i64; 3]| ((a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2)).isqrt();
+    let len = |l: &[[i64; 3]]| l.windows(2).map(|s| dist(s[0], s[1])).sum::<i64>() / g;
+    let old = f.places.iter().find(|p| p.kind == SiteKind::Old).expect("隧道の場所");
+    let bends = f.places.iter().find(|p| p.kind == SiteKind::Bends).expect("つづら折りの場所");
+    let [a, b] = old.mouths.unwrap();
+    assert!((100..135).contains(&len(&old.old[a..=b])), "隧道の長さ {}m", len(&old.old[a..=b]));
+    assert!((50..90).contains(&len(&old.old[..=a])), "手前の旧道 {}m", len(&old.old[..=a]));
+    assert!((240..330).contains(&len(&bends.line)), "つづら折り {}m", len(&bends.line));
+    for p in [old, bends] {
+        let mut last = p.old[0][2];
+        for (k, q) in p.old.iter().enumerate() {
+            let (x, z) = ((q[0] / 256) as i32, (q[1] / 256) as i32);
+            // 足元は、計画の高さから 25cm 以内。1m で 16cm を超えて上がらない
+            let y = w.ground(x, z, q[2] as i32 + METER / 2) as i64;
+            assert!((y - q[2]).abs() < mh / 4, "{} {k}m 床が {}cm ずれている", p.name, (y - q[2]) * 100 / mh);
+            assert!((q[2] - last).abs() <= mh * 16 / 100, "{} {k}m が急すぎる：1m で {}cm", p.name, (q[2] - last) * 100 / mh);
+            last = q[2];
+            // 車（幅1.5m、高さ2.6m）が通れて、広くはない
+            let r = { let (s, e) = (p.old[k.saturating_sub(1)], p.old[(k + 1).min(p.old.len() - 1)]); let l = dist(s, e).max(1); [-(e[1] - s[1]) * 1024 / l, (e[0] - s[0]) * 1024 / l] };
+            let free = |off: i64, up: i64| !w.solid([q[0] + r[0] * off * g / 102400, q[2] * g / mh + up * g / 100, q[1] + r[1] * off * g / 102400].map(|v| v as i32));
+            for off in [-100, 0, 100] {
+                assert!(free(off, 100) && (off != 0 || free(0, 260)), "{} {k}m がふさがっている", p.name);
+            }
+            if p.mouths.is_some_and(|[a, b]| (a + 18..b - 14).contains(&k)) {
+                assert!(!free(-215, 120) && !free(215, 120) && !free(0, 400), "{k}m がもう広い");
+                assert!(w.terrain.height_clamped(x, z) as i64 > q[2] + 5 * mh, "{k}m の土かぶりが薄い");
+            }
+            assert!(f.trees.iter().all(|t| dist([t.x as i64, t.z as i64, 0], *q) > g * 3 / 2 || p.mouths.is_some_and(|[a, b]| (a..=b).contains(&k))), "{} {k}m に木がある", p.name);
+        }
+    }
+    // 昔の舗装は、新しい舗装と見分けられる
+    let q = old.old[10];
+    let i = w.terrain.idx((q[0] / 256) as i32, (q[1] / 256) as i32);
+    assert!(w.terrain.kind(i) == Kind::Asphalt && soil::compaction_of(w.terrain.meta[i]) == sim_core::world::ANCIENT_ROAD);
+    // 道はつながっている：里 → つづら折り → 峠 → 奥の集落
+    for (x, y) in [(3, 6), (6, 7), (7, 8), (9, 10)] {
+        let (p, q) = (f.roads[x].points.last().unwrap(), f.roads[y].points[0]);
+        assert!(dist(*p, q) < g && (p[2] - q[2]).abs() < mh / 10, "道 {x} と {y} が離れている");
+    }
+    assert!(dist(*f.roads[10].points.last().unwrap(), *f.roads[5].points.last().unwrap()) < g);
+    // 放っておいても崩れない
+    let before = w.terrain.checksum();
+    for _ in 0..200 {
+        w.step(&[]);
+    }
+    assert_eq!(before, w.terrain.checksum());
+}
