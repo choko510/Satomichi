@@ -13,7 +13,7 @@ use bevy::{
     prelude::*,
 };
 use sim_core::METER;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 /// 覆工の内側の形（m）。側壁は縦、上は半円の馬蹄形。
@@ -655,6 +655,11 @@ fn block_mesh(road: &[Sta], b: &Block, born: f32) -> Mesh {
     let part: Vec<Frame> = list.iter().map(|f| f.0).collect();
     let mut s = Shape::default();
     s.smooth(&part, &horseshoe(), [0.0, born, 0.0, 1.0]);
+    // 天井の灯りの配線を通す管
+    let hang = |a: f32, r: f32| Vec2::from_angle(a) * r + Vec2::Y * SPRING;
+    let (a, tube) = (PI * 0.44, 0.045);
+    let ring: Vec<Vec2> = (0..=8).rev().map(|k| hang(a, WALL - 0.075) + Vec2::from_angle(TAU * k as f32 / 8.0) * tube).collect();
+    s.sweep(&part, &ring, [0.4, -1.0, 0.0, 1.0]);
     // 外側。山から張り出したところで見える
     let r = WALL + 0.45;
     let mut shell = vec![Vec2::new(-r, -0.6)];

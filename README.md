@@ -5,6 +5,7 @@
 ![坑内](shots/tunnel.jpg)
 ![里](shots/village.jpg)
 ![川沿いの崖の道](shots/cliff.jpg)
+![崖の道の作業場](shots/site.jpg)
 ![奥の集落への道](shots/inner.jpg)
 ![古い峠の隧道（着工前と開通後）](shots/old.jpg)
 ![つづら折り](shots/bends.jpg)

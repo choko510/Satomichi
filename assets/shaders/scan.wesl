@@ -61,8 +61,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let spread = fbm3(p * 0.55 + 7.0) * 0.62 + vnoise3(p * 5.0) * 0.2;
         moss = smoothstep(0.62, 0.8, spread + saturate(n.y) * 0.34 - b.a * 0.06) * (1.0 - soaked);
         if (moss > 0.0) {
-            let green = mix(vec3(0.045, 0.062, 0.018), vec3(0.1, 0.1, 0.028), vnoise3(p * 1.7 + 3.0));
-            color = mix(color, green * (0.55 + 0.9 * vnoise3(p * 38.0)), moss * 0.85);
+            // 点々とした株が寄り集まって広がる
+            let clump = vnoise3(p * 6.1) * 0.4 + vnoise3(p * 17.0) * 0.35 + vnoise3(p * 46.0) * 0.25;
+            moss *= smoothstep(0.5, 0.58, clump + (moss - 0.62) * 0.5 - (b.a - 0.6) * 0.3);
+            color = mix(color, mix(vec3(0.022, 0.031, 0.01), vec3(0.085, 0.092, 0.027), clump) * 1.1, moss * 0.85);
         }
     }
     rough = mix(rough, 0.96, moss);

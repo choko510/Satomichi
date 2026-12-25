@@ -326,7 +326,7 @@ fn run(
 }
 
 /// 目がいちばん暗さに慣れたときの露出。満月の夜道が、暗いなりに見分けられる明るさ。
-const NIGHT: f32 = -2.0;
+const NIGHT: f32 = -2.5;
 
 /// 目の慣れ。見ている先の明るさに、ゆっくり露出を合わせる。
 fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLook>, sim: Option<Res<Sim>>, time: Res<Time<Real>>, spots: Query<(&GlobalTransform, &SpotLight, &InheritedVisibility)>, mut cams: Query<(&GlobalTransform, &mut Exposure, &mut AtmosphereSettings), With<MainCamera>>) {
@@ -387,7 +387,7 @@ fn expose(mut cave: ResMut<CaveLight>, sky: Res<Sky>, mut look: ResMut<GroundLoo
             };
             for (p, w, add) in [(eye.lerp(end, 0.4), 0.6, 0.0), (end, 1.0, direct)] {
                 let l = cave.sample(p);
-                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w <= 0.98 { 1.0 } else if lit { 1.9 } else { 1.0 };
+                let lux = (l.x + l.y + l.z) / 3.0 + add + l.w * day * if l.w <= 0.98 { 1.0 } else if lit { 1.9 } else { 0.62 };
                 want += (lux.max(0.1) / 2.5).log2() * w;
                 n += w;
             }

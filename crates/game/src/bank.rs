@@ -277,6 +277,28 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
                 continue;
             }
             let n = Vec3::new(sim.surface(x - 1.0, z) - sim.surface(x + 1.0, z), 2.0, sim.surface(x, z - 1.0) - sim.surface(x, z + 1.0)).normalize();
+            let made = |r: f32| (0..8).any(|k| { let a = k as f32 * 0.785; matches!(kind(x + a.cos() * r, z + a.sin() * r), 4 | 5 | 7..) });
+            let p = Vec3::new(x, y, z);
+            // 積んだばかりの土やずりには、まだ何も生えない
+            if matches!(kind(x, z), 2 | 3) && soil(x, z) > 0.5 {
+                continue;
+            }
+            // 切り立った面の足元。落ちた小石と土がたまり、草が根を張る。道や砂利のすぐそばまで広がる
+            let back = -n.with_y(0.0).normalize_or(Vec3::X);
+            let foot = pass == 2 && rel > 0.9 && n.y > 0.62 && sim.surface(x + back.x * 2.4, z + back.z * 2.4) > y + 2.8;
+            if foot && !made(0.3) {
+                if n.y < 0.97 && u(20) < 0.7 {
+                    let k = (u(21) * SCREE as f32) as usize % SCREE;
+                    let turn = Quat::from_rotation_arc(Vec3::Y, n) * Quat::from_rotation_y(u(22) * 6.3);
+                    let size = 0.5 + 0.55 * u(23);
+                    items.push(Item::new(sim, 2000 + k, Transform::from_translation(p).with_rotation(turn).with_scale(Vec3::splat(size)), p, u(24), true, size * 0.6));
+                }
+                if u(25) < 0.2 + 0.6 * cloud(x, z, 3.2, 76) {
+                    let kind = [0, 0, 2, 1, 0, 3][(u(26) * 5.99) as usize];
+                    let lean = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + n.with_y(0.0) * 0.6).normalize());
+                    weeds.push((kind, Transform::from_translation(p - Vec3::Y * 0.03).with_rotation(lean * Quat::from_rotation_y(u(27) * 6.3)).with_scale(Vec3::splat(0.8 + 0.8 * u(28)))));
+                }
+            }
             if n.y > if river.is_some() { 0.93 } else { 0.84 } && rel > 1.2 {
                 continue;
             }
@@ -284,12 +306,10 @@ fn plan(sim: &Sim, shapes: &Shapes, (cx, cz): (i32, i32), line: &[(Vec3, f32)], 
             if nets.iter().any(|q| q.distance(Vec3::new(x, y, z)) < 3.4) {
                 continue;
             }
-            let made = |r: f32| (0..8).any(|k| { let a = k as f32 * 0.785; matches!(kind(x + a.cos() * r, z + a.sin() * r), 4 | 5 | 7..) });
             let here = kind(x, z);
             if made(0.4) || made(if pass == 0 { 3.2 } else { 1.8 }) {
                 continue;
             }
-            let p = Vec3::new(x, y, z);
             let rough = cloud(x, z, 11.0, 71);
             match pass {
                 // 崖の面：急な所に、斜面へ貼り付くように埋める

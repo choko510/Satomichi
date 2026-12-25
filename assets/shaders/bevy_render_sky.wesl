@@ -58,6 +58,28 @@ fn cirrus(d: vec3<f32>, drift: f32) -> f32 {
     return k * smoothstep(0.03, 0.22, d.y);
 }
 
+// 山の上にわく、白い積雲。x = 濃さ、y = 日の当たり具合
+fn cumulus(d: vec3<f32>, sun: vec3<f32>, drift: f32) -> vec2<f32> {
+    if (d.y <= 0.02) { return vec2(0.0); }
+    let q = d.xz / (d.y + 0.16) * 1.15 + vec2(drift * 0.0016, drift * 0.0007) + 3.7;
+    // ところどころにかたまって浮かぶ
+    let where_ = layers(q * 0.55 + 21.0, 2);
+    let gate = smoothstep(0.36, 0.5, where_);
+    if (gate <= 0.0) { return vec2(0.0); }
+    let warp_ = vec2(layers(q * 2.1 + 5.0, 3), layers(q * 2.1 + 57.0, 3)) - 0.45;
+    let s = q * 1.5 + warp_ * 0.34;
+    let c = layers(s, 6);
+    let k = smoothstep(0.46, 0.57, c + (gate - 1.0) * 0.16) * gate;
+    if (k <= 0.0) { return vec2(0.0); }
+    // 太陽の側が明るく、反対側と底が灰色になる
+    let toward = normalize(sun.xz + vec2(1e-4)) * 0.11;
+    let ahead = layers(s + toward, 4);
+    // ふちは薄くて明るく、厚い真ん中ほど底の陰が見える
+    let lumps = layers(s * 3.1 + 11.0, 4);
+    let lit = saturate(0.78 + (c - ahead) * 5.0 - smoothstep(0.5, 0.72, c) * 0.55 + (lumps - 0.45) * 0.9);
+    return vec2(k * smoothstep(0.02, 0.14, d.y), lit);
+}
+
 struct RenderSkyOutput {
     @if(DUAL_SOURCE_BLENDING)
     @location(0) @blend_src(0) inscattering: vec4<f32>,
@@ -104,7 +126,20 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
             }
             inscattering = mix(inscattering, inscattering * 0.8 + lit * transmittance, thick);
         }
-        inscattering += sample_sun_radiance(ray_dir_ws) * transmittance * (1.0 - thick * 0.6);
+        // 積雲：雲の粒は光をほとんど吸わないので、日の当たる側は、白い紙に近い明るさになる
+        var heap = 0.0;
+        if (lights.n_directional_lights > 0u) {
+            let l = lights.directional_lights[0].direction_to_light;
+            let c = cumulus(ray_dir_ws, l, f32(max_samples >> 19u));
+            heap = c.x * 0.94;
+            if (heap > 0.002) {
+                let e = lights.directional_lights[0].color.rgb * sample_transmittance_lut(r + 1500.0, dot(l, up)) * smoothstep(-0.05, 0.05, dot(l, up));
+                let silver = 0.16 * pow(saturate(dot(l, ray_dir_ws)), 8.0);
+                let body = e * (mix(0.03, 0.155, c.y) + silver) * vec3(0.93, 1.0, 1.14) + inscattering * mix(0.75, 0.4, c.y);
+                inscattering = mix(inscattering, body * mix(vec3(1.0), vec3(dot(transmittance, vec3(0.333))), 0.7) + inscattering * 0.12, heap);
+            }
+        }
+        inscattering += sample_sun_radiance(ray_dir_ws) * transmittance * (1.0 - thick * 0.6) * (1.0 - heap);
     } else {
         let t = ndc_to_camera_dist(vec3(uv_to_ndc(in.uv), depth));
         let mouth = f32(settings.sky_max_samples & 0x7FFFFu) * 0.01;

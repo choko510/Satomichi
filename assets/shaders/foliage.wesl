@@ -566,11 +566,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let away = distance(in.world_position.xyz, view.world_position.xyz);
     // 作業灯が届く場所では、遠くてもきちんと計算する
     let near_lamps = clustering::unpack_clusterable_object_index_ranges(clustering::view_fragment_cluster_index(in.position.xy, view_z, false));
-    let lamps = near_lamps.first_reflection_probe_index_offset > near_lamps.first_point_light_index_offset;
+    // 昼は日光のほうがずっと強い。昼まで切り替えると、灯りの届く区画だけ影の付き方が変わり、森に四角い段が見える
+    let lamps = near_lamps.first_reflection_probe_index_offset > near_lamps.first_point_light_index_offset && view.exposure > 0.0016;
     if (away + hash21(floor(in.position.xy)) * 10.0 > 35.0 && !lamps) {
         out.color = vec4(far_leaf(in.world_position, n, pbr.world_normal, color, pbr.material.diffuse_transmission,
             pbr.diffuse_occlusion, view_z, in.position.xy,
-            4.0 * smoothstep(36.0, 60.0, away) * f32(code < 28u)), 1.0);
+            1.9 * smoothstep(36.0, 60.0, away) * f32(code < 28u)), 1.0);
     } else {
         out.color = apply_pbr_lighting(pbr);
     }
