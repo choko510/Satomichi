@@ -710,12 +710,13 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
     {
         // 傷んでいるのは一部の区間だけ。田舎の道でも、多くは色あせただけのきれいな舗装
         let part_ = v.g / 48.0;
-        let bad = step(0.8, hash21(vec2(floor(part_), 21.0))) * smoothstep(0.0, 0.12, fract(part_)) * smoothstep(1.0, 0.88, fract(part_)) * age;
+        let worn_out = how > 3.5;
+        let bad = select(0.0, smoothstep(0.18, 0.5, fbm2(p.xz * 0.16 + 40.0)) * 0.6 + 0.4, worn_out) + select(1.0, 0.0, worn_out) * step(0.8, hash21(vec2(floor(part_), 21.0))) * smoothstep(0.0, 0.12, fract(part_)) * smoothstep(1.0, 0.88, fract(part_)) * age;
         // 敷きたては黒く、日に焼けて灰色になる
         s.color *= mix(vec3(0.3, 0.31, 0.33), vec3(0.78, 0.8, 0.83), age) * mix(0.93, 1.06, wide);
         s.normal *= mix(0.45, 1.0, age);
         // わだち：車輪の通るところは骨材がすり減ってなめらかになり、まん中には油のしみが残る
-        let mid = select(0.0, edge * 0.5 * sign(v.r), how > 1.5);
+        let mid = select(0.0, edge * 0.5 * sign(v.r), how > 1.5 && how < 3.5);
         let in_lane = abs(v.r - mid) + (wide - 0.5) * 0.3;
         let rut = smoothstep(0.42, 0.12, abs(in_lane - 0.82));
         s.color *= mix(1.0, 1.07, rut * age) * (1.0 - smoothstep(0.35, 0.0, in_lane) * 0.08 * age);
@@ -755,6 +756,21 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
         s.color *= 1.0 - split * 0.72;
         s.ao *= 1.0 - split * 0.5;
         }
+        // 使われなくなった旧道：わだちのほかはコケと落ち葉に覆われ、ひびから草が出る
+        if (worn_out) {
+            let wide2 = fbm2(p.xz * 1.7 + 13.0);
+            let off = saturate(abs(abs(v.r) - 0.72) * 1.9 - 0.35);
+            let near_edge = smoothstep(0.75, 0.05, edge + 0.24 - abs(v.r));
+            let moss = smoothstep(0.42, 0.62, wide2 * 0.7 + fbm2(p.xz * 7.0) * 0.3 + off * 0.16 + near_edge * 0.2 - rut * 0.14);
+            let nap = vnoise2(p.xz * 60.0) * 0.5 + vnoise2(p.xz * 23.0) * 0.5;
+            s.color = mix(s.color, vec3(0.055, 0.075, 0.022) * (0.55 + nap * 0.9), moss * 0.85);
+            s.rough = mix(s.rough, 0.96, moss);
+            // 落ち葉と土の吹きだまり
+            let drift = smoothstep(0.5, 0.75, fbm2(p.xz * 0.9 + 91.0) + near_edge * 0.34 - rut * 0.1);
+            let leaf = vnoise2(p.xz * 27.0 + 5.0);
+            s.color = mix(s.color, mix(vec3(0.075, 0.045, 0.024), vec3(0.17, 0.1, 0.045), leaf) * (0.7 + nap * 0.5), drift * 0.8);
+            s.color *= mix(0.72, 1.0, smoothstep(0.3, 0.6, fbm2(p.xz * 0.5 + 7.0)));
+        }
         // 道の端の土ぼこり
         let rim = edge + 0.24 - abs(v.r);
         let sand = smoothstep(0.7, 0.0, rim + (wide - 0.5) * 0.9 + (vnoise2(p.xz * 9.0) - 0.5) * 0.25) * age;
@@ -784,9 +800,9 @@ fn paint_lines(s0: Surface, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Surfa
     if (near > 0.0 && sided > 0.0 && abs(side - w) < fw + 0.04) {
         nib = ((vnoise2(p.xz * 46.0) - 0.5) * 0.022 + (vnoise2(p.xz * 11.0) - 0.5) * 0.012) * near;
     }
-    var k = sided * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, side + nib)) * mix(thin, 1.0, 0.25);
+    var k = select(sided, 0.0, how > 3.5) * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, side + nib)) * mix(thin, 1.0, 0.25);
     var color = vec3(0.7, 0.7, 0.67);
-    if (how > 1.5) {
+    if (how > 1.5 && how < 3.5) {
         var mid = mided * (1.0 - smoothstep(max(w - fw, 0.0), w + fw, abs(v.r))) * mix(thin, 1.0, 0.25);
         if (how < 2.5) {
             let t = abs(fract(v.g / 10.0) - 0.5) * 10.0;

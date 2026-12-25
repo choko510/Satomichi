@@ -890,7 +890,7 @@ fn 古い峠道は細いまま通り抜けられる() {
     let [a, b] = old.mouths.unwrap();
     assert!((100..135).contains(&len(&old.old[a..=b])), "隧道の長さ {}m", len(&old.old[a..=b]));
     assert!((50..90).contains(&len(&old.old[..=a])), "手前の旧道 {}m", len(&old.old[..=a]));
-    assert!((240..330).contains(&len(&bends.line)), "つづら折り {}m", len(&bends.line));
+    assert!((340..400).contains(&len(&bends.line)), "つづら折り {}m", len(&bends.line));
     for p in [old, bends] {
         let mut last = p.old[0][2];
         for (k, q) in p.old.iter().enumerate() {

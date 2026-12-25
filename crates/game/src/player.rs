@@ -324,7 +324,7 @@ pub fn steps(app: &mut App) {
         .add_message::<Site>()
         .add_message::<Cue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::cliff::work.run_if(resource_exists::<crate::mission::Mission>), crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, crate::site::trail.run_if(resource_exists::<crate::mission::Mission>).run_if(resource_exists::<crate::site::Belt>), tick).chain().run_if(resource_exists::<Sim>));
+        .add_systems(FixedUpdate, (switches, sense, walk, use_tool, crate::cliff::work.run_if(resource_exists::<crate::mission::Mission>), crate::old::work.run_if(resource_exists::<crate::mission::Mission>), crate::finish::work.run_if(resource_exists::<crate::mission::Mission>), crate::yard::handle.run_if(resource_exists::<crate::yard::Yard>), drive, crate::site::trail.run_if(resource_exists::<crate::mission::Mission>).run_if(resource_exists::<crate::site::Belt>), tick).chain().run_if(resource_exists::<Sim>));
 }
 
 /// マウスとキーを読む。向きは毎フレーム、ボタンは次の刻みまでためておく。
@@ -423,7 +423,7 @@ fn read_input(
         if mouse.just_pressed(MouseButton::Left) {
             *go = *pick;
         }
-        for (k, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().enumerate() {
+        for (k, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].into_iter().enumerate() {
             if keys.just_pressed(key) {
                 *go = Some(k);
             }
@@ -911,6 +911,14 @@ fn laser(sim: Res<Sim>, mission: Option<Res<crate::mission::Mission>>, players: 
         {
             let up = plan.and_then(|p| crate::finish::at(p, s + 6.0)).map_or(q.d, |n| (n.p - q.p).normalize_or(q.d));
             return [q.p.extend(2.0), up.extend(18.0)];
+        }
+        // 曲がった古い隧道では、向きに迷わないよう、計画の道の断面を映す
+        if let Some(p) = plan.filter(|_| mission.as_ref().is_some_and(|m| m.kind == sim_core::worldgen::SiteKind::Old))
+            && let Some((s, _)) = crate::finish::project(p, pose.pos)
+            && let (Some(q), Some(n)) = (crate::finish::at(p, s + 3.0), crate::finish::at(p, s + 7.0))
+            && q.p.distance(pose.pos) < 9.0
+        {
+            return [q.p.extend(1.0), (n.p - q.p).normalize_or(q.d).extend(9.0)];
         }
         let _ = &sim;
         [(pose.pos).extend(1.0), f.extend(22.0)]

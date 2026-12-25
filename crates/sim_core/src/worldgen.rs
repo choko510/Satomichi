@@ -886,6 +886,7 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
 
     // ---- 古い峠道：場所4（隧道）と、場所5（つづら折り） ----
     let old = |points: &[[i64; 3]]| Road { points: points.to_vec(), half: crate::pass::OLD_HALF, old: true };
+    // 道を切った溝は、道の端から4mほど奥まで続く。その先の岩の面を、隧道の口とする
     let [a, b] = pass.mouths;
     f.roads.push(old(&pass.bends[1]));
     f.roads.push(Road { points: pass.link.clone(), half: 9 * MG / 4, old: false });
@@ -895,7 +896,7 @@ pub(crate) fn features(cfg: Config, macro_h: Vec<i32>, fine: &[i64], n: usize) -
     let ends = |l: &[[i64; 3]]| (l[0], l[l.len() - 1]);
     let [line, thin] = pass.old;
     let (start, goal) = ends(&line);
-    f.places.push(Place { kind: SiteKind::Old, name: "古い峠の隧道", start, goal, yard: [443 * MG, 552 * MG, start[2] - MH], yard_half: [9 * MG, 11 * MG], line, old: thin, mouths: Some([a, b]) });
+    f.places.push(Place { kind: SiteKind::Old, name: "古い峠の隧道", start, goal, yard: [443 * MG, 552 * MG, start[2] - MH], yard_half: [10 * MG, 11 * MG], line, old: thin, mouths: Some([a + 4, b - 4]) });
     let [line, thin] = pass.bends;
     let (start, goal) = ends(&line);
     f.places.push(Place { kind: SiteKind::Bends, name: "つづら折り", start, goal, yard: [402 * MG, 653 * MG, start[2] - MH / 10], yard_half: [10 * MG, 11 * MG], line, old: thin, mouths: None });

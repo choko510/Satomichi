@@ -100,7 +100,10 @@ pub fn finished(world: World, feat: sim_core::worldgen::Features, fresh: bool) -
     let path = std::path::Path::new("shots/work/demo.sav");
     let base = world.terrain.clone();
     let first = base.clone();
-    if !fresh && let Ok(b) = std::fs::read(path) {
+    // 地形を作り直したら、前の地形で作った見本は使わない
+    let when = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let old = when(path) < when(&crate::textures::asset_dir().join("baked/world.bin"));
+    if !fresh && !old && let Ok(b) = std::fs::read(path) {
         match World::load(&b, base) {
             Ok(mut w) => {
                 w.terrain.dirty.fill(true);

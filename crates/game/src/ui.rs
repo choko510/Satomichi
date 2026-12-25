@@ -786,7 +786,7 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
                     r.spawn((Label::Toast, text(h, 23.0, PAPER, "")));
                 });
             });
-            for i in 0..3 {
+            for i in 0..5 {
                 p.spawn((
                     PlaceFlag(i),
                     Node { position_type: PositionType::Absolute, width: px(260), padding: UiRect::axes(px(12), px(7)), justify_content: JustifyContent::Center, ..default() },
@@ -824,7 +824,7 @@ fn spawn_hud(commands: &mut Commands, f: &Fonts) {
 fn target(sim: &Sim, m: &Mission, eye: Vec3, busy: bool) -> Option<(Vec3, &'static str)> {
     let (a, b) = markers(sim, m);
     let f = &m.fin;
-    if let Some(t) = crate::cliff::target(&m.cliff, f, m.stage, eye) {
+    if let Some(t) = m.old.target(m.stage, eye).filter(|_| m.kind == sim_core::worldgen::SiteKind::Old).or_else(|| crate::cliff::target(&m.cliff, f, m.stage, eye)) {
         return Some(t);
     }
     let near = |list: &mut dyn Iterator<Item = Vec3>| list.min_by(|a, b| a.distance_squared(eye).total_cmp(&b.distance_squared(eye)));
@@ -1061,7 +1061,7 @@ fn hud(
                         s.push(format!("照明　{} / {}", m.fin.lamps.len(), m.fin.slots(&m.fin.blocks()).len()));
                     }
                     if m.kind.cliff() {
-                        s.push(format!("支柱　{} / {}", m.cliff.posts.len(), m.cliff.slots(&m.fin).len()));
+                        s.push(format!("支柱　{} / {}", m.cliff.rails(), m.cliff.slots(&m.fin).len()));
                     }
                     s.join("\n")
                 }
@@ -1104,7 +1104,7 @@ fn hud(
     };
     let fly = local.fly.is_some();
     let (name, gauge, keys) = if fly {
-        ("上から見る".into(), "旗を真ん中に合わせて選ぶと、その場所へ移る".into(), "左 真ん中の旗へ移る　1〜3 場所　W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　F 小物を置く　Tab 戻る")
+        ("上から見る".into(), "旗を真ん中に合わせて選ぶと、その場所へ移る".into(), "左 真ん中の旗へ移る　1〜5 場所　W A S D 移動　Space 上　Ctrl 下　ホイール 近づく　F 小物を置く　Tab 戻る")
     } else {
         (name, gauge, keys)
     };
@@ -1135,7 +1135,7 @@ fn hud(
     let (a, b) = markers(&sim, &m);
     let part = match m.stage {
         Stage::Portal => 0.0,
-        Stage::Through => {
+        Stage::Through if m.kind != sim_core::worldgen::SiteKind::Old => {
             let digger = machines.0.iter().find(|m| m.kind == Kind::Digger);
             digger.map_or(0.0, |d| {
                 let tip = d.pose.pos + d.forward() * 5.0;
@@ -1155,8 +1155,8 @@ fn hud(
     for (l, mut t, mut c, mut n) in &mut labels {
         let new = match l {
             Label::StageNo => format!("{}　{} / {} できた", sim.feat.places[m.now].name, list.iter().filter(|s| m.did(**s)).count(), list.len()),
-            Label::StageTitle => m.stage.title().into(),
-            Label::StageDetail => m.stage.detail().into(),
+            Label::StageTitle => m.stage.title(m.kind).into(),
+            Label::StageDetail => m.stage.detail(m.kind).into(),
             Label::Task(k) => {
                 let row = list.get(*k as usize).filter(|_| set.hints);
                 let want = if row.is_some() { Display::Flex } else { Display::None };
@@ -1175,7 +1175,7 @@ fn hud(
                 if c.0 != tint {
                     c.0 = tint;
                 }
-                format!("{mark}　{}{tail}", s.short())
+                format!("{mark}　{}{tail}", s.short(m.kind))
             }
             Label::Hints => keys.into(),
             Label::Name => name.clone(),

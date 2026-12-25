@@ -56,7 +56,7 @@ pub fn dir() -> PathBuf {
 pub static FOR_BOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn slot() -> PathBuf {
     let bot = FOR_BOT.load(std::sync::atomic::Ordering::Relaxed);
-    dir().join(if bot { "bot3.sav" } else { "satomichi3.sav" })
+    dir().join(if bot { "bot4.sav" } else { "satomichi4.sav" })
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -128,7 +128,7 @@ impl Everything<'_> {
         *self.placed = meta.placed;
         *self.mission = meta.mission;
         for j in &mut self.mission.jobs {
-            j.cliff.plan = crate::cliff::plan(&self.sim, j.place);
+            j.adopt(&self.sim);
         }
         // 開通のあとの、時刻が進む途中だったかもしれない
         (self.sky.hour, self.sky.speed) = (meta.hour, 0.0);

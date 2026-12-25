@@ -13,6 +13,8 @@ mod foliage;
 mod fx;
 mod ground;
 mod lod;
+mod old;
+mod photo;
 mod machines;
 mod mesher;
 mod mission;
@@ -168,7 +170,7 @@ fn main() {
         ui::UiPlugin,
         screen::ScreenPlugin,
     ))
-    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, yard::YardPlugin, build::BuildPlugin, tracks::TracksPlugin));
+    .add_plugins((warm::WarmPlugin, works::WorksPlugin, cliff::CliffPlugin, old::OldPlugin, yard::YardPlugin, build::BuildPlugin, tracks::TracksPlugin));
     if let Some(only) = &args.shots {
         app.add_plugins(shots::ShotsPlugin(only.clone()));
     }

@@ -215,7 +215,7 @@ pub fn at(road: &[Sta], s: f32) -> Option<Sta> {
     let k = road.partition_point(|q| q.s <= s);
     let (a, b) = (road[k - 1], road[k]);
     let t = (s - a.s) / (b.s - a.s).max(1e-4);
-    Some(Sta { p: a.p.lerp(b.p, t), d: a.d.lerp(b.d, t).normalize_or(a.d), half: a.half + (b.half - a.half) * t, s, covered: a.covered })
+    Some(Sta { p: a.p.lerp(b.p, t), d: a.d.lerp(b.d, t).normalize_or(a.d), half: a.half + (b.half - a.half) * t, s, covered: a.covered, side: a.side })
 }
 
 /// いちばん近い所の、距離と横のずれ（右が正）。

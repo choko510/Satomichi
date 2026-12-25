@@ -122,7 +122,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let mn = select(ln, gn, fixed_);
     // 座標が大きいと模様の計算が荒れて、四角い段が出る。64m ごとに折り返して小さく保つ（折り返しなので継ぎ目はない）
     let u = select(q, abs(fract(p / 64.0) * 64.0 - 32.0), fixed_);
-    let across = dot(select(q, p, fixed_), normalize(vec3(-mn.z, 0.0, mn.x) + vec3(1e-4, 0.0, 0.0)));
+    // 割り肌の石のように向きが細かく変わる面で、筋が等高線のように曲がらないよう、向きは 45°ごとに丸める
+    let turn = round(atan2(mn.x, mn.z) / 0.7853982) * 0.7853982;
+    let level = select(vec3(-mn.z, 0.0, mn.x), vec3(-cos(turn), 0.0, sin(turn)), fixed_);
+    let across = dot(select(q, p, fixed_), normalize(level + vec3(1e-4, 0.0, 0.0)));
     let run = select(across, abs(fract(across / 64.0) * 64.0 - 32.0), fixed_);
     let steep = 1.0 - up;
     // 雨だれ：細い筋と太い筋。場所ごとに始まる高さが違う

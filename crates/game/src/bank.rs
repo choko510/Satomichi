@@ -409,7 +409,7 @@ fn stream(mut commands: Commands, mut bank: ResMut<Bank>, mut sim: ResMut<Sim>, 
     b.turn = (b.turn + 2) % count;
     let mut redo: Vec<(i32, i32)> = Vec::new();
     // 網を張った所には、岩を出さない
-    let nets: Vec<Vec3> = mission.jobs.iter().flat_map(|j| j.cliff.cols.iter().flat_map(|q| q.pts.iter().copied()).chain(j.cliff.plan.iter().flat_map(|s| [-2.5, 2.5].map(|k| s.p + s.right() * k)))).collect();
+    let nets: Vec<Vec3> = mission.jobs.iter().flat_map(|j| j.cliff.cols.iter().flat_map(|q| q.pts.iter().copied()).chain(j.cliff.plan.iter().flat_map(|s| [-2.5, 2.5].map(|k| s.p + s.right() * k))).chain(j.old.face())).collect();
     let nets = &nets;
     // 動いている工具の先。大岩に触れたら砕ける
     let tools: Vec<Vec3> = machines.0.iter().filter(|m| m.working > 0.2 || m.moved > 0.0).filter_map(|m| m.contact).collect();

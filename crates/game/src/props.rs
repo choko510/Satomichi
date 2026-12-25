@@ -61,7 +61,7 @@ fn skin_in(file: &str, name: &str) -> Vec4 {
         "plaster" | "cream" => (16, 1.6, 6, 0.0),
         "tin" | "tin_blue" => (-1, 1.0, 9, 0.0),
         "rock" => (0, 0.9, 8, 0.0),
-        "white" | "panel" | "blue" | "green" | "aqua" | "stripe" | "cone" if matches!(file, "props" | "site" | "works" | "village") => (-1, 1.0, 11, 0.0),
+        "white" | "panel" | "blue" | "green" | "aqua" | "stripe" | "cone" if matches!(file, "props" | "site" | "works" | "village" | "oldroad") => (-1, 1.0, 11, 0.0),
         "white" | "persimmon" | "ivory" | "stripe" | "frame" | "cabdark" | "panel" | "blue" | "green" | "aqua" | "cone" | "skin" => (-1, 1.0, 2, 0.0),
         "steel" | "worn" | "galva" | "chrome" | "drum" | "plate" | "rust" | "rib" | "grate" | "sash" | "oil" => (-1, 1.0, 3, 0.0),
         "cabin" | "trim" | "fabric" | "vinyl" | "headliner" | "cloth" | "dash" => (-1, 1.0, 14, 0.0),
@@ -277,7 +277,7 @@ impl Models {
     }
 }
 
-const FILES: [&str; 15] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works", "lift", "roller", "truck", "kei", "slope"];
+const FILES: [&str; 16] = ["digger", "shovel", "dozer", "paver", "track_shoe", "village", "vehicles", "props", "site", "works", "lift", "roller", "truck", "kei", "slope", "oldroad"];
 
 #[derive(Resource)]
 struct Loading(Vec<Handle<Gltf>>);

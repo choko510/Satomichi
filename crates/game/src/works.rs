@@ -49,8 +49,18 @@ pub struct Sta {
     pub s: f32,
     /// 山の中か
     pub covered: bool,
+    /// 山のある側。1 = 右、-1 = 左
+    #[serde(default = "one")]
+    pub side: f32,
+}
+fn one() -> f32 {
+    1.0
 }
 impl Sta {
+    /// 山へ向かう、水平の向き
+    pub fn up(&self) -> Vec3 {
+        self.right() * self.side
+    }
     pub fn right(&self) -> Vec3 {
         self.d.cross(Vec3::Y)
     }
@@ -206,6 +216,8 @@ enum Paint {
     Dash = 2,
     /// 外側線と、はみ出し禁止の黄色い中央線
     Solid = 3,
+    /// 使われなくなった旧道。線は消え、ひびとコケに覆われている
+    Old = 4,
 }
 
 /// 道からの横の距離などを、マスごとに書いた表。シェーダーはこれを読んで線を引く。
@@ -223,7 +235,7 @@ impl LineMap {
         let n = [r[2] + 1 - r[0], r[3] + 1 - r[1]];
         let mut m = Self { lo: [r[0], r[1]], n, data: vec![[0.0; 4]; n[0] * n[1]] };
         for (i, r) in sim.feat.roads.iter().enumerate() {
-            let paint = [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None, Paint::Edge, Paint::None][i.min(5)];
+            let paint = if r.old { Paint::Old } else { [Paint::Dash, Paint::Edge, Paint::Edge, Paint::None, Paint::Edge, Paint::None, Paint::None, Paint::Edge, Paint::None, Paint::None, Paint::Edge][i.min(10)] };
             let half = r.half as f32 / 1024.0;
             let mut s = 0.0;
             let pts: Vec<Vec3> = r.points.iter().map(|p| feature_point(*p)).collect();
@@ -262,8 +274,9 @@ impl LineMap {
                 let old = (c[2] / 16.0).floor();
                 let new = [lat, s + t, edge + paint as u32 as f32 * 16.0, wear * 0.98 + done(s + t, lat) as f32];
                 // 同じ道の続き：より近い区間で上書きする
-                if old == 0.0 || (c[1] - new[1]).abs() < 4.0 {
-                    if old == 0.0 || lat.abs() < c[0].abs() {
+                let gone = old == 0.0 || old == Paint::Old as u32 as f32 && !matches!(paint, Paint::Old);
+                if gone || (c[1] - new[1]).abs() < 4.0 {
+                    if gone || lat.abs() < c[0].abs() {
                         *c = new;
                     }
                 } else if c[0].abs() > (c[2] - old * 16.0) - 0.53 && lat.abs() < half - 0.1 {
@@ -369,6 +382,7 @@ pub fn centre(sim: &Sim, route: &[Vec3]) -> Vec<Sta> {
                 half: width[i],
                 s,
                 covered: sim.surface(p[i].x, p[i].z) > p[i].y + COVER,
+                side: 1.0,
             }
         })
         .collect();

@@ -18,7 +18,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use serde::{Deserialize, Serialize};
-use sim_core::{EditKind, Shape, Sink};
+use sim_core::{EditKind, Shape, Sink, worldgen::SiteKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DT: f32 = 1.0 / 60.0;
@@ -79,6 +79,18 @@ impl Col {
     }
 }
 
+/// 折り返し。`s` は曲がりのいちばん奥の距離、`out` は外側（1 = 右）。
+#[derive(Clone, Copy, Debug)]
+pub struct Bend {
+    pub s: f32,
+    pub out: f32,
+    /// カーブミラーを立てる所と、鏡の向き
+    pub at: Vec3,
+    pub look: Vec3,
+}
+/// カーブミラーの番号は、支柱と同じ集まりの中で、ここから始める
+pub const MIRROR: u32 = 9000;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Cliff {
     pub rocks: Vec<Rock>,
@@ -86,9 +98,17 @@ pub struct Cliff {
     /// 転圧した所。左、中央、右
     pub rolled: [Bits; 3],
     pub posts: BTreeSet<u32>,
+    /// 法面の列を決めたか。低い切り口ばかりなら、列はないこともある
+    #[serde(default)]
+    pub laid: bool,
     /// おすすめの道筋。1m ごと
     #[serde(skip)]
     pub plan: Vec<Sta>,
+    /// つづら折りの折り返し。ほかの道では空
+    #[serde(skip)]
+    pub bends: Vec<Bend>,
+    #[serde(skip)]
+    pub kind: SiteKind,
     /// 切れた割合と、まだ切れていない所
     #[serde(skip)]
     pub cut: f32,
@@ -103,6 +123,7 @@ pub struct Cliff {
 
 /// おすすめの道筋。真ん中の高さと、山の中かどうか。
 pub fn plan(sim: &Sim, place: usize) -> Vec<Sta> {
+    let kind = sim.feat.places[place].kind;
     let line: Vec<Vec3> = sim.feat.places[place].line.iter().map(|p| crate::sim::feature_point(*p)).collect();
     // 粗い点のままならすと曲がりが山へ寄るので、先に 1m ごとに分ける
     let fine: Vec<Vec3> = line.windows(2).flat_map(|w| { let n = w[0].distance(w[1]).ceil().max(1.0) as usize; (0..n).map(move |k| w[0].lerp(w[1], k as f32 / n as f32)) }).chain(line.last().copied()).collect();
@@ -115,7 +136,7 @@ pub fn plan(sim: &Sim, place: usize) -> Vec<Sta> {
                 s += (p[i] - p[i - 1]).with_y(0.0).length();
             }
             let d = (p[(i + 1).min(n - 1)] - p[i.saturating_sub(1)]).with_y(0.0).normalize_or(Vec3::X);
-            Sta { p: p[i], d, half: 2.75, s, covered: sim.base_height(p[i].x, p[i].z) > p[i].y + 8.5 }
+            Sta { p: p[i], d, half: 2.75, s, covered: kind != SiteKind::Bends && sim.base_height(p[i].x, p[i].z) > p[i].y + 8.5, side: 1.0 }
         })
         .collect();
     // 山の中の区間に開いた短い切れ目や、外の区間にある短い出っぱりは、まわりに合わせる
@@ -124,18 +145,75 @@ pub fn plan(sim: &Sim, place: usize) -> Vec<Sta> {
         let near = &raw[i.saturating_sub(6)..(i + 7).min(n)];
         out[i].covered = near.iter().filter(|c| **c).count() * 2 > near.len();
     }
+    // つづら折りでは、段ごとに山の側が入れ替わる
+    if kind == SiteKind::Bends {
+        let lean: Vec<f32> = out.iter().map(|q| { let h = |k: f32| { let v = q.p + q.right() * k; sim.base_height(v.x, v.z) }; (h(7.0) + h(4.5) - h(-7.0) - h(-4.5)).clamp(-3.0, 3.0) }).collect();
+        for i in 0..n {
+            out[i].side = if lean[i.saturating_sub(7)..(i + 8).min(n)].iter().sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
+        }
+    }
+    out
+}
+
+/// 道の曲がり。前後 5m の向きの変わりを、右回りを正とした角度で返す。
+pub fn bend(road: &[Sta], s: f32) -> f32 {
+    let (Some(a), Some(b)) = (at(road, s - 5.0), at(road, s + 5.0)) else { return 0.0 };
+    b.d.dot(a.right()).atan2(b.d.dot(a.d))
+}
+/// 折り返しの途中か。
+fn tight(road: &[Sta], s: f32) -> bool {
+    bend(road, s).abs() > 0.62
+}
+/// 折り返しを探す。30m の間に向きがほとんど逆になる所。
+fn hairpins(road: &[Sta]) -> Vec<Bend> {
+    let len = road.last().map_or(0.0, |q| q.s);
+    let turn = |s: f32| (-2..=2).map(|k| bend(road, s + k as f32 * 6.0)).sum::<f32>() * 0.6;
+    let mut out: Vec<Bend> = Vec::new();
+    let mut s = 14.0;
+    while s < len - 14.0 {
+        let t = turn(s);
+        if t.abs() > 2.0 && (1..=12).all(|k| turn(s - k as f32).abs() <= t.abs() && turn(s + k as f32).abs() <= t.abs()) && out.last().is_none_or(|b| s - b.s > 20.0) {
+            let Some(q) = at(road, s) else { break };
+            let out_ = -t.signum();
+            // 鏡は、折り返しの中を向く
+            out.push(Bend { s, out: out_, at: q.p + q.right() * out_ * 3.7, look: -q.right() * out_ });
+        }
+        s += 1.0;
+    }
     out
 }
 
 /// 対岸から道を見渡す、目と狙いの位置。
 pub fn across(sim: &Sim, p: &[Sta]) -> (Vec3, Vec3) {
     let q = p[p.len() * 2 / 3];
-    let far = |d: f32| q.p - q.right() * d + Vec3::Y * 9.0;
+    let far = |d: f32| q.p - q.up() * d + Vec3::Y * 9.0;
     let at = (30..60).step_by(4).map(|d| far(d as f32)).find(|v| sim.surface(v.x, v.z) > q.p.y - 2.0).unwrap_or(far(40.0));
     (at.with_y((sim.surface(at.x, at.z) + 9.0).max(q.p.y + 9.0)), q.p - Vec3::Y)
 }
 
 impl Cliff {
+    /// 場所の計画を読み込む。
+    pub fn adopt(&mut self, sim: &Sim, place: usize) {
+        self.kind = sim.feat.places[place].kind;
+        self.plan = plan(sim, place);
+        self.bends = if self.kind == SiteKind::Bends { hairpins(&self.plan) } else { vec![] };
+    }
+    /// 舗装した道の点に、計画の山の側を写す。
+    pub fn sided(&self, road: &mut [Sta]) {
+        if self.kind == SiteKind::Bends {
+            for q in road {
+                q.side = self.plan.iter().min_by(|a, b| a.p.distance_squared(q.p).total_cmp(&b.p.distance_squared(q.p))).map_or(1.0, |p| p.side);
+            }
+        }
+    }
+    /// 立てたカーブミラーの数。
+    pub fn mirrors(&self) -> usize {
+        self.posts.range(MIRROR..).count()
+    }
+    /// 打ったガードレールの支柱の数。
+    pub fn rails(&self) -> usize {
+        self.posts.range(..MIRROR).count()
+    }
     /// 切る所の点か。端は、もとの道につながっている。
     fn open(&self, q: &Sta) -> bool {
         !q.covered && q.s > 2.0 && self.plan.last().is_some_and(|l| q.s < l.s - 2.0)
@@ -147,7 +225,7 @@ impl Cliff {
         let end = self.plan.iter().find(|q| q.covered).map_or(f32::MAX, |q| q.s - 3.0);
         for q in self.plan.iter().filter(|q| self.open(q) && q.s < end) {
             all += 1;
-            if [-1.2, 0.4, 2.0].iter().all(|k| { let v = q.p + q.right() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 }) {
+            if [-1.2, 0.4, 2.0].iter().all(|k| { let v = q.p + q.up() * *k; sim.surface(v.x, v.z) < q.p.y + 0.75 }) {
                 ok += 1;
             } else if left.is_none() {
                 left = Some(q.p);
@@ -158,7 +236,7 @@ impl Cliff {
     }
     pub fn slope_part(&self) -> f32 {
         let all: usize = self.cols.iter().map(Col::rows).sum();
-        if all == 0 { 0.0 } else { self.cols.iter().map(Col::covered).sum::<usize>() as f32 / all as f32 }
+        if all == 0 { f32::from(self.laid) } else { self.cols.iter().map(Col::covered).sum::<usize>() as f32 / all as f32 }
     }
     pub fn rolled_part(&self, f: &Finish) -> f32 {
         let n = f.ticks();
@@ -166,20 +244,22 @@ impl Cliff {
     }
     /// 斜面の `x`（道の中心から山側へ）で、高さが `y` を超える所。
     fn face(sim: &Sim, q: &Sta, y: f32) -> Option<Vec3> {
-        (0..90).map(|k| q.p + q.right() * (2.4 + k as f32 * 0.15)).find(|v| sim.surface(v.x, v.z) > y).map(|v| v.with_y(y))
+        (0..90).map(|k| q.p + q.up() * (2.4 + k as f32 * 0.15)).find(|v| sim.surface(v.x, v.z) > y).map(|v| v.with_y(y))
     }
     /// 浮いた石の場所を決める。切り終えた斜面の上に置く。
     fn lay_rocks(&mut self, sim: &Sim) {
         let seed = sim.world.cfg.seed;
-        let list: Vec<Sta> = self.plan.iter().copied().filter(|q| self.open(q) && q.s > 8.0).collect();
+        let list: Vec<Sta> = self.plan.iter().copied().filter(|q| self.open(q) && q.s > 8.0 && !tight(&self.plan, q.s)).collect();
+        // つづら折りの切り口は低い
+        let low = self.kind == SiteKind::Bends;
         let r = |i: usize, k: i32| crate::foliage::rnd(i as i32, 77, seed as i32 ^ k);
-        let n = (list.len() / 11).clamp(4, 14);
+        let n = (list.len() / if low { 26 } else { 11 }).clamp(4, 14);
         self.rocks = (0..n)
             .filter_map(|i| {
                 let q = list[((i as f32 + 0.15 + r(i, 1) * 0.7) * list.len() as f32 / n as f32) as usize];
-                let y = q.p.y + 2.3 + r(i, 2) * 4.2;
+                let y = q.p.y + if low { 1.5 + r(i, 2) * 1.6 } else { 2.3 + r(i, 2) * 4.2 };
                 let at = Self::face(sim, &q, y)?;
-                Some(Rock { at: at + q.right() * 0.24 * (0.8 + r(i, 4) * 0.7), yaw: r(i, 3) * 6.2, size: 0.8 + r(i, 4) * 0.7, fell: false, poke: 0.0 })
+                Some(Rock { at: at + q.up() * 0.24 * (0.8 + r(i, 4) * 0.7), yaw: r(i, 3) * 6.2, size: 0.8 + r(i, 4) * 0.7, fell: false, poke: 0.0 })
             })
             .collect();
     }
@@ -188,11 +268,12 @@ impl Cliff {
         let len = self.plan.last().map_or(0.0, |s| s.s);
         let mut s = 2.0 + COL / 2.0;
         self.cols.clear();
+        self.laid = true;
         while s < len - 2.0 {
             let Some(q) = at(&self.plan, s) else { break };
             s += COL;
             let near = self.plan.iter().find(|p| p.s >= q.s).is_some_and(|p| p.covered);
-            if near {
+            if near || self.kind == SiteKind::Bends && tight(&self.plan, q.s) {
                 continue;
             }
             let Some(foot) = Self::face(sim, &q, q.p.y + 0.7) else { continue };
@@ -200,7 +281,7 @@ impl Cliff {
             let mut pts = vec![foot];
             let mut last = foot;
             for k in 1..160 {
-                let v = up(foot + q.right() * k as f32 * 0.08);
+                let v = up(foot + q.up() * k as f32 * 0.08);
                 if v.distance(last) >= 1.0 {
                     // 上がり方がゆるくなったら、そこが法面の肩
                     let rise = (v.y - last.y) / v.distance(last);
@@ -217,7 +298,7 @@ impl Cliff {
             }
             pts.truncate(15);
             if pts.len() >= 3 {
-                self.cols.push(Col { pts, out: -q.right(), ..default() });
+                self.cols.push(Col { pts, out: -q.up(), ..default() });
             }
         }
     }
@@ -228,9 +309,24 @@ impl Cliff {
             .filter_map(|k| {
                 let q = at(&f.road, 1.0 + k as f32 * POST)?;
                 let near = f.road.iter().find(|p| p.s >= q.s).is_some_and(|p| p.covered);
-                (!near).then(|| (k, q.p - q.right() * (q.half.clamp(2.2, 3.0) + 0.28), q.right()))
+                // つづら折りでは、折り返しの外側の、下りに面したほうだけ
+                let side = if self.kind == SiteKind::Bends {
+                    let (s, _) = project(&self.plan, q.p)?;
+                    -self.bends.iter().find(|b| (-17.0..3.0).contains(&(s - b.s)))?.out
+                } else {
+                    q.side
+                };
+                (!near).then(|| (k, q.p - q.right() * side * (q.half.clamp(2.2, 3.0) + 0.28), q.right() * side))
             })
             .collect()
+    }
+}
+
+impl Cliff {
+    /// カーブミラーを立てる所。舗装がそこまで来ている分だけ。
+    pub fn mirror_slots(&self, f: &Finish) -> Vec<(u32, Vec3, Vec3)> {
+        let near = |b: &Bend| f.road.iter().any(|q| q.p.with_y(0.0).distance(b.at.with_y(0.0)) < 5.5);
+        self.bends.iter().enumerate().filter(|(_, b)| near(b)).map(|(k, b)| (MIRROR + k as u32, b.at, b.look)).collect()
     }
 }
 
@@ -252,7 +348,7 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
     let place = job.place;
     let c = &mut job.cliff;
     if c.plan.is_empty() {
-        c.plan = plan(&sim, place);
+        c.adopt(&sim, place);
     }
     if !job.kind.cliff() {
         return;
@@ -266,12 +362,13 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
     // 道の形ができたら、ベルトの出口を谷の下へ離す。型枠を張るときに削った岩が、できた道に積もらないように
     let digging = players.0.iter().filter_map(|p| machines.0.get(p.on?)).any(|m| m.kind == Kind::Digger);
     if did.contains(&Stage::Shape)
+        && job.kind.bore()
         && !digging
         && tick.is_multiple_of(60)
         && let Some(q) = at(&c.plan, c.plan.iter().find(|q| q.covered).map_or(20.0, |q| q.s - 9.0))
     {
         let low = |v: &Vec3| sim.surface(v.x, v.z);
-        let far = (11..19).map(|k| q.p - q.right() * k as f32).min_by(|a, b| low(a).total_cmp(&low(b))).unwrap_or(q.p);
+        let far = (11..19).map(|k| q.p - q.up() * k as f32).min_by(|a, b| low(a).total_cmp(&low(b))).unwrap_or(q.p);
         let to = far.with_y(low(&far).max(q.p.y - 4.0) + 1.5);
         // 道に近いときだけ動かす。プレイヤーが離れた所に決めた出口は、そのまま使う
         if placed.outlet == 0 && project(&c.plan, placed.outlets[0]).is_some_and(|(s, lat)| lat.abs() < 9.0 && s > -5.0) {
@@ -281,12 +378,15 @@ pub fn work(mut sim: ResMut<Sim>, mut mission: ResMut<Mission>, mut players: Res
     if did.contains(if job.kind.bore() { &Stage::Shape } else { &Stage::Cut }) && c.rocks.is_empty() {
         c.lay_rocks(&sim);
     }
-    if did.contains(&Stage::Scale) && c.cols.is_empty() {
+    if did.contains(&Stage::Scale) && !c.laid {
         c.lay_cols(&sim);
     }
     c.beat = (c.beat - DT).max(0.0);
     c.driving = c.driving.filter(|_| players.0.iter().any(|p| p.input.primary));
-    let slots = if did.contains(&Stage::Rail) { vec![] } else { c.slots(f) };
+    let mut slots = if did.contains(&Stage::Rail) { vec![] } else { c.slots(f) };
+    if !did.contains(&Stage::Mirror) {
+        slots.extend(c.mirror_slots(f));
+    }
     for p in players.0.iter_mut().filter(|p| p.push.is_none()) {
         let i = p.input;
         let lift = p.on.filter(|k| machines.0.get(*k).is_some_and(|m| m.kind == Kind::Lift));
@@ -429,8 +529,18 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
         }
         // 道の高さまで積もった所を避けて、谷の側へ落とす
         let back = m.pose.pos - f * 3.0;
-        let r = q.right();
-        let drop = [-4.4, -5.8, -7.6, -9.6, -12.0].map(|k| back + r * (k - lat)).into_iter().find(|v| sim.surface(v.x, v.z) < q.p.y - 0.35).unwrap_or(back - r * (13.0 + lat));
+        // 折り返しでは山の側が入れ替わるので、両側を切る
+        let turning = c.kind == SiteKind::Bends && tight(&c.plan, s + 1.0);
+        let r = c.bends.iter().find(|b| turning && (-18.0..3.0).contains(&(s - b.s))).map_or(q.up(), |b| q.right() * -b.out);
+        let lat = lat * r.dot(q.right()).signum();
+        let drop = if c.kind == SiteKind::Bends {
+            // 下の段の道に落とさない
+            let off = |v: &Vec3| c.plan.iter().filter(|p| (p.s - s).abs() > 14.0).map(|p| p.p.with_y(0.0).distance(v.with_y(0.0))).fold(f32::MAX, f32::min);
+            let list = [-4.3f32, -5.0, -5.8, -6.8, -8.0, -9.5].map(|k| back + r * (k - lat));
+            list.into_iter().filter(|v| off(v) > 5.6).find(|v| sim.surface(v.x, v.z) < q.p.y - 0.3).or(list.into_iter().filter(|v| off(v) > 4.2).min_by(|a, b| sim.surface(a.x, a.z).total_cmp(&sim.surface(b.x, b.z)))).unwrap_or(list[1])
+        } else {
+            [-4.4, -5.8, -7.6, -9.6, -12.0].map(|k| back + r * (k - lat)).into_iter().find(|v| sim.surface(v.x, v.z) < q.p.y - 0.35).unwrap_or(back - r * (13.0 + lat))
+        };
         let to = drop.with_y(q.p.y + 1.6);
         if placed.outlet != 0 || placed.outlets[0].distance(to) > 1.0 || placed.gone != 0.0 {
             (placed.outlet, placed.gone, placed.told, placed.swing) = (0, 0.0, true, Vec3::ZERO);
@@ -467,6 +577,16 @@ fn bench(sim: &mut Sim, c: &Cliff, players: &Players, machines: &Machines, place
             power,
             sink: Sink::Conveyor,
         }); }
+        // 折り返しでは、反対の側も同じ勾配で切る
+        if turn == 3 && turning {
+            let up = (Vec3::Y - r * LEAN).normalize();
+            let n = (Vec3::Y * LEAN + r).normalize();
+            sim.push(who, id as u8, EditKind::Dig {
+                shape: Shape { center: to_g(floor - r * TOE + up * 6.5 + n * 2.2), ax: dir_g(up), az: dir_g(q.d), half: [len_g(6.5), len_g(2.1), len_g(1.5)], round: len_g(0.1) },
+                power,
+                sink: Sink::Conveyor,
+            });
+        }
         // 下だけ掘れると、上の地面が屋根のように残る。高い所に地面が残っていれば、続きの段も切る
         let roof = [-4.5, -3.0, -1.5, 0.0, 1.5, 3.0, 4.5, 6.0, 7.5].iter().any(|x| {
             [-1.0, 0.0, 1.0].iter().any(|z| {
@@ -670,7 +790,7 @@ fn show(
             let key = (j, i);
             if r.fell {
                 if let Some(e) = sh.rocks.remove(&key) {
-                    let out = c.plan.iter().min_by(|a, b| a.p.distance_squared(r.at).total_cmp(&b.p.distance_squared(r.at))).map_or(Vec3::X, |q| -q.right());
+                    let out = c.plan.iter().min_by(|a, b| a.p.distance_squared(r.at).total_cmp(&b.p.distance_squared(r.at))).map_or(Vec3::X, |q| -q.up());
                     sh.falling.push((e, out * 3.1 + Vec3::Y * 1.2, Vec3::new(r.yaw.sin(), 0.3, r.yaw.cos()) * 4.0, 7.0, r.size));
                 }
                 continue;
@@ -744,6 +864,13 @@ fn show(
                 p.1 = Some(e);
             }
         }
+        // カーブミラー
+        for (k, p, look) in c.mirror_slots(f) {
+            if c.posts.contains(&k) && !sh.posts.contains_key(&(j, k)) {
+                let e = models.spawn(&mut commands, "curve_mirror", Transform::from_translation(p.with_y(sim.surface(p.x, p.z))).looking_to(look, Vec3::Y));
+                sh.posts.insert((j, k), (e, None));
+            }
+        }
         // 法面の足元の、低いコンクリートの壁
         if job.did(Stage::Slope) && !sh.walls.contains_key(&j) && !c.cols.is_empty() {
             let mut s = Form::default();
@@ -786,7 +913,8 @@ fn show(
         }
         // 立てる所の目印と、打つ道具
         if j == mission.now {
-            let want: Vec<_> = if job.did(Stage::Rail) { vec![] } else { slots.iter().filter(|s| !c.posts.contains(&s.0)).collect() };
+            let slots: Vec<_> = if job.did(Stage::Rail) { vec![] } else { slots }.into_iter().chain(if job.did(Stage::Mirror) { vec![] } else { c.mirror_slots(f) }).collect();
+            let want: Vec<_> = slots.iter().filter(|s| !c.posts.contains(&s.0)).collect();
             sh.marks.retain(|k, e| {
                 let keep = want.iter().any(|s| s.0 == *k);
                 if !keep {
@@ -974,6 +1102,7 @@ pub fn target(c: &Cliff, f: &Finish, s: Stage, eye: Vec3) -> Option<(Vec3, &'sta
         Stage::Slope => near(&mut c.cols.iter().filter(|q| q.covered() < q.rows()).map(|q| q.mid(q.rows() / 2))).map(|p| (p, "守りのない斜面")),
         Stage::Roll => near(&mut (0..f.ticks()).step_by(8).flat_map(|i| (0..3).filter(move |k| !c.rolled[*k].get(i)).map(move |k| (k, i))).filter_map(|(k, i)| at(&f.road, i as f32 * TICK).map(|q| q.p + q.right() * (k as f32 - 1.0) * 1.75))).map(|p| (p + Vec3::Y * 0.3, "締めていない所")),
         Stage::Rail => near(&mut c.slots(f).into_iter().filter(|s| !c.posts.contains(&s.0)).map(|s| s.1)).map(|p| (p + Vec3::Y * 0.7, "支柱の印")),
+        Stage::Mirror => near(&mut c.mirror_slots(f).into_iter().filter(|s| !c.posts.contains(&s.0)).map(|s| s.1)).map(|p| (p + Vec3::Y * 0.7, "ミラーの印")),
         _ => None,
     }
 }

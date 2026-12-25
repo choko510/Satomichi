@@ -20,8 +20,6 @@ pub const STONE: [i64; 2] = [15, 11];
 /// 古い隧道の、壁までの幅の半分と高さ。素掘りの所と、石積みの裏まで
 pub const RAW_BORE: [i64; 2] = [MG * 152 / 100, MG * 335 / 100];
 pub const STONE_BORE: [i64; 2] = [MG * 186 / 100, MG * 372 / 100];
-/// 折り返しの半径
-const TURN: i64 = 15 * MG / 2;
 
 /// 正弦（Q10）。`t` は1周を 4096 とする。
 fn sin(t: i64) -> i64 {
@@ -29,9 +27,6 @@ fn sin(t: i64) -> i64 {
     let (u, s) = if t < 2048 { (t, 1) } else { (t - 2048, -1) };
     let q = u * (2048 - u);
     s * (16 * q * 1024) / (5 * 2048 * 2048 - 4 * q)
-}
-fn cos(t: i64) -> i64 {
-    sin(t + 1024)
 }
 
 fn run(p: &[P3]) -> Vec<i64> {
@@ -67,18 +62,14 @@ fn right(p: &[P3], i: usize) -> [i64; 2] {
     [-dz * 1024 / l, dx * 1024 / l]
 }
 
-/// つづら折りの道筋。`thin` は折り返しの張り出しの幅、`low` は谷側へのずれ。
-fn zigzag(b: i64, thin: i64, low: i64) -> Vec<P3> {
-    let at = |x: i64, z: i64| [x * MG, z * MG + low, 0];
-    let mut p = smooth(&[[428 * MG, 652 * MG, 0], [429 * MG, 632 * MG + low, 0], at(441, 632)], 10);
-    for k in 0..4i64 {
-        let east = k % 2 == 0;
-        let (cx, cz) = (if east { 456 } else { 422 } * MG, (632 - 15 * k) * MG + low - TURN);
-        let side = if east { thin } else { -thin };
-        p.extend((0..=16).map(|i| [cx + side * sin(i * 128) / 1024, cz + TURN * cos(i * 128) / 1024, 0]));
-    }
-    p.extend(smooth(&[at(445, 572), [462 * MG, 572 * MG + low, 0], [463 * MG, 560 * MG, 0]], 10));
-    let mut p = even(&p);
+/// つづら折りの道筋（m）。段の長さも折り返しの大きさもそろえず、山ひだに沿ってうねらせる。
+const BENDS: [[i64; 2]; 35] = [[428, 652], [427, 641], [434, 633], [446, 634], [457, 638], [470, 637], [475, 625], [466, 615], [453, 618], [441, 613], [430, 605], [418, 607], [405, 610], [396, 601], [403, 590], [414, 590], [424, 596], [436, 595], [446, 600], [456, 604], [466, 602], [469, 590], [459, 584], [448, 586], [437, 584], [428, 578], [418, 579], [408, 575], [410, 562], [421, 560], [431, 566], [442, 572], [454, 571], [463, 568], [463, 560]];
+/// 広げる前の細い道。谷側に寄り、折り返しがきつい。
+const BENDS_OLD: [[i64; 2]; 35] = [[428, 652], [429, 641], [435, 635], [446, 636], [456, 639], [465, 637], [469, 627], [463, 619], [452, 621], [440, 615], [431, 606], [419, 609], [409, 610], [402, 602], [406, 593], [414, 593], [424, 599], [436, 597], [445, 602], [454, 605], [462, 601], [463, 592], [456, 587], [447, 589], [437, 586], [428, 580], [419, 581], [413, 576], [414, 566], [421, 563], [430, 568], [442, 574], [454, 573], [462, 569], [463, 560]];
+
+fn zigzag(b: i64, list: &[[i64; 2]]) -> Vec<P3> {
+    let p: Vec<P3> = list.iter().map(|q| [q[0] * MG, q[1] * MG, 0]).collect();
+    let mut p = even(&smooth(&p, 10));
     let s = run(&p);
     let len = s[s.len() - 1];
     for (q, s) in p.iter_mut().zip(&s) {
@@ -104,8 +95,8 @@ impl Pass {
     /// `b` は里の側のふもとの高さ、`end` は奥の集落の道の端、`ground` は地面の高さ。
     pub fn new(b: i64, end: P3, ground: &dyn Fn(i64, i64) -> i64) -> Self {
         let p = |x: i64, z: i64, h_dm: i64| [x * MG, z * MG, b + h_dm * MH / 10];
-        let plan = zigzag(b, TURN, 0);
-        let mut thin = zigzag(b, 7 * MG / 2, MG);
+        let plan = zigzag(b, &BENDS);
+        let mut thin = zigzag(b, &BENDS_OLD);
         // 折り返しの内側は計画より短い。段の真ん中どうしで高さを合わせ、間は一定の勾配にする
         let marks = |l: &[P3]| {
             let mut m = vec![0];
@@ -150,9 +141,9 @@ impl Pass {
 /// 沢と鞍部の線（x, z, 底の高さ）。(x, z) は m、高さは `b` から 0.1m。
 const DRAWS: [[i64; 3]; 15] = [
     [370, 632, 10],
-    [386, 594, 120],
-    [402, 568, 225],
-    [418, 547, 285],
+    [378, 600, 130],
+    [391, 574, 250],
+    [411, 546, 300],
     [441, 512, 325],
     [449, 486, 350],
     [464, 446, 690],
@@ -180,7 +171,7 @@ pub fn shape(x: i64, z: i64, h: i64, b: i64, seed: u32) -> i64 {
     let bumps = fbm(x, z, 26 * MG, 4, seed ^ 0x91);
     // 里の北の谷の奥に、くずれた土がたまった斜面。扇の形に広がる
     let r = isqrt64((x - 440 * MG).pow(2) + (z - 470 * MG).pow(2));
-    let fan = b + (170 * MG - r) * MH * 47 / (100 * MG) + bumps * (MH * 14 / 10) / ONE;
+    let fan = b + (170 * MG - r) * MH * 47 / (100 * MG) + bumps * (MH * 22 / 10) / ONE;
     let k = 6 * MH;
     let up = -blend_min(-h, -fan, k);
     h = mix(h, up, smoothstep(82 * MG, 100 * MG, r));
@@ -210,6 +201,20 @@ pub(crate) fn dig_old(w: &mut World, place: &Place, seed: u32) {
     let Some([a, b]) = place.mouths else { return };
     let before = w.ledger;
     let line = &place.old;
+    // 坑門を積むために、口の前を広く切り開いてある
+    for k in (a.saturating_sub(5)..a).chain(b + 1..=b + 5) {
+        let (Some(q), r) = (line.get(k), right(line, k)) else { break };
+        let cut = Shape {
+            center: [q[0], q[2] * MG / MH + 17 * MG / 2 + MG / 40, q[1]].map(|v| v as i32),
+            ax: [r[0] as i16, 0, r[1] as i16],
+            az: [r[1] as i16, 0, -r[0] as i16],
+            half: [79 * MG / 20, 42 * MG / 5, MG * 6 / 10].map(|v| v as u16),
+            round: (MG / 10) as u16,
+        };
+        for _ in 0..4 {
+            w.dig((255, 255), &cut, 20_000, Sink::Conveyor);
+        }
+    }
     for i in a.saturating_sub(4) * 2..=(b + 4) * 2 {
         let (k, half) = (i / 2, i % 2);
         let Some(n) = line.get(k + half) else { break };
